@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
     QSlider,
     QAbstractItemView, QMenu,
     QStatusBar,
-    QSizePolicy,
+    QSizePolicy, QScrollArea, QStackedWidget,
 )
 from PySide6.QtGui import (
     QAction, QPixmap, QImage, QPainter, QPen, QColor, QPainterPath,
@@ -49,6 +49,8 @@ from photo_export import (
     MIN_DPI, MAX_DPI, calculate_export_size, estimate_print_size_mm,
     prepare_export_image, set_image_dpi,
 )
+from print_layout import render_print_sheet
+from print_layout_ui import PrintLayoutPanel, PrintSheetPreview
 from mask_feather import MaskFeather
 
 
@@ -2702,6 +2704,11 @@ class PhotoStudio(QMainWindow):
         self.photo_document = None
         self._export_size = None
         self._export_cache = None
+        self._print_document = None
+        self._print_size = None
+        self._print_signature = None
+        self._print_image = None
+        self._format_dock_was_visible = None
         self.composite_renderer = CompositeRenderer()
         # background_mask_edit is M_edit: the source mask modified by brushes.
         # background_mask remains a compatibility alias used by older handlers.
@@ -2794,7 +2801,9 @@ class PhotoStudio(QMainWindow):
 
         dock_state = self.settings.value("dock_state")
         if dock_state:
-            self.restoreState(dock_state)        
+            self.restoreState(dock_state)
+        # Печатный режим нельзя восстановить без заново открытой композиции.
+        self.print_dock.hide()
 
         last_folder = self.settings.value("last_folder", "")
         if last_folder and os.path.isdir(last_folder):
@@ -2858,6 +2867,11 @@ class PhotoStudio(QMainWindow):
             event.ignore()
 
     def closeEvent(self, event):
+        if self.view_stack.currentWidget() is self.print_preview:
+            # На новом запуске документа нет: сохраняем расположение обычных панелей.
+            self.print_dock.hide()
+            if self._format_dock_was_visible is not None:
+                self.format_dock.setVisible(self._format_dock_was_visible)
         self.settings.setValue("window_geometry", self.saveGeometry())
         self.settings.setValue("dock_state", self.saveState())
         self.settings.setValue("current_mode", self.mode_combo.currentText())
@@ -3093,6 +3107,10 @@ class PhotoStudio(QMainWindow):
         markup_action.triggered.connect(lambda: self.change_mode("markup"))
         mode_menu.addAction(markup_action)
 
+        print_action = QAction("Раскладка на печатном листе", self)
+        print_action.triggered.connect(lambda: self.change_mode("print"))
+        mode_menu.addAction(print_action)
+
     def export_composition(self):
         document = self.photo_document
         if document is None or not self.photo_view.composition_locked:
@@ -3249,6 +3267,237 @@ class PhotoStudio(QMainWindow):
             f"Сохранено: {path} ({size.width_px} × {size.height_px} px, {size.dpi} PPI)"
         )
 
+    def _forget_print_photo(self):
+        self._print_document = None
+        self._print_size = None
+        self._print_signature = None
+        self._print_image = None
+
+    def _print_source_signature(self, document, dpi):
+        """Apply pending background work and identify the actual composite."""
+        if self.photo_document is not document or not self.photo_view.composition_locked:
+            raise ValueError("Композиция изменилась. Зафиксируйте фотографию заново.")
+        if self._background_border_slider_dragging:
+            raise ValueError("Отпустите ползунок границы фона перед раскладкой.")
+        if self.background_border_preview_timer.isActive():
+            self.background_border_preview_timer.stop()
+            try:
+                self._refresh_background_border_preview()
+            except Exception:
+                self.background_border_preview_timer.start()
+                raise
+        canvas = document.canvas_size
+        calculate_export_size(canvas.width(), canvas.height(), "px", dpi)
+        composite = self.composite_renderer.render(document)
+        if composite.isNull() or composite.size() != canvas:
+            raise RuntimeError("Не удалось создать композит документа")
+        return hashlib.sha256(composite.constBits()).digest()
+
+    def _set_print_photo(self, document, size, signature, format_info):
+        """Reuse a prepared raster when only PPI changes; never resample copies."""
+        image = None
+        same_print_raster = (
+            self._print_document is document and self._print_signature == signature
+            and self._print_image is not None
+            and self._print_image.size() == QSize(size.width_px, size.height_px)
+        )
+        cache = self._export_cache
+        same_export_raster = (
+            cache is not None and cache["document"] is document
+            and cache["format"] == "png" and cache["signature"] == signature
+            and cache["image"].size() == QSize(size.width_px, size.height_px)
+        )
+        if same_print_raster:
+            image = (self._print_image if self._print_size.dpi == size.dpi
+                     else set_image_dpi(self._print_image, size.dpi))
+        elif same_export_raster:
+            # Только PNG сохраняет возможную внутреннюю прозрачность фотографии.
+            image = set_image_dpi(cache["image"], size.dpi)
+        else:
+            image = prepare_export_image(
+                document, size.width_px, size.height_px, "px", size.dpi,
+                image_format="png",
+            )
+        self._print_document = document
+        self._print_size = size
+        self._print_signature = signature
+        self._print_image = image
+        self.print_panel.set_photo(size, image, format_info)
+
+    def _enter_print_layout(self):
+        document = self.photo_document
+        if document is None or not self.photo_view.composition_locked:
+            self._forget_print_photo()
+            self.print_panel.clear_photo()
+            return
+        if self._print_document is not document:
+            self._forget_print_photo()
+        format_info = document.metadata.get("export_format")
+        if not isinstance(format_info, dict):
+            self.print_panel.clear_photo(
+                "У композиции нет формата. Вернитесь в разметку, выберите формат "
+                "и зафиксируйте композицию заново."
+            )
+            return
+        try:
+            size = self._print_size or self._export_size or calculate_export_size(
+                format_info.get("width"), format_info.get("height"),
+                format_info.get("units", "mm"), 300,
+            )
+        except (ValueError, TypeError, OverflowError) as error:
+            self.print_panel.clear_photo(
+                f"Размер при 300 PPI недоступен: {error}\nВыберите размер и PPI вручную.",
+                can_choose_size=True,
+            )
+            return
+        try:
+            signature = self._print_source_signature(document, size.dpi)
+            self._set_print_photo(document, size, signature, format_info)
+        except Exception as error:
+            self._forget_print_photo()
+            self.print_panel.clear_photo(
+                f"Не удалось подготовить фотографию: {str(error) or type(error).__name__}\n"
+                "Повторите выбор размера и PPI.", can_choose_size=True,
+            )
+
+    def choose_print_photo_size(self):
+        document = self.photo_document
+        if document is None or not self.photo_view.composition_locked:
+            QMessageBox.warning(self, "Печатный лист", "Сначала зафиксируйте композицию.")
+            return
+        format_info = document.metadata.get("export_format")
+        if not isinstance(format_info, dict):
+            QMessageBox.warning(self, "Печатный лист", "У композиции нет формата.")
+            return
+        previous_size = self._print_size if self._print_document is document else self._export_size
+        options = ExportOptionsDialog(
+            format_info, previous_size, self,
+            selection_changed=format_info != self.format_combo.currentData(),
+        )
+        if options.exec() != QDialog.DialogCode.Accepted:
+            return
+        size = options.selected_size()
+        if size is None:
+            QMessageBox.warning(self, "Печатный лист", "Некорректный размер фотографии.")
+            return
+        if self.photo_document is not document or not self.photo_view.composition_locked:
+            QMessageBox.warning(self, "Печатный лист", "Композиция изменилась. Начните заново.")
+            return
+        try:
+            signature = self._print_source_signature(document, size.dpi)
+            self._set_print_photo(document, size, signature, format_info)
+        except Exception as error:
+            QMessageBox.critical(
+                self, "Печатный лист",
+                f"Не удалось подготовить фотографию:\n{str(error) or type(error).__name__}",
+            )
+
+    def _print_preview_is_fresh(self):
+        document = self._print_document
+        if (document is None or self._print_size is None or self._print_image is None
+                or self.photo_document is not document or not self.photo_view.composition_locked):
+            self._forget_print_photo()
+            self.print_panel.clear_photo()
+            QMessageBox.warning(self, "Печатный лист", "Композиция изменилась. Начните заново.")
+            return False
+        if self._background_border_slider_dragging:
+            QMessageBox.warning(self, "Печатный лист", "Отпустите ползунок границы фона.")
+            return False
+        try:
+            signature = self._print_source_signature(document, self._print_size.dpi)
+            if signature != self._print_signature:
+                format_info = document.metadata.get("export_format")
+                if not isinstance(format_info, dict):
+                    raise ValueError("У композиции нет формата.")
+                self._set_print_photo(document, self._print_size, signature, format_info)
+                QMessageBox.warning(
+                    self, "Печатный лист",
+                    "Композиция изменилась. Предпросмотр обновлён; проверьте его и сохраните лист снова.",
+                )
+                return False
+        except Exception as error:
+            QMessageBox.critical(
+                self, "Печатный лист",
+                f"Не удалось проверить композицию:\n{str(error) or type(error).__name__}",
+            )
+            return False
+        return True
+
+    def save_print_sheet(self):
+        layout = self.print_panel.current_layout
+        if layout is None or not layout.count or self._print_image is None:
+            QMessageBox.warning(self, "Печатный лист", "На листе нет подготовленных фотографий.")
+            return
+        if not self._print_preview_is_fresh():
+            return
+        document = self._print_document
+        photo = self._print_image
+        source_path = getattr(self, "current_photo_path", None) or document.source_path
+        suggested_path = ""
+        if source_path:
+            name = os.path.splitext(os.path.basename(source_path))[0] + "_лист"
+            suggested_path = os.path.join(os.path.dirname(source_path), name)
+        path, selected_filter = QFileDialog.getSaveFileName(
+            self, "Сохранить печатный лист", suggested_path,
+            f"{EXPORT_PNG_FILTER};;{EXPORT_JPEG_FILTER}",
+            EXPORT_PNG_FILTER, QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if not path:
+            return
+        try:
+            path, image_format = _export_target_path(path, selected_filter or EXPORT_PNG_FILTER)
+        except ValueError as error:
+            QMessageBox.warning(self, "Печатный лист", str(error))
+            return
+
+        def is_source_path():
+            return any(
+                _same_export_path(path, source)
+                for source in (document.source_path, getattr(self, "current_photo_path", None))
+            )
+
+        if is_source_path():
+            QMessageBox.warning(
+                self, "Печатный лист", "Нельзя перезаписать исходную фотографию. Выберите другое имя."
+            )
+            return
+        if os.path.lexists(path):
+            answer = QMessageBox.question(
+                self, "Замена файла", f"Файл уже существует:\n{path}\n\nЗаменить его?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        # Модальные диалоги могут обработать события и изменить документ/настройки.
+        if not self._print_preview_is_fresh():
+            return
+        if (self._print_document is not document or self._print_image is not photo
+                or self.print_panel.current_layout != layout):
+            QMessageBox.warning(
+                self, "Печатный лист", "Раскладка изменилась. Проверьте предпросмотр и сохраните снова."
+            )
+            return
+        if is_source_path():
+            QMessageBox.warning(
+                self, "Печатный лист", "Нельзя перезаписать исходную фотографию. Выберите другое имя."
+            )
+            return
+        try:
+            sheet = render_print_sheet(layout, photo, image_format=image_format)
+            _write_export_image(path, sheet, image_format)
+        except Exception as error:
+            QMessageBox.critical(
+                self, "Ошибка сохранения листа",
+                f"Не удалось сохранить лист:\n{str(error) or type(error).__name__}",
+            )
+            return
+        self.statusBar().showMessage(
+            f"Сохранён лист: {path} ({layout.count} фото, "
+            f"{layout.sheet_size.width_px} × {layout.sheet_size.height_px} px, "
+            f"{layout.sheet_size.dpi} PPI)"
+        )
+
     def open_format_settings(self):
         dialog = FormatSettingsDialog(self.formats, self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
@@ -3296,7 +3545,8 @@ class PhotoStudio(QMainWindow):
         self.mode_combo.addItems([
             "Форматы фотографий",
             "Разметка",
-            "Обработка"
+            "Обработка",
+            "Раскладка на печатном листе",
         ])
         self.mode_combo.currentTextChanged.connect(
             self.on_mode_combo_changed
@@ -3422,7 +3672,11 @@ class PhotoStudio(QMainWindow):
         )
 
         self.photo_view = MarkupView()
-        self.setCentralWidget(self.photo_view)
+        self.print_preview = PrintSheetPreview()
+        self.view_stack = QStackedWidget()
+        self.view_stack.addWidget(self.photo_view)
+        self.view_stack.addWidget(self.print_preview)
+        self.setCentralWidget(self.view_stack)
         self.photo_view.double_click_callback = self.auto_detect_face
 
         # Подключаем ручную коррекцию маски удаления фона.
@@ -3963,8 +4217,32 @@ class PhotoStudio(QMainWindow):
             self.processing_dock
         )
 
-        self.processing_dock.hide()        
-        
+        self.processing_dock.hide()
+
+        self.print_panel = PrintLayoutPanel(self.print_preview)
+        self.print_panel.sizeRequested.connect(self.choose_print_photo_size)
+        self.print_panel.saveRequested.connect(self.save_print_sheet)
+        print_scroll = QScrollArea()
+        print_scroll.setWidgetResizable(True)
+        print_scroll.setWidget(self.print_panel)
+        # Кнопка доступна и при небольшой высоте окна; прокручиваются настройки.
+        self.print_panel.layout().removeWidget(self.print_panel.save_button)
+        print_container = QWidget()
+        print_container_layout = QVBoxLayout(print_container)
+        print_container_layout.setContentsMargins(0, 0, 0, 0)
+        print_container_layout.addWidget(print_scroll, 1)
+        print_container_layout.addWidget(self.print_panel.save_button)
+        self.print_dock = QDockWidget("Печатный лист", self)
+        self.print_dock.setObjectName("print_dock")
+        self.print_dock.setFeatures(
+            QDockWidget.DockWidgetFeature.DockWidgetMovable |
+            QDockWidget.DockWidgetFeature.DockWidgetFloatable
+        )
+        self.print_dock.setAllowedAreas(Qt.DockWidgetArea.AllDockWidgetAreas)
+        self.print_dock.setWidget(print_container)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.print_dock)
+        self.print_dock.hide()
+
         view_menu = self.menuBar().addMenu("Вид")
         view_menu.addAction(self.files_dock.toggleViewAction())
         view_menu.addAction(self.format_dock.toggleViewAction())
@@ -4028,6 +4306,8 @@ class PhotoStudio(QMainWindow):
             self.change_mode("markup")
         elif text == "Обработка":
             self.change_mode("processing")
+        elif text == "Раскладка на печатном листе":
+            self.change_mode("print")
         else:
             self.change_mode("formats")
 
@@ -4036,6 +4316,30 @@ class PhotoStudio(QMainWindow):
         # через unlock_composition(), который сначала восстанавливает её состояние.
         if mode == "markup" and self.photo_view.composition_locked:
             mode = "processing"
+        if mode == "print" and self._background_border_slider_dragging:
+            QMessageBox.warning(
+                self, "Печатный лист", "Отпустите ползунок границы фона перед раскладкой."
+            )
+            mode = "processing" if self.photo_view.composition_locked else "formats"
+
+        was_print = self.view_stack.currentWidget() is self.print_preview
+        if mode == "print":
+            if not was_print:
+                self._format_dock_was_visible = not self.format_dock.isHidden()
+                self.format_dock.hide()
+            self.view_stack.setCurrentWidget(self.print_preview)
+            self.print_dock.show()
+            self.print_dock.raise_()
+        elif was_print:
+            self.print_dock.hide()
+            self.view_stack.setCurrentWidget(self.photo_view)
+            if self._format_dock_was_visible is not None:
+                self.format_dock.setVisible(self._format_dock_was_visible)
+                self._format_dock_was_visible = None
+            if self._print_document is not self.photo_document:
+                self._forget_print_photo()
+                self.print_panel.clear_photo()
+
         # В режиме обработки оставляем вкладку разметки доступной,
         # но выбранной делаем вкладку обработки.
         self.photo_view.set_markup_enabled(False)
@@ -4064,6 +4368,11 @@ class PhotoStudio(QMainWindow):
             )
             target_text = "Обработка"
 
+        elif mode == "print":
+            self._enter_print_layout()
+            self.statusBar().showMessage("Раскладка на печатном листе")
+            target_text = "Раскладка на печатном листе"
+
         else:
             self.statusBar().showMessage(
                 "Режим выбора форматов"
@@ -4075,6 +4384,7 @@ class PhotoStudio(QMainWindow):
             self.mode_combo.blockSignals(True)
             self.mode_combo.setCurrentText(target_text)
             self.mode_combo.blockSignals(False)
+
     def choose_background_color(self):
         # Запускаем глобальную пипетку, которая позволяет выбрать
         # цвет не только в PhotoStudio, но и в любом месте экрана.
