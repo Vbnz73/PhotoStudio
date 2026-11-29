@@ -123,10 +123,10 @@ class PrintSheetPreview(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         try:
-            painter.fillRect(self.rect(), QColor("#5b6066"))
+            painter.fillRect(self.rect(), self.palette().dark())
             layout = self.current_layout
             if layout is None or self.photo is None:
-                painter.setPen(QColor("white"))
+                painter.setPen(self.palette().windowText().color())
                 painter.drawText(self.rect().adjusted(20, 20, -20, -20),
                                  Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
                                  self.message)

@@ -811,10 +811,10 @@ class MarkupView(QWidget):
     def _paint_photo_event(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), QColor(45, 45, 45))
+        painter.fillRect(self.rect(), self.palette().dark())
 
         if self.pixmap.isNull():
-            painter.setPen(QColor(220, 220, 220))
+            painter.setPen(self.palette().windowText().color())
             painter.drawText(
                 self.rect(),
                 Qt.AlignmentFlag.AlignCenter,

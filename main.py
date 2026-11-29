@@ -35,7 +35,8 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import (
     QAction, QPixmap, QImage, QPainter, QPen, QColor, QPainterPath,
-    QIcon, QTransform, QImageReader, QImageWriter, QKeySequence, QDrag, QShortcut
+    QIcon, QTransform, QImageReader, QImageWriter, QKeySequence, QDrag, QShortcut,
+    QActionGroup,
 )
 from PySide6.QtCore import (
     QFile, QSaveFile, QIODevice, QEvent,
@@ -60,6 +61,7 @@ from background_brush import brush_footprint
 from background_editor import BrushSession
 from brush_geometry import brush_diameter
 from diagnostics import PhotoDiagnostics
+from ui_appearance import THEMES, ShortcutsDialog, apply_theme, themed_icon
 
 
 BASE_FORMATS = [
@@ -1335,7 +1337,7 @@ class FormatPreview(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#444444"))
+        painter.fillRect(self.rect(), self.palette().dark())
 
         if self.pixmap.isNull():
             return
@@ -2949,10 +2951,12 @@ class PhotoStudio(QMainWindow):
             "formats_ru.json"
         )
         self._deleted_base_ids = []
+        self._shortcuts_dialog = None
         self.load_formats()
         self.create_menu()
         self.create_interface()
-        
+        self.set_theme(self.settings.value("appearance/theme", "light", type=str), persist=False)
+
         saved_mode = self.settings.value("current_mode", "Форматы фотографий")
         if saved_mode in ("Форматы фотографий", "Разметка"):
             self.mode_combo.setCurrentText(saved_mode)
@@ -3354,38 +3358,117 @@ class PhotoStudio(QMainWindow):
 
     def create_menu(self):
         menu_bar = self.menuBar()
+        self._icon_actions = []
+
+        def action(text, icon, callback, *, shortcut=None, tooltip=None):
+            item = QAction(text, self)
+            item.triggered.connect(callback)
+            if shortcut:
+                item.setShortcut(QKeySequence(shortcut))
+            item.setToolTip(tooltip or text)
+            self._icon_actions.append((item, icon))
+            return item
+
         file_menu = menu_bar.addMenu("Файл")
-        open_photo_action = QAction("Открыть фотографию", self)
-        open_photo_action.triggered.connect(self.open_photo)
-        file_menu.addAction(open_photo_action)
-
-        open_folder_action = QAction("Открыть папку с фотографиями", self)
-        open_folder_action.triggered.connect(self.open_folder)
-        file_menu.addAction(open_folder_action)
-
+        self.open_photo_action = action("Открыть фотографию", "open_photo", self.open_photo,
+                                        shortcut="Ctrl+O")
+        self.open_photo_action.setIconText("Открыть фото")
+        self.open_folder_action = action("Открыть папку с фотографиями", "folder", self.open_folder)
+        self.open_folder_action.setIconText("Папка")
+        file_menu.addAction(self.open_photo_action)
+        file_menu.addAction(self.open_folder_action)
         file_menu.addSeparator()
-        export_action = QAction("Экспорт композиции…", self)
-        export_action.setShortcut(QKeySequence("Ctrl+Shift+S"))
-        export_action.triggered.connect(self.export_composition)
-        file_menu.addAction(export_action)
-
+        self.export_action = action("Экспорт композиции…", "export", self.export_composition,
+                                    shortcut="Ctrl+Shift+S")
+        file_menu.addAction(self.export_action)
+        file_menu.addAction(action("Сохранить печатный лист…", "sheet", self.save_print_sheet))
+        file_menu.addAction(action("Печать листа…", "print", self.print_sheet))
         file_menu.addSeparator()
-        exit_action = QAction("Выход", self)
-        exit_action.triggered.connect(self.close)
-        file_menu.addAction(exit_action)
+        file_menu.addAction(action("Выход", "exit", self.close))
 
         mode_menu = menu_bar.addMenu("Режим")
-        formats_action = QAction("Форматы фотографий", self)
-        formats_action.triggered.connect(lambda: self.change_mode("formats"))
-        mode_menu.addAction(formats_action)
+        self.mode_action_group = QActionGroup(self)
+        self.mode_action_group.setExclusive(True)
+        self.mode_actions = {}
+        for mode, label, icon, tooltip in (
+                ("formats", "Фотографии", "photos", "Фотографии и выбор формата"),
+                ("markup", "Разметка", "markup", "Разметка и кадрирование фотографии"),
+                ("processing", "Обработка", "processing", "Обработка и коррекция фона"),
+                ("print", "Раскладка на печатном листе", "print", "Раскладка фотографий на листе")):
+            item = action(label, icon, lambda checked=False, mode=mode: self._request_mode(mode),
+                          tooltip=tooltip)
+            item.setCheckable(True)
+            self.mode_action_group.addAction(item)
+            self.mode_actions[mode] = item
+            mode_menu.addAction(item)
+        self.mode_actions["print"].setIconText("Печать")
+        self.mode_actions["formats"].setChecked(True)
 
-        markup_action = QAction("Разметка", self)
-        markup_action.triggered.connect(lambda: self.change_mode("markup"))
-        mode_menu.addAction(markup_action)
+        self.view_menu = menu_bar.addMenu("Вид")
+        theme_group = QActionGroup(self)
+        theme_group.setExclusive(True)
+        self.light_theme_action = action("Светлая тема", "light", lambda: self.set_theme("light"))
+        self.dark_theme_action = action("Тёмная тема", "dark", lambda: self.set_theme("dark"))
+        for item in (self.light_theme_action, self.dark_theme_action):
+            item.setCheckable(True)
+            theme_group.addAction(item)
+            self.view_menu.addAction(item)
+        self.theme_action_group = theme_group
+        self.view_menu.addSeparator()
+        self.theme_toggle_action = QAction(self)
+        self.theme_toggle_action.triggered.connect(lambda: self.toggle_theme())
 
-        print_action = QAction("Раскладка на печатном листе", self)
-        print_action.triggered.connect(lambda: self.change_mode("print"))
-        mode_menu.addAction(print_action)
+        help_menu = menu_bar.addMenu("Справка")
+        self.shortcuts_action = action("Горячие клавиши", "help", self.show_shortcuts,
+                                       shortcut="F1", tooltip="Горячие клавиши и управление (F1)")
+        self.shortcuts_action.setIconText("Справка")
+        help_menu.addAction(self.shortcuts_action)
+
+    def set_theme(self, theme, *, persist=True):
+        theme = theme if theme in THEMES else "light"
+        self._theme = theme
+        apply_theme(QApplication.instance(), theme)
+        for item, icon_name in self._icon_actions:
+            item.setIcon(themed_icon(icon_name, theme))
+        self.light_theme_action.setChecked(theme == "light")
+        self.dark_theme_action.setChecked(theme == "dark")
+        next_theme = "dark" if theme == "light" else "light"
+        next_label = "Тёмная тема" if next_theme == "dark" else "Светлая тема"
+        self.theme_toggle_action.setText(next_label)
+        self.theme_toggle_action.setIconText(next_label)
+        self.theme_toggle_action.setToolTip(f"Переключить на: {next_label.lower()}")
+        self.theme_toggle_action.setIcon(themed_icon(next_theme, theme))
+        if persist:
+            self.settings.setValue("appearance/theme", theme)
+            self.settings.sync()
+
+    def toggle_theme(self):
+        self.set_theme("dark" if self._theme == "light" else "light")
+
+    def show_shortcuts(self):
+        if self._shortcuts_dialog is None:
+            self._shortcuts_dialog = ShortcutsDialog(self)
+        self._shortcuts_dialog.show()
+        self._shortcuts_dialog.raise_()
+        self._shortcuts_dialog.activateWindow()
+
+    def _request_mode(self, mode):
+        names = {"formats": "Форматы фотографий", "markup": "Разметка",
+                 "processing": "Обработка", "print": "Раскладка на печатном листе"}
+        if (self.mode_combo.currentText() == names[mode]
+                and not (mode != "print" and "print-layout" in self._brush_deferred_actions)):
+            # Reopen/raise the relevant dock without rebuilding the document or
+            # resetting a prepared sheet when the current mode is clicked.
+            dock = {"formats": self.format_dock, "markup": self.markup_dock,
+                    "processing": self.processing_dock, "print": self.print_dock}[mode]
+            dock.show()
+            dock.raise_()
+            self.mode_actions[mode].setChecked(True)
+            return
+        self.change_mode(mode)
+
+    def _sync_mode_actions(self, mode):
+        self.mode_actions.get(mode, self.mode_actions["formats"]).setChecked(True)
 
     def export_composition(self):
         self.finish_background_brush()
@@ -3963,28 +4046,32 @@ class PhotoStudio(QMainWindow):
         toolbar = QToolBar("Основная панель")
         toolbar.setObjectName("main_toolbar")
         toolbar.setMovable(False)
+        toolbar.setIconSize(QSize(20, 20))
+        toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.addToolBar(toolbar)
-
-        open_action = QAction("Открыть фото", self)
-        open_action.triggered.connect(self.open_photo)
-        toolbar.addAction(open_action)
-
-        folder_action = QAction("Открыть папку", self)
-        folder_action.triggered.connect(self.open_folder)
-        toolbar.addAction(folder_action)
+        self.main_toolbar = toolbar
+        toolbar.addAction(self.open_photo_action)
+        toolbar.addAction(self.open_folder_action)
         toolbar.addSeparator()
+        for mode in ("formats", "markup", "processing", "print"):
+            toolbar.addAction(self.mode_actions[mode])
+        spacer = QWidget(toolbar)
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        toolbar.addWidget(spacer)
+        toolbar.addAction(self.theme_toggle_action)
+        toolbar.addAction(self.shortcuts_action)
 
-        self.mode_combo = QComboBox()
+        # Preserve the existing mode/state interface; visible actions above
+        # share the same change_mode path and stay synchronized with it.
+        self.mode_combo = QComboBox(toolbar)
         self.mode_combo.addItems([
             "Форматы фотографий",
             "Разметка",
             "Обработка",
             "Раскладка на печатном листе",
         ])
-        self.mode_combo.currentTextChanged.connect(
-            self.on_mode_combo_changed
-        )
-        toolbar.addWidget(self.mode_combo)
+        self.mode_combo.currentTextChanged.connect(self.on_mode_combo_changed)
+        self.mode_combo.hide()
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         main_layout.addWidget(splitter)
@@ -4084,9 +4171,7 @@ class PhotoStudio(QMainWindow):
         self.file_preview = QLabel("Предпросмотр")
         self.file_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.file_preview.setMinimumHeight(80)
-        self.file_preview.setStyleSheet(
-            "background-color: #303030; color: white;"
-        )
+        self.file_preview.setObjectName("filePreview")
         self.left_splitter.addWidget(self.file_preview)
 
         self.left_splitter.setStretchFactor(0, 3)
@@ -4147,6 +4232,8 @@ class PhotoStudio(QMainWindow):
         format_row = QHBoxLayout()
 
         self.format_combo = QComboBox()
+        self.format_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.format_combo.setMinimumContentsLength(18)
         self.format_combo.setMaxVisibleItems(8)
         self.format_combo.currentIndexChanged.connect(self.on_format_selected)
         format_row.addWidget(self.format_combo, 1)
@@ -4189,7 +4276,10 @@ class PhotoStudio(QMainWindow):
         self.format_dock.setAllowedAreas(
             Qt.DockWidgetArea.AllDockWidgetAreas
         )
-        self.format_dock.setWidget(self.format_panel)
+        self.format_scroll = QScrollArea()
+        self.format_scroll.setWidgetResizable(True)
+        self.format_scroll.setWidget(self.format_panel)
+        self.format_dock.setWidget(self.format_scroll)
         self.addDockWidget(
             Qt.DockWidgetArea.RightDockWidgetArea,
             self.format_dock
@@ -4595,6 +4685,19 @@ class PhotoStudio(QMainWindow):
         )
         brush_layout.addWidget(self.background_erase_button)
 
+        history_row = QHBoxLayout()
+        self.background_undo_button = QPushButton("↶ Отменить")
+        self.background_undo_button.setToolTip("Отменить последний жест кисти (Ctrl+Z)")
+        self.background_undo_button.setEnabled(False)
+        self.background_undo_button.clicked.connect(lambda: self.undo_background_brush())
+        history_row.addWidget(self.background_undo_button)
+        self.background_redo_button = QPushButton("↷ Повторить")
+        self.background_redo_button.setToolTip("Повторить отменённый жест кисти (Ctrl+Shift+Z)")
+        self.background_redo_button.setEnabled(False)
+        self.background_redo_button.clicked.connect(lambda: self.undo_background_brush(redo=True))
+        history_row.addWidget(self.background_redo_button)
+        brush_layout.addLayout(history_row)
+
         # Размер кисти.
         self.background_brush_size_label = QLabel("Размер кисти: 30")
         brush_layout.addWidget(self.background_brush_size_label)
@@ -4646,13 +4749,21 @@ class PhotoStudio(QMainWindow):
         # Устанавливаем начальные настройки предпросмотра кисти.
         self.update_background_brush_settings()
 
-        self.processing_dock.setWidget(self.processing_panel)
+        # Keep all processing controls reachable on smaller windows without
+        # forcing the entire main window taller than the screen.
+        self.processing_scroll = QScrollArea()
+        self.processing_scroll.setWidgetResizable(True)
+        self.processing_scroll.setMinimumWidth(320)
+        self.processing_scroll.setWidget(self.processing_panel)
+        self.processing_dock.setWidget(self.processing_scroll)
 
         self.addDockWidget(
             Qt.DockWidgetArea.RightDockWidgetArea,
             self.processing_dock
         )
-
+        # Both panels remain available as tabs, while the active tool gets
+        # the full vertical space instead of squeezing the brush controls.
+        self.tabifyDockWidget(self.format_dock, self.processing_dock)
         self.processing_dock.hide()
 
         self.print_panel = PrintLayoutPanel(self.print_preview)
@@ -4693,11 +4804,11 @@ class PhotoStudio(QMainWindow):
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.print_dock)
         self.print_dock.hide()
 
-        view_menu = self.menuBar().addMenu("Вид")
-        view_menu.addAction(self.files_dock.toggleViewAction())
-        view_menu.addAction(self.format_dock.toggleViewAction())
-        view_menu.addAction(self.markup_dock.toggleViewAction())  
-        view_menu.addAction(self.processing_dock.toggleViewAction())        
+        for dock, icon_name in ((self.files_dock, "folder"), (self.format_dock, "sheet"),
+                                (self.markup_dock, "markup"), (self.processing_dock, "processing")):
+            dock_action = dock.toggleViewAction()
+            self._icon_actions.append((dock_action, icon_name))
+            self.view_menu.addAction(dock_action)
         self.statusBar().showMessage("Готово")
         # -------------------------------------------------
         # ГОРЯЧИЕ КЛАВИШИ ДЛЯ РАБОТЫ С ФОТОГРАФИЯМИ
@@ -4777,6 +4888,9 @@ class PhotoStudio(QMainWindow):
                     "Обработка" if self.photo_view.composition_locked else "Форматы фотографий"
                 )
                 self.mode_combo.blockSignals(False)
+            current = {"Форматы фотографий": "formats", "Разметка": "markup",
+                       "Обработка": "processing", "Раскладка на печатном листе": "print"}
+            self._sync_mode_actions(current[self.mode_combo.currentText()])
             return
         # Зафиксированную композицию можно вернуть в разметку только
         # через unlock_composition(), который сначала восстанавливает её состояние.
@@ -4806,13 +4920,11 @@ class PhotoStudio(QMainWindow):
                 self._forget_print_photo()
                 self.print_panel.clear_photo()
 
-        # В режиме обработки оставляем вкладку разметки доступной,
-        # но выбранной делаем вкладку обработки.
+        # The markup panel belongs to its own mode; in processing it would
+        # otherwise take space from the brush controls. It remains available
+        # via the mode and View menu without recreating any of its state.
         self.photo_view.set_markup_enabled(False)
-        if mode == "processing":
-            self.markup_dock.show()
-        else:
-            self.markup_dock.hide()
+        self.markup_dock.hide()
 
         if hasattr(self, "processing_dock"):
             self.processing_dock.hide()
@@ -4850,6 +4962,7 @@ class PhotoStudio(QMainWindow):
             self.mode_combo.blockSignals(True)
             self.mode_combo.setCurrentText(target_text)
             self.mode_combo.blockSignals(False)
+        self._sync_mode_actions(mode)
 
     def choose_background_color(self):
         # Запускаем глобальную пипетку, которая позволяет выбрать
@@ -4968,6 +5081,20 @@ class PhotoStudio(QMainWindow):
         self._brush_stroke_id = None
         self._brush_undo_stack.clear()
         self._brush_redo_stack.clear()
+        self._update_brush_history_controls()
+
+    def _update_brush_history_controls(self):
+        if not hasattr(self, "background_undo_button"):
+            return
+        available = (not self._brush_closed and self.background_mask_edit is not None
+                     and getattr(self, "background_source_pixmap", None) is not None
+                     and self._brush_stroke_id is None and not self._brush_work_pending())
+        self.background_undo_button.setEnabled(bool(available and self._brush_undo_stack))
+        self.background_redo_button.setEnabled(bool(available and self._brush_redo_stack))
+
+    def _disable_brush_history_controls(self):
+        self.background_undo_button.setEnabled(False)
+        self.background_redo_button.setEnabled(False)
 
     def _ensure_brush_session(self):
         if self._brush_session is not None:
@@ -4998,6 +5125,8 @@ class PhotoStudio(QMainWindow):
         if self._brush_stroke_id is None:
             self._brush_next_stroke_id += 1
             self._brush_stroke_id = self._brush_next_stroke_id
+            # Only touch the controls once per gesture, not on every segment.
+            self._disable_brush_history_controls()
         job = self._new_brush_job("brush")
         job.update(start=start, end=end, type=brush_type, size=brush_size,
                    softness=brush_softness, stroke_id=self._brush_stroke_id)
@@ -5030,6 +5159,7 @@ class PhotoStudio(QMainWindow):
         if self.background_mask_edit is None or self.background_source_pixmap is None:
             return
         self.finish_background_brush()
+        self._disable_brush_history_controls()
         self._enqueue_brush_job(self._new_brush_job("redo" if redo else "undo"))
 
     @staticmethod
@@ -5085,6 +5215,7 @@ class PhotoStudio(QMainWindow):
             QTimer.singleShot(0, invoke)
         if not actions and report_finished:
             self.statusBar().showMessage("Коррекция маски завершена", 2000)
+        self._update_brush_history_controls()
 
     def _brush_job_is_current(self, job):
         return (not self._brush_closed and job["generation"] == self._brush_generation
@@ -5133,6 +5264,7 @@ class PhotoStudio(QMainWindow):
             self._brush_undo_stack.clear()
             self._brush_redo_stack.clear()
             self.background_mask_feather = MaskFeather(self.background_mask_feather.max_width_fraction)
+            self._update_brush_history_controls()
             self.statusBar().showMessage("Не удалось применить мазок")
             QMessageBox.warning(
                 self, "Кисть",
@@ -5579,6 +5711,7 @@ class PhotoStudio(QMainWindow):
         self._brush_session = None
         self._brush_undo_stack.clear()
         self._brush_redo_stack.clear()
+        self._update_brush_history_controls()
 
         start = (int(round(start_pos.x())), int(round(start_pos.y()))) if start_pos is not None else None
         end = (int(round(end_pos.x())), int(round(end_pos.y())))
