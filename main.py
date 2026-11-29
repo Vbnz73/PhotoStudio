@@ -2802,7 +2802,11 @@ def _write_export_image(path, image, image_format):
         if not target.commit():
             raise OSError(target.errorString())
     except Exception:
-        target.cancelWriting()
+        if target.isOpen():
+            # cancelWriting only marks an error; commit closes the device and
+            # discards its temporary file even if something retains QSaveFile.
+            target.cancelWriting()
+            target.commit()
         raise
 
 

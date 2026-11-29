@@ -687,6 +687,14 @@ class ExportUiTests(unittest.TestCase):
             writer.return_value.write.return_value = False
             writer.return_value.errorString.return_value = "codec unavailable"
             result = self.export(target)
+            writer.assert_called_once()
+            # Mock.call_args retains the QSaveFile even after the export fails.
+            # Cleanup must not depend on the mock or its cycles being collected.
+            retained_file = writer.call_args.args[0]
+            self.assertIsInstance(retained_file, studio.QSaveFile)
+            self.assertFalse(retained_file.isOpen())
+            self.assertEqual(retained_file.handle(), -1)
+            self.assertEqual(list(self.folder.glob("existing.png.*")), [])
         result["critical"].assert_called_once()
         self.assertIn("codec unavailable", result["critical"].call_args.args[2])
         self.assertEqual(target.read_bytes(), b"must remain")
@@ -695,17 +703,122 @@ class ExportUiTests(unittest.TestCase):
         self.assertIsNone(self.window._export_size)
         self.assertIsNone(self.window._export_cache)
 
+    def test_failed_writer_allows_directory_cleanup_while_mock_retains_device(self):
+        image = QImage(4, 3, QImage.Format.Format_RGBA8888)
+        image.fill(QColor("red"))
+        with patch.object(studio, "QImageWriter") as writer:
+            def write_partial(_image):
+                device = writer.call_args.args[0]
+                data = b"partial image data"
+                self.assertEqual(device.write(data), len(data))
+                return False
+
+            writer.return_value.write.side_effect = write_partial
+            writer.return_value.errorString.return_value = "synthetic writer failure"
+            with tempfile.TemporaryDirectory(dir=self.folder) as directory:
+                target = Path(directory) / "existing.png"
+                target.write_bytes(b"must remain")
+                with self.assertRaisesRegex(OSError, "synthetic writer failure"):
+                    studio._write_export_image(str(target), image, "png")
+                retained_file = writer.call_args.args[0]
+                self.assertFalse(retained_file.isOpen())
+                self.assertEqual(retained_file.handle(), -1)
+                self.assertEqual(target.read_bytes(), b"must remain")
+                self.assertEqual(list(Path(directory).iterdir()), [target])
+            # TemporaryDirectory.cleanup ran while the mock still held its args.
+            self.assertFalse(Path(directory).exists())
+            self.assertIs(writer.call_args.args[0], retained_file)
+
+    def test_writer_exceptions_close_retained_device_and_keep_existing_destination(self):
+        document = self.lock_synthetic_photo()
+        before = self.window.composite_renderer.render(document)
+        for stage in ("constructor", "write", "quality"):
+            with self.subTest(stage=stage):
+                extension = "jpg" if stage == "quality" else "png"
+                target = self.folder / f"failed-{stage}.{extension}"
+                target.write_bytes(b"must remain")
+                message = f"synthetic {stage} error"
+                with patch.object(studio, "QImageWriter") as writer:
+                    if stage == "constructor":
+                        writer.side_effect = RuntimeError(message)
+                    elif stage == "write":
+                        writer.return_value.write.side_effect = RuntimeError(message)
+                    else:
+                        writer.return_value.setQuality.side_effect = RuntimeError(message)
+                    result = self.export(
+                        target, selected_filter=(studio.EXPORT_JPEG_FILTER
+                                                 if extension == "jpg" else studio.EXPORT_PNG_FILTER)
+                    )
+                    writer.assert_called_once()
+                    retained_file = writer.call_args.args[0]
+                    self.assertFalse(retained_file.isOpen())
+                    self.assertEqual(retained_file.handle(), -1)
+                    self.assertEqual(list(self.folder.glob(f"{target.name}.*")), [])
+                result["critical"].assert_called_once()
+                self.assertIn(message, result["critical"].call_args.args[2])
+                self.assertEqual(target.read_bytes(), b"must remain")
+                self.assertEqual(self.source_path.read_bytes(), self.source_bytes)
+                self.assertEqual(self.window.composite_renderer.render(document), before)
+                self.assertIsNone(self.window._export_size)
+                self.assertIsNone(self.window._export_cache)
+
+    def test_real_writer_failure_closes_retained_device_and_keeps_destination(self):
+        document = self.lock_synthetic_photo()
+        before = self.window.composite_renderer.render(document)
+        target = self.folder / "unsupported-writer.png"
+        target.write_bytes(b"must remain")
+        real_writer = studio.QImageWriter
+        created = []
+
+        def create_unsupported_writer(device, _image_format):
+            writer = real_writer(device, b"photostudio-unsupported-format")
+            created.append(writer)
+            return writer
+
+        with patch.object(studio, "QImageWriter", side_effect=create_unsupported_writer) as factory:
+            result = self.export(target)
+            factory.assert_called_once()
+            retained_file = factory.call_args.args[0]
+            self.assertIs(created[0].device(), retained_file)
+            self.assertFalse(retained_file.isOpen())
+            self.assertEqual(retained_file.handle(), -1)
+            self.assertEqual(list(self.folder.glob(f"{target.name}.*")), [])
+            result["critical"].assert_called_once()
+            self.assertIn(created[0].errorString(), result["critical"].call_args.args[2])
+        self.assertEqual(target.read_bytes(), b"must remain")
+        self.assertEqual(self.source_path.read_bytes(), self.source_bytes)
+        self.assertEqual(self.window.composite_renderer.render(document), before)
+        self.assertIsNone(self.window._export_size)
+        self.assertIsNone(self.window._export_cache)
+
     def test_commit_failure_keeps_existing_destination(self):
         self.lock_synthetic_photo()
-        target = self.folder / "cannot-commit.png"
-        target.write_bytes(b"old file")
-        with patch.object(studio.QSaveFile, "commit", return_value=False) as commit:
-            result = self.export(target)
-        commit.assert_called_once()
-        result["critical"].assert_called_once()
-        self.assertEqual(target.read_bytes(), b"old file")
-        self.assertEqual(self.source_path.read_bytes(), self.source_bytes)
-        self.assertIsNone(self.window._export_size)
+        real_commit = studio.QSaveFile.commit
+        for closed_by_commit in (False, True):
+            with self.subTest(closed_by_commit=closed_by_commit):
+                target = self.folder / f"cannot-commit-{closed_by_commit}.png"
+                target.write_bytes(b"old file")
+                calls = []
+
+                def failed_commit(save_file):
+                    calls.append(save_file)  # Retain the actual device as a mock would.
+                    if len(calls) == 1 and not closed_by_commit:
+                        return False  # Simulate a failure that leaves it open.
+                    if len(calls) == 1:
+                        save_file.cancelWriting()  # Real Qt failure closes the device.
+                    return real_commit(save_file)
+
+                with patch.object(studio.QSaveFile, "commit", new=failed_commit):
+                    result = self.export(target)
+                self.assertEqual(len(calls), 1 if closed_by_commit else 2)
+                self.assertTrue(all(save_file is calls[0] for save_file in calls))
+                self.assertFalse(calls[0].isOpen())
+                self.assertEqual(calls[0].handle(), -1)
+                self.assertEqual(list(self.folder.glob(f"{target.name}.*")), [])
+                result["critical"].assert_called_once()
+                self.assertEqual(target.read_bytes(), b"old file")
+                self.assertEqual(self.source_path.read_bytes(), self.source_bytes)
+                self.assertIsNone(self.window._export_size)
 
     def test_unwritable_destination_reports_error_without_success_state(self):
         self.lock_synthetic_photo()
