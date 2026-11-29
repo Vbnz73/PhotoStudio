@@ -32,7 +32,7 @@ class PrintLayoutGeometryTests(unittest.TestCase):
                                 for rect in layout.photo_rectangles()))
             self.assertFalse(layout.crop_marks_incomplete)
 
-    def test_a4_and_manual_grid_are_centered_in_asymmetric_available_area(self):
+    def test_a4_and_manual_grid_are_centered_horizontally_and_start_at_top_field(self):
         maximum = calculate_print_layout(210, 297, self.photo,
                                          left_mm=4, right_mm=7, top_mm=2, bottom_mm=5,
                                          gap_x_mm=1, gap_y_mm=Decimal("2.5"))
@@ -50,7 +50,8 @@ class PrintLayoutGeometryTests(unittest.TestCase):
         bottom_space = (layout.sheet_size.height_px - layout.bottom_px -
                         layout.origin_y - layout.grid_height)
         self.assertIn(right_space - left_space, (0, 1))
-        self.assertIn(bottom_space - top_space, (0, 1))
+        self.assertEqual(top_space, 0)
+        self.assertGreaterEqual(bottom_space, 0)
         first, second = layout.photo_rect(0, 0), layout.photo_rect(0, 1)
         lower = layout.photo_rect(1, 0)
         self.assertEqual(second.x - first.right, layout.gap_x_px)
@@ -157,9 +158,8 @@ class PrintLayoutGeometryTests(unittest.TestCase):
             self.assertEqual(layout.count, max_cols * max_rows)
             if layout.count:
                 extra_x = sheet_width - left - right - layout.grid_width
-                extra_y = sheet_height - top - bottom - layout.grid_height
                 self.assertEqual(layout.origin_x, left + extra_x // 2)
-                self.assertEqual(layout.origin_y, top + extra_y // 2)
+                self.assertEqual(layout.origin_y, top)
                 self.assertEqual((layout.photo_rect(0, 0).width, layout.photo_rect(0, 0).height),
                                  (photo_width, photo_height))
 

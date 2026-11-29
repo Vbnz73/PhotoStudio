@@ -49,8 +49,10 @@ from photo_export import (
     MIN_DPI, MAX_DPI, calculate_export_size, estimate_print_size_mm,
     prepare_export_image, set_image_dpi,
 )
-from print_layout import render_print_sheet
-from print_layout_ui import PrintLayoutPanel, PrintSheetPreview
+from print_layout import render_print_sheet, selected_block
+from print_layout_ui import PrintConfirmationDialog, PrintLayoutPanel, PrintPhotoFormatDialog, PrintSheetPreview
+from print_physical import assess_print, create_printer, print_to_printer, printer_geometry
+from PySide6.QtPrintSupport import QPrintDialog
 from mask_feather import MaskFeather
 
 
@@ -2547,9 +2549,9 @@ class ExportOptionsDialog(QDialog):
     """PPI and explicit re-selection of the locked physical format."""
 
     def __init__(self, format_info, previous_size=None, parent=None,
-                 selection_changed=False):
+                 selection_changed=False, for_print=False):
         super().__init__(parent)
-        self.setWindowTitle("Параметры экспорта")
+        self.setWindowTitle("Параметры фотографии для листа" if for_print else "Параметры экспорта")
         self.format_info = format_info
         self.previous_size = previous_size
         self._size = None
@@ -2573,7 +2575,7 @@ class ExportOptionsDialog(QDialog):
         )
         description.setTextFormat(Qt.TextFormat.PlainText)
         description.setWordWrap(True)
-        layout.addRow("Зафиксированный формат:", description)
+        layout.addRow("Формат для листа:" if for_print else "Зафиксированный формат:", description)
         if selection_changed:
             notice = QLabel(
                 "Формат в списке изменён после фиксации. "
@@ -2588,7 +2590,8 @@ class ExportOptionsDialog(QDialog):
         layout.addRow("Разрешение, PPI:", self.ppi_spin)
 
         self.recalculate_check = QCheckBox(
-            "Пересчитать пиксели по зафиксированному формату", self
+            "Пересчитать пиксели по формату листа" if for_print
+            else "Пересчитать пиксели по зафиксированному формату", self
         )
         self.recalculate_check.setChecked(self.baseline_size is None)
         self.recalculate_check.setEnabled(self.baseline_size is not None)
@@ -2708,6 +2711,7 @@ class PhotoStudio(QMainWindow):
         self._print_size = None
         self._print_signature = None
         self._print_image = None
+        self._print_format_info = None
         self._format_dock_was_visible = None
         self.composite_renderer = CompositeRenderer()
         # background_mask_edit is M_edit: the source mask modified by brushes.
@@ -3272,6 +3276,7 @@ class PhotoStudio(QMainWindow):
         self._print_size = None
         self._print_signature = None
         self._print_image = None
+        self._print_format_info = None
 
     def _print_source_signature(self, document, dpi):
         """Apply pending background work and identify the actual composite."""
@@ -3293,7 +3298,7 @@ class PhotoStudio(QMainWindow):
             raise RuntimeError("Не удалось создать композит документа")
         return hashlib.sha256(composite.constBits()).digest()
 
-    def _set_print_photo(self, document, size, signature, format_info):
+    def _set_print_photo(self, document, size, signature, format_info, *, replace_pending=False):
         """Reuse a prepared raster when only PPI changes; never resample copies."""
         image = None
         same_print_raster = (
@@ -3318,21 +3323,38 @@ class PhotoStudio(QMainWindow):
                 document, size.width_px, size.height_px, "px", size.dpi,
                 image_format="png",
             )
+        # An explicit user choice can replace a deferred template photo (e.g.
+        # when preparing its saved raster failed). Keep it on failure and only
+        # publish the new main-window state after the panel accepted the image.
+        panel = self.print_panel
+        pending = panel.pending_template_photo
+        if replace_pending:
+            panel.pending_template_photo = None
+        try:
+            panel.set_photo(size, image, format_info)
+        except Exception:
+            panel.pending_template_photo = pending
+            raise
         self._print_document = document
         self._print_size = size
         self._print_signature = signature
         self._print_image = image
-        self.print_panel.set_photo(size, image, format_info)
+        self._print_format_info = copy.deepcopy(panel.photo_format_info)
+        panel.source_paths = (document.source_path, getattr(self, "current_photo_path", None))
 
     def _enter_print_layout(self):
         document = self.photo_document
+        self.print_panel.source_paths = (document.source_path if document else None,
+                                         getattr(self, "current_photo_path", None))
         if document is None or not self.photo_view.composition_locked:
             self._forget_print_photo()
             self.print_panel.clear_photo()
             return
         if self._print_document is not document:
             self._forget_print_photo()
-        format_info = document.metadata.get("export_format")
+        pending_photo = self.print_panel.pending_template_photo
+        format_info = (pending_photo["format"] if pending_photo else
+                       self._print_format_info or document.metadata.get("export_format"))
         if not isinstance(format_info, dict):
             self.print_panel.clear_photo(
                 "У композиции нет формата. Вернитесь в разметку, выберите формат "
@@ -3340,10 +3362,14 @@ class PhotoStudio(QMainWindow):
             )
             return
         try:
-            size = self._print_size or self._export_size or calculate_export_size(
-                format_info.get("width"), format_info.get("height"),
-                format_info.get("units", "mm"), 300,
-            )
+            if pending_photo:
+                size = calculate_export_size(pending_photo["width_px"], pending_photo["height_px"],
+                                             "px", pending_photo["dpi"])
+            else:
+                size = self._print_size or self._export_size or calculate_export_size(
+                    format_info.get("width"), format_info.get("height"),
+                    format_info.get("units", "mm"), 300,
+                )
         except (ValueError, TypeError, OverflowError) as error:
             self.print_panel.clear_photo(
                 f"Размер при 300 PPI недоступен: {error}\nВыберите размер и PPI вручную.",
@@ -3360,19 +3386,63 @@ class PhotoStudio(QMainWindow):
                 "Повторите выбор размера и PPI.", can_choose_size=True,
             )
 
+    def _apply_print_template_photo(self, spec):
+        """Prepare a template's saved raster and format, without touching single export."""
+        document = self.photo_document
+        if document is None or not self.photo_view.composition_locked:
+            raise ValueError("Сначала зафиксируйте композицию для шаблона.")
+        size = calculate_export_size(spec["width_px"], spec["height_px"], "px", spec["dpi"])
+        signature = self._print_source_signature(document, size.dpi)
+        self._set_print_photo(document, size, signature, spec["format"])
+
+    def choose_print_photo_format(self):
+        """Choose a separate output size for this sheet, without changing the document/export."""
+        document = self.photo_document
+        if document is None or not self.photo_view.composition_locked:
+            QMessageBox.warning(self, "Печатный лист", "Сначала зафиксируйте композицию.")
+            return
+        if self._print_document is document and not self._print_preview_is_fresh():
+            return
+        format_info = self._print_format_info or document.metadata.get("export_format")
+        if not isinstance(format_info, dict):
+            QMessageBox.warning(self, "Печатный лист", "У композиции нет формата.")
+            return
+        dpi = self._print_size.dpi if self._print_document is document and self._print_size else 300
+        dialog = PrintPhotoFormatDialog(self.formats, format_info, dpi, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        chosen_format, size = dialog.selected()
+        if not isinstance(chosen_format, dict) or size is None:
+            QMessageBox.warning(self, "Печатный лист", "Некорректный формат фотографии.")
+            return
+        if self.photo_document is not document or not self.photo_view.composition_locked:
+            QMessageBox.warning(self, "Печатный лист", "Композиция изменилась. Начните заново.")
+            return
+        try:
+            signature = self._print_source_signature(document, size.dpi)
+            self._set_print_photo(document, size, signature, chosen_format, replace_pending=True)
+        except Exception as error:
+            QMessageBox.critical(
+                self, "Печатный лист",
+                f"Не удалось подготовить фотографию:\n{str(error) or type(error).__name__}",
+            )
+
     def choose_print_photo_size(self):
         document = self.photo_document
         if document is None or not self.photo_view.composition_locked:
             QMessageBox.warning(self, "Печатный лист", "Сначала зафиксируйте композицию.")
             return
-        format_info = document.metadata.get("export_format")
+        locked_format = document.metadata.get("export_format")
+        format_info = (self._print_format_info if self._print_document is document
+                       else locked_format) or locked_format
         if not isinstance(format_info, dict):
             QMessageBox.warning(self, "Печатный лист", "У композиции нет формата.")
             return
         previous_size = self._print_size if self._print_document is document else self._export_size
         options = ExportOptionsDialog(
             format_info, previous_size, self,
-            selection_changed=format_info != self.format_combo.currentData(),
+            selection_changed=(format_info == locked_format and format_info != self.format_combo.currentData()),
+            for_print=True,
         )
         if options.exec() != QDialog.DialogCode.Accepted:
             return
@@ -3385,7 +3455,7 @@ class PhotoStudio(QMainWindow):
             return
         try:
             signature = self._print_source_signature(document, size.dpi)
-            self._set_print_photo(document, size, signature, format_info)
+            self._set_print_photo(document, size, signature, format_info, replace_pending=True)
         except Exception as error:
             QMessageBox.critical(
                 self, "Печатный лист",
@@ -3406,7 +3476,7 @@ class PhotoStudio(QMainWindow):
         try:
             signature = self._print_source_signature(document, self._print_size.dpi)
             if signature != self._print_signature:
-                format_info = document.metadata.get("export_format")
+                format_info = self._print_format_info or document.metadata.get("export_format")
                 if not isinstance(format_info, dict):
                     raise ValueError("У композиции нет формата.")
                 self._set_print_photo(document, self._print_size, signature, format_info)
@@ -3427,6 +3497,9 @@ class PhotoStudio(QMainWindow):
         layout = self.print_panel.current_layout
         if layout is None or not layout.count or self._print_image is None:
             QMessageBox.warning(self, "Печатный лист", "На листе нет подготовленных фотографий.")
+            return
+        if layout.validation_errors:
+            QMessageBox.warning(self, "Печатный лист", "\n".join(layout.validation_errors))
             return
         if not self._print_preview_is_fresh():
             return
@@ -3497,6 +3570,84 @@ class PhotoStudio(QMainWindow):
             f"{layout.sheet_size.width_px} × {layout.sheet_size.height_px} px, "
             f"{layout.sheet_size.dpi} PPI)"
         )
+
+    def print_sheet(self, *, selected_only=False):
+        """Use the native print dialog and send the current geometry at 100%."""
+        panel = self.print_panel
+        layout = panel.current_layout
+        if layout is None or not layout.count or self._print_image is None:
+            QMessageBox.warning(self, "Печать", "На листе нет подготовленных фотографий.")
+            return
+        if layout.validation_errors:
+            QMessageBox.warning(self, "Печать", "\n".join(layout.validation_errors))
+            return
+        if not self._print_preview_is_fresh():
+            return
+        selected = frozenset(panel.preview.selected_slots)
+        try:
+            output_layout = selected_block(layout, selected) if selected_only else layout
+        except ValueError as error:
+            QMessageBox.warning(self, "Печать блоков", str(error))
+            return
+        document, photo = self._print_document, self._print_image
+        paper_type = panel.paper_combo.currentData()
+        paper_label = panel.paper_combo.currentText()
+
+        def snapshot_is_current():
+            if not self._print_preview_is_fresh():
+                return False
+            if (self._print_document is not document or self._print_image is not photo or
+                    panel.current_layout != layout or panel.paper_combo.currentData() != paper_type or
+                    (selected_only and frozenset(panel.preview.selected_slots) != selected)):
+                QMessageBox.warning(
+                    self, "Печать", "Раскладка или настройки изменились. Проверьте предпросмотр и начните печать снова."
+                )
+                return False
+            return True
+
+        try:
+            printer = create_printer(output_layout)
+            dialog = QPrintDialog(printer, self)
+            dialog.setWindowTitle("Печать выбранных фото" if selected_only else "Печать листа")
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            # Native print dialogs and confirmation dialogs process UI events.
+            if not snapshot_is_current():
+                return
+            output_path = printer.outputFileName()
+            if output_path and any(_same_export_path(output_path, source) for source in (
+                    document.source_path, getattr(self, "current_photo_path", None))):
+                QMessageBox.warning(self, "Печать", "Нельзя перезаписать исходную фотографию печатью в файл.")
+                return
+            geometry = printer_geometry(printer)
+            assessment = assess_print(output_layout, geometry)
+            if assessment.errors:
+                QMessageBox.warning(self, "Печать невозможна", "\n\n".join(assessment.errors))
+                return
+            confirmation = PrintConfirmationDialog(output_layout, photo, geometry, assessment, paper_label, self)
+            if confirmation.exec() != QDialog.DialogCode.Accepted:
+                return
+            if not snapshot_is_current():
+                return
+            if (printer.outputFileName() != output_path or printer_geometry(printer) != geometry):
+                QMessageBox.warning(self, "Печать", "Настройки принтера изменились. Начните печать снова.")
+                return
+            if output_path and any(_same_export_path(output_path, source) for source in (
+                    document.source_path, getattr(self, "current_photo_path", None))):
+                QMessageBox.warning(self, "Печать", "Нельзя перезаписать исходную фотографию печатью в файл.")
+                return
+            print_to_printer(printer, output_layout, photo,
+                             blank_edge_confirmed=confirmation.blank_edge_confirmed())
+        except Exception as error:
+            QMessageBox.critical(self, "Ошибка печати", f"Не удалось отправить лист:\n{str(error) or type(error).__name__}")
+            return
+        self.statusBar().showMessage(
+            f"Задание отправлено на принтер: {geometry.name} ({output_layout.count} фото, "
+            f"масштаб 100%, {output_layout.sheet_size.dpi} PPI)"
+        )
+
+    def print_selected_blocks(self):
+        self.print_sheet(selected_only=True)
 
     def open_format_settings(self):
         dialog = FormatSettingsDialog(self.formats, self)
@@ -4220,17 +4371,31 @@ class PhotoStudio(QMainWindow):
         self.processing_dock.hide()
 
         self.print_panel = PrintLayoutPanel(self.print_preview)
+        self.print_panel.source_paths_provider = lambda: (
+            self.photo_document.source_path if self.photo_document else None,
+            getattr(self, "current_photo_path", None),
+        )
+        self.print_panel.template_photo_loader = self._apply_print_template_photo
+        self.print_panel.photoFormatRequested.connect(self.choose_print_photo_format)
         self.print_panel.sizeRequested.connect(self.choose_print_photo_size)
         self.print_panel.saveRequested.connect(self.save_print_sheet)
+        self.print_panel.printRequested.connect(self.print_sheet)
+        self.print_panel.printBlocksRequested.connect(self.print_selected_blocks)
         print_scroll = QScrollArea()
         print_scroll.setWidgetResizable(True)
         print_scroll.setWidget(self.print_panel)
-        # Кнопка доступна и при небольшой высоте окна; прокручиваются настройки.
-        self.print_panel.layout().removeWidget(self.print_panel.save_button)
+        # Действия доступны и при небольшой высоте окна; прокручиваются настройки.
+        for button in (self.print_panel.print_button, self.print_panel.print_blocks_button,
+                       self.print_panel.save_button):
+            self.print_panel.layout().removeWidget(button)
         print_container = QWidget()
         print_container_layout = QVBoxLayout(print_container)
         print_container_layout.setContentsMargins(0, 0, 0, 0)
         print_container_layout.addWidget(print_scroll, 1)
+        print_actions = QHBoxLayout()
+        print_actions.addWidget(self.print_panel.print_button)
+        print_actions.addWidget(self.print_panel.print_blocks_button)
+        print_container_layout.addLayout(print_actions)
         print_container_layout.addWidget(self.print_panel.save_button)
         self.print_dock = QDockWidget("Печатный лист", self)
         self.print_dock.setObjectName("print_dock")
