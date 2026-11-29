@@ -11,6 +11,7 @@ from PySide6.QtCore import (
     Qt,
     QSize,
     QEvent,
+    Signal,
 )
 
 
@@ -18,6 +19,7 @@ from PySide6.QtCore import (
 THUMBNAIL_SIZE = 60
 
 class PhotoGrid(QListWidget):
+    visibleAreaChanged = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -142,6 +144,11 @@ class PhotoGrid(QListWidget):
     # -----------------------------------------------------
 
     def eventFilter(self, watched, event):
+
+        if watched is self.viewport() and event.type() in (
+            QEvent.Type.Resize, QEvent.Type.Show
+        ):
+            self.visibleAreaChanged.emit()
 
         if watched is self.viewport():
             if event.type() in (

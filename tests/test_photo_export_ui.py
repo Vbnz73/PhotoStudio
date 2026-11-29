@@ -63,7 +63,9 @@ class ExportUiTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="photostudio-ui-export-")
         self.folder = Path(self.temporary.name)
-        self.env = patch.dict(os.environ, {"APPDATA": str(self.folder)})
+        self.env = patch.dict(os.environ, {
+            "APPDATA": str(self.folder), "LOCALAPPDATA": str(self.folder),
+        })
         self.env.start()
         # Avoid both real Windows application settings and a real format store.
         settings = QSettings(str(self.folder / "settings.ini"), QSettings.Format.IniFormat)

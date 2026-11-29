@@ -1,5 +1,7 @@
 import math
 
+import numpy as np
+
 from PySide6.QtWidgets import QWidget
 
 from PySide6.QtGui import (
@@ -27,6 +29,7 @@ class MarkupView(QWidget):
         self.setMinimumSize(400, 300)
         self.setMouseTracking(True)
         self.pixmap = QPixmap()
+        self._next_photo_paint_trace = None
         self.rotation_angle = 0.0        
         self.markup_enabled = False
         self.composition_locked = False
@@ -86,8 +89,10 @@ class MarkupView(QWidget):
         self.background_brush_size = 30
         self.background_brush_softness = 50
 
-        # Общая маска удаления фона.
-        self.background_mask = None
+        # Общая маска удаления фона. The overlay is cached at source resolution.
+        self._background_mask = None
+        self._background_overlay = None
+        self._background_overlay_source = None
 
         # Состояние рисования маски мышью.
         self.background_brush_dragging = False
@@ -95,6 +100,40 @@ class MarkupView(QWidget):
 
         # Связь с обработчиком маски в главном окне.
         self.background_brush_callback = None
+
+    @property
+    def background_mask(self):
+        return self._background_mask
+
+    @background_mask.setter
+    def background_mask(self, mask):
+        self._background_mask = mask
+        self._background_overlay = None
+        self._background_overlay_source = None
+
+    def _get_background_overlay(self):
+        """Cache the exact original overlay, also detecting in-place mask edits."""
+        mask = self.background_mask
+        if mask is None:
+            return None
+        if (self._background_overlay is not None
+                and np.array_equal(mask, self._background_overlay_source)):
+            return self._background_overlay
+
+        mask_height, mask_width = mask.shape
+        mask_image = QImage(
+            mask.data, mask_width, mask_height, mask.strides[0],
+            QImage.Format.Format_Grayscale8,
+        ).copy()
+        mask_image.invertPixels()
+        overlay = QImage(mask_width, mask_height, QImage.Format.Format_ARGB32)
+        overlay.fill(QColor(255, 50, 50, 110))
+        overlay.setAlphaChannel(mask_image)
+        self._background_overlay = overlay
+        # A snapshot lets the cache remain correct even if a caller mutates the
+        # public NumPy mask in place, rather than assigning a replacement.
+        self._background_overlay_source = mask.copy()
+        return overlay
 
     def set_corner(
         self,
@@ -119,6 +158,10 @@ class MarkupView(QWidget):
 
         self.update()
 
+
+    def trace_next_photo_paint(self, trace):
+        """Log only the first paint after opening, not routine mouse repaints."""
+        self._next_photo_paint_trace = trace
 
     def set_photo(self, pixmap):
         self.pixmap = pixmap
@@ -545,6 +588,14 @@ class MarkupView(QWidget):
         painter.restore()
 
     def paintEvent(self, event):
+        trace = self._next_photo_paint_trace
+        self._next_photo_paint_trace = None
+        if trace is None:
+            return self._paint_photo_event(event)
+        with trace.stage("workspace_paint"):
+            return self._paint_photo_event(event)
+
+    def _paint_photo_event(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.fillRect(self.rect(), QColor(45, 45, 45))
@@ -602,28 +653,7 @@ class MarkupView(QWidget):
             self.background_mask is not None
             and self.background_brush_enabled
         ):
-            mask_height, mask_width = self.background_mask.shape
-
-            mask_image = QImage(
-                self.background_mask.data,
-                mask_width,
-                mask_height,
-                self.background_mask.strides[0],
-                QImage.Format.Format_Grayscale8
-            ).copy()
-
-            # Инвертируем маску: красным показываем удалённые участки.
-            mask_image.invertPixels()
-
-            overlay = QImage(
-                mask_width,
-                mask_height,
-                QImage.Format.Format_ARGB32
-            )
-            overlay.fill(QColor(255, 50, 50, 110))
-            overlay.setAlphaChannel(mask_image)
-
-            painter.drawImage(target, overlay)
+            painter.drawImage(target, self._get_background_overlay())
 
         # Отображаем контур кисти при ручной коррекции.
         if self.background_brush_enabled:

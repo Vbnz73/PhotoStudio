@@ -5,7 +5,7 @@ from typing import Any, Dict, Iterable, Optional
 import uuid
 
 import numpy as np
-from PySide6.QtCore import QRectF, QSize, Qt
+from PySide6.QtCore import QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QImage, QPainter
 
 
@@ -232,6 +232,30 @@ class CompositeRenderer:
             pixels.data, width, height, pixels.strides[0],
             QImage.Format.Format_RGBA8888,
         ).copy()
+
+    def render_region(self, document: PhotoDocument, rect: QRect) -> QImage:
+        """Render an unscaled canvas rectangle using exactly the normal layer path."""
+        if not isinstance(document, PhotoDocument):
+            raise TypeError("document must be a PhotoDocument")
+        bounds = QRect(0, 0, document.canvas_size.width(), document.canvas_size.height())
+        rect = QRect(rect).intersected(bounds)
+        if rect.isEmpty():
+            return QImage()
+        result = QImage(rect.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        result.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(result)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        try:
+            for layer in document.layers:
+                if not layer.visible or layer.opacity <= 0:
+                    continue
+                image = self._masked_image(layer._image.copy(rect), layer._mask.copy(rect))
+                image = image.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+                painter.setOpacity(layer.opacity)
+                painter.drawImage(0, 0, image)
+        finally:
+            painter.end()
+        return result.copy()
 
     def render(self, document: PhotoDocument,
                output_size: Optional[QSize] = None) -> QImage:
