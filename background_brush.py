@@ -27,6 +27,50 @@ _FOOTPRINT_CACHE_ENTRY_LIMIT = 4 * 1024 * 1024
 _FOOTPRINT_CACHE_LOCK = threading.Lock()
 
 
+def _fft_integer_pass(source, weights, axis, maximum):
+    """Exact integer convolution via bounded double-precision FFT row blocks.
+
+    Gaussian coefficients and inputs are integers. We round each result back
+    to an integer only when every FFT residual is safely below half a unit;
+    otherwise the caller falls back to the original full-canvas OpenCV path.
+    Blocking bounds temporary memory even for a large full-resolution brush.
+    """
+    rows = source if axis == 1 else source.T
+    count, width = rows.shape
+    if width == 1:
+        output = rows.astype(np.uint32) * 256
+        return output if axis == 1 else output.T
+
+    radius = len(weights) // 2
+    fft_size = cv2.getOptimalDFTSize(width + 4 * radius)
+    if fft_size < width + 4 * radius:
+        raise ValueError("Gaussian FFT is too large")
+    spectrum = np.fft.rfft(weights.astype(np.float64), n=fft_size)
+    output = np.empty((count, width), dtype=np.uint32)
+    block_rows = max(1, min(64, (24 * 1024 * 1024) // (fft_size * 32)))
+    for first in range(0, count, block_rows):
+        block = rows[first:first + block_rows].astype(np.float64)
+        block = np.pad(block, ((0, 0), (radius, radius)), mode="reflect")
+        result = np.fft.irfft(
+            np.fft.rfft(block, n=fft_size, axis=1) * spectrum,
+            n=fft_size, axis=1,
+        )[:, len(weights) - 1:len(weights) - 1 + width]
+        rounded = np.rint(result)
+        if (not np.all(np.isfinite(result))
+                or np.any(np.abs(result - rounded) >= 0.125)
+                or np.any(rounded < 0) or np.any(rounded > maximum)):
+            raise ValueError("Non-exact Gaussian FFT intermediate")
+        output[first:first + block_rows] = rounded.astype(np.uint32)
+    return output if axis == 1 else output.T
+
+
+def _exact_fft_blur(layer, weights):
+    """The same separable 8-bit fixed-point Gaussian for very large kernels."""
+    horizontal = _fft_integer_pass(layer, weights, 1, 65280)
+    vertical = _fft_integer_pass(horizontal, weights, 0, 16711680)
+    return ((vertical + 32768) >> 16).astype(np.uint8)
+
+
 def _exact_fixedpoint_blur(layer, weights):
     """OpenCV 5's accurate uint8 Gaussian, evaluated as integer sums.
 
@@ -126,7 +170,6 @@ def brush_footprint(shape, start, end, brush_size, brush_softness, *, force_full
     )
     check_kernel = os.environ.get("OPENCV_GAUSSIANBLUR_CHECK_BITEXACT_KERNELS", "").lower()
     supported = supported and check_kernel in ("", "0", "false", "no", "off")
-    supported = supported and radius <= 100
     supported = supported and all(0 <= x <= width and 0 <= y <= height
                                   for x, y in points)
     ipp = bool(getattr(getattr(cv2, "ipp", None), "useIPP", lambda: False)())
@@ -161,9 +204,14 @@ def brush_footprint(shape, start, end, brush_size, brush_softness, *, force_full
     layer = np.zeros(local_shape, dtype=np.uint8)
     _draw_brush(layer, start, end, radius, (x0, y0))
     if sigma:
-        if weights is not None and layer.size <= 2_000_000:
+        if weights is not None:
             try:
-                layer = _exact_fixedpoint_blur(layer, weights)
+                # Separable filtering is fastest for moderate kernels; FFT
+                # avoids quadratic work for a brush scaled to a large photo.
+                if sigma >= 120 or layer.size > 2_000_000:
+                    layer = _exact_fft_blur(layer, weights)
+                else:
+                    layer = _exact_fixedpoint_blur(layer, weights)
             except Exception:
                 # No assumptions about unusual numerical backends or failures.
                 return brush_footprint(shape, start, end, brush_size, brush_softness,

@@ -91,6 +91,19 @@ class PhotoLayer:
     def set_mask(self, mask: QImage) -> None:
         self._mask = self._make_mask(mask)
 
+    def set_mask_region(self, rect: QRect, pixels: np.ndarray) -> None:
+        """Replace a grayscale patch without copying the full-resolution mask."""
+        rect = QRect(rect)
+        bounds = QRect(0, 0, self._mask.width(), self._mask.height())
+        values = np.asarray(pixels)
+        if (rect.isEmpty() or not bounds.contains(rect) or values.dtype != np.uint8
+                or values.shape != (rect.height(), rect.width())):
+            raise ValueError("Mask patch must be uint8 and fully inside the layer")
+        rows = np.frombuffer(self._mask.bits(), dtype=np.uint8,
+                             count=self._mask.sizeInBytes()).reshape(
+                                 self._mask.height(), self._mask.bytesPerLine())
+        rows[rect.y():rect.y() + rect.height(), rect.x():rect.x() + rect.width()] = values
+
     def copy(self, layer_id: Optional[str] = None) -> "PhotoLayer":
         return PhotoLayer(
             image=self._image.copy(), name=self._name,
@@ -198,6 +211,9 @@ class PhotoDocument:
 
     def replace_layer_mask(self, layer_id: str, mask: QImage) -> None:
         self.get_layer(layer_id).set_mask(mask)
+
+    def replace_layer_mask_region(self, layer_id: str, rect: QRect, pixels: np.ndarray) -> None:
+        self.get_layer(layer_id).set_mask_region(rect, pixels)
 
     def copy(self) -> "PhotoDocument":
         return PhotoDocument(

@@ -1,7 +1,12 @@
 import math
+from collections import OrderedDict
+from functools import lru_cache
 
 import numpy as np
 
+from background_brush import brush_footprint
+from brush_geometry import (brush_geometry, brush_outline_segments, brush_raster_outline,
+                            brush_backend)
 from PySide6.QtWidgets import QWidget
 
 from PySide6.QtGui import (
@@ -19,7 +24,55 @@ from PySide6.QtCore import (
     QPointF,
     QRectF,
     QSize,
+    QObject,
+    QRunnable,
+    QThreadPool,
+    Signal,
 )
+
+
+def _path_from_segments(segments):
+    path = QPainterPath()
+    for x0, y0, x1, y1 in segments.tolist():
+        path.moveTo(x0, y0)
+        path.lineTo(x1, y1)
+    return path
+
+
+@lru_cache(maxsize=128)
+def _brush_outline_path(diameter, softness, backend):
+    # The backend is part of the cache key: OpenCV configuration can change.
+    del backend
+    return _path_from_segments(brush_outline_segments(diameter, softness))
+
+
+class _OutlineSignals(QObject):
+    finished = Signal(object, object)
+
+
+class _EdgeOutlineTask(QRunnable):
+    """Calculate OpenCV's reflected-border stamp without blocking the canvas."""
+
+    def __init__(self, request, signals):
+        super().__init__()
+        self.request, self.signals = request, signals
+
+    def run(self):
+        width, height, x, y, diameter, softness, _ = self.request
+        path = None
+        try:
+            left, top, stamp = brush_footprint((height, width), None, (x, y),
+                                               diameter, softness)
+            segments = brush_raster_outline((stamp != 0).astype(np.uint8),
+                                            (x - left, y - top))
+            path = _path_from_segments(segments)
+        except Exception:
+            pass  # Continue displaying the immediate unbounded outline on failure.
+        try:
+            self.signals.finished.emit(self.request, path)
+        except RuntimeError:
+            pass  # The view can be closed while this worker is running.
+
 
 class MarkupView(QWidget):
     """Предпросмотр фотографии с рамкой кадрирования и метками глаз."""
@@ -28,6 +81,7 @@ class MarkupView(QWidget):
         super().__init__(parent)
         self.setMinimumSize(400, 300)
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.pixmap = QPixmap()
         self._next_photo_paint_trace = None
         self.rotation_angle = 0.0        
@@ -68,6 +122,10 @@ class MarkupView(QWidget):
         self.pan_offset = QPointF(0, 0)
         self.pan_start = QPointF()
         self.pan_dragging = False
+        self._pan_button = None
+        self._space_down = False
+        self._auto_fit = True
+        self._view_metrics = None
 
         # Настройка меток глаз и увеличения.
         self.dragging_eye = None
@@ -93,6 +151,7 @@ class MarkupView(QWidget):
         self._background_mask = None
         self._background_overlay = None
         self._background_overlay_source = None
+        self._background_mask_private = False
 
         # Состояние рисования маски мышью.
         self.background_brush_dragging = False
@@ -100,24 +159,71 @@ class MarkupView(QWidget):
 
         # Связь с обработчиком маски в главном окне.
         self.background_brush_callback = None
+        self.background_brush_end_callback = None
+        self._outline_signals = _OutlineSignals(self)
+        self._outline_signals.finished.connect(self._edge_outline_finished)
+        self._edge_outline_active = None
+        self._edge_outline_requested = None
+        self._edge_outline_cache = OrderedDict()
 
     @property
     def background_mask(self):
+        # Once the private array is exposed, callers may mutate it in place.
+        # Keep the original public contract by enabling mutation detection.
+        if self._background_mask_private:
+            if self._background_overlay is not None:
+                self._background_overlay_source = self._background_mask.copy()
+            self._background_mask_private = False
         return self._background_mask
 
     @background_mask.setter
     def background_mask(self, mask):
+        self._assign_background_mask(mask, private=False)
+
+    def set_editor_background_mask(self, mask):
+        """Take ownership of an editor-only mask, updated through patches."""
+        self._assign_background_mask(mask, private=True)
+
+    def _assign_background_mask(self, mask, *, private):
         self._background_mask = mask
         self._background_overlay = None
         self._background_overlay_source = None
+        self._background_mask_private = private and mask is not None
+
+    def has_background_mask(self):
+        return self._background_mask is not None
+
+    def update_background_mask_region(self, rect, pixels):
+        """Update the full-resolution mask/overlay only where pixels changed."""
+        x, y, width, height = rect
+        if self._background_mask is None or pixels.shape != (height, width):
+            raise ValueError("Invalid background overlay patch")
+        region = np.s_[y:y + height, x:x + width]
+        self._background_mask[region] = pixels
+        if self._background_overlay is not None:
+            patch_mask = QImage(
+                pixels.data, width, height, pixels.strides[0],
+                QImage.Format.Format_Grayscale8,
+            ).copy()
+            patch_mask.invertPixels()
+            patch = QImage(width, height, QImage.Format.Format_ARGB32)
+            patch.fill(QColor(255, 50, 50, 110))
+            patch.setAlphaChannel(patch_mask)
+            painter = QPainter(self._background_overlay)
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            painter.drawImage(x, y, patch)
+            painter.end()
+            if self._background_overlay_source is not None:
+                self._background_overlay_source[region] = pixels
 
     def _get_background_overlay(self):
-        """Cache the exact original overlay, also detecting in-place mask edits."""
-        mask = self.background_mask
+        """Cache the exact original overlay, also detecting public mask edits."""
+        mask = self._background_mask
         if mask is None:
             return None
         if (self._background_overlay is not None
-                and np.array_equal(mask, self._background_overlay_source)):
+                and (self._background_mask_private
+                     or np.array_equal(mask, self._background_overlay_source))):
             return self._background_overlay
 
         mask_height, mask_width = mask.shape
@@ -130,9 +236,9 @@ class MarkupView(QWidget):
         overlay.fill(QColor(255, 50, 50, 110))
         overlay.setAlphaChannel(mask_image)
         self._background_overlay = overlay
-        # A snapshot lets the cache remain correct even if a caller mutates the
-        # public NumPy mask in place, rather than assigning a replacement.
-        self._background_overlay_source = mask.copy()
+        # Public arrays can change in place; private editor masks are updated
+        # only by update_background_mask_region and need no full-image copy.
+        self._background_overlay_source = None if self._background_mask_private else mask.copy()
         return overlay
 
     def set_corner(
@@ -180,6 +286,8 @@ class MarkupView(QWidget):
         self.frame_resize_start_pos = QPointF()
         self.frame_resize_mode = None
         self.pan_dragging = False
+        self._pan_button = None
+        self._space_down = False
         self.pan_start = QPointF()
         self.dragging_eye = None
         self.hover_eye = None
@@ -189,6 +297,8 @@ class MarkupView(QWidget):
         self.background_brush_dragging = False
         self.background_brush_last_pos = None
         self.background_mask = None
+        self._edge_outline_requested = None
+        self._edge_outline_cache.clear()
 
         # Сбрасываем метки предыдущей фотографии.
         self.left_eye = None
@@ -201,26 +311,127 @@ class MarkupView(QWidget):
         self.crop_ratio_locked = False
         self.margin_fit_applied = False
 
-        # Возвращаем обычный масштаб и центрирование.
-        # Сама фотография будет вписана в рабочую область в paintEvent().
-
-        # Для каждой новой фотографии заново рассчитываем вписывание.
-        self.fit_scale = None
-
-        self.zoom = 1.0
-        self.pan_offset = QPointF(0, 0)
-
+        # Новая фотография вписывается и центрируется независимо от старой.
+        self.fit_photo()
         self.create_initial_crop()
         self.update()
 
     def update_photo_pixels(self, pixmap):
-        # Обновляем только пиксели фотографии.
-        # Кадрирование, отметки лица, масштаб и положение
-        # фотографии оставляем без изменений.
+        # Обновляем только пиксели фотографии; координаты документа и
+        # пользовательское положение области просмотра не изменяются.
         self.pixmap = pixmap
-
-        # Перерисовываем рабочую область.
+        self._update_image_geometry()
         self.update()
+
+    def fit_photo(self):
+        """Fit and center the whole photo, without changing the crop or pixels."""
+        self._auto_fit = True
+        self._view_metrics = None
+        self.fit_scale = None
+        self.zoom = 1.0
+        self.pan_offset = QPointF(0, 0)
+        self._update_image_geometry()
+        self.update()
+
+    def _update_image_geometry(self):
+        """Keep one transform for painting, cursor, mouse and resize handling."""
+        if self.pixmap.isNull():
+            self.image_rect = QRectF()
+            return
+        width, height = self.pixmap.width(), self.pixmap.height()
+        area_width, area_height = max(1, self.width()), max(1, self.height())
+        metrics = (area_width, area_height, width, height)
+        new_fit = min(area_width / width, area_height / height)
+        if self._auto_fit or self.fit_scale is None or self.fit_scale <= 0:
+            self.fit_scale = new_fit
+            if self._auto_fit:
+                self.zoom = 1.0
+                self.pan_offset = QPointF(0, 0)
+        elif self._view_metrics != metrics:
+            # A resize must not rescale or shift a user-positioned photo. Keep
+            # the source-pixel scale and its top-left in viewport coordinates.
+            self.zoom *= self.fit_scale / new_fit
+            if self._view_metrics is not None:
+                old_width, old_height = self._view_metrics[:2]
+                self.pan_offset += QPointF((old_width - area_width) / 2,
+                                           (old_height - area_height) / 2)
+            self.fit_scale = new_fit
+        self._view_metrics = metrics
+        scale = self.fit_scale * self.zoom
+        draw_width, draw_height = width * scale, height * scale
+        self.image_rect = QRectF(
+            (area_width - draw_width) / 2 + self.pan_offset.x(),
+            (area_height - draw_height) / 2 + self.pan_offset.y(),
+            draw_width, draw_height,
+        )
+
+    def background_brush_geometry(self):
+        """The same source geometry is used by the cursor and worker."""
+        if self.pixmap.isNull():
+            return (0, 0)
+        return brush_geometry(self.pixmap.width(), self.pixmap.height(),
+                              self.background_brush_size, self.background_brush_softness)
+
+    def background_brush_outline(self, position):
+        if self.pixmap.isNull() or self.image_rect.isEmpty():
+            return QRectF()
+        _, support = self.background_brush_geometry()
+        scale = self.image_rect.width() / self.pixmap.width()
+        # The actual stamp is centered on the rounded source pixel. Include
+        # half a pixel on either side so the outline bounds all affected pixels.
+        image_x = round((position.x() - self.image_rect.x()) / scale)
+        image_y = round((position.y() - self.image_rect.y()) / scale)
+        center = QPointF(self.image_rect.x() + (image_x + 0.5) * scale,
+                         self.image_rect.y() + (image_y + 0.5) * scale)
+        radius = (support + 0.5) * scale
+        return QRectF(center.x() - radius, center.y() - radius, radius * 2, radius * 2)
+
+    def _start_edge_outline(self, request):
+        self._edge_outline_active = request
+        QThreadPool.globalInstance().start(_EdgeOutlineTask(request, self._outline_signals))
+
+    def _edge_outline_finished(self, request, path):
+        if request != self._edge_outline_active:
+            return
+        self._edge_outline_active = None
+        self._edge_outline_cache[request] = path
+        self._edge_outline_cache.move_to_end(request)
+        while len(self._edge_outline_cache) > 12:
+            self._edge_outline_cache.popitem(last=False)
+        latest = self._edge_outline_requested
+        if (latest is not None and latest not in self._edge_outline_cache
+                and self.background_brush_enabled):
+            self._start_edge_outline(latest)
+        if self.isVisible():
+            self.update()
+
+    def _outline_path_for_position(self, position, diameter):
+        backend = brush_backend()
+        base_path = _brush_outline_path(diameter, self.background_brush_softness, backend)
+        if not self.image_rect.contains(position):
+            self._edge_outline_requested = None
+            return base_path
+        scale = self.image_rect.width() / self.pixmap.width()
+        x = round((position.x() - self.image_rect.x()) / scale)
+        y = round((position.y() - self.image_rect.y()) / scale)
+        radius = diameter // 2
+        softness = self.background_brush_softness
+        sigma = max(0.1, radius * softness / 100.0) if softness else 0.0
+        reach = radius + int(math.ceil(3 * sigma)) + 3
+        width, height = self.pixmap.width(), self.pixmap.height()
+        if reach <= x < width - reach and reach <= y < height - reach:
+            self._edge_outline_requested = None
+            return base_path
+        request = (width, height, x, y, diameter, softness, backend)
+        self._edge_outline_requested = request
+        if request in self._edge_outline_cache:
+            self._edge_outline_cache.move_to_end(request)
+            return self._edge_outline_cache[request] or base_path
+        if self._edge_outline_active is None:
+            self._start_edge_outline(request)
+        # The current size is displayed immediately. Reflected image borders
+        # are refined off-thread and replace it as soon as the result arrives.
+        return base_path
 
     def rotate_photo(self, angle):
         if self.pixmap.isNull():
@@ -532,6 +743,8 @@ class MarkupView(QWidget):
         self.update()
 
     def resizeEvent(self, event):
+        if hasattr(self, "pixmap"):
+            self._update_image_geometry()
         self.update()
         super().resizeEvent(event)
 
@@ -609,37 +822,9 @@ class MarkupView(QWidget):
             )
             return
 
-        # Рассчитываем масштаб так, чтобы фотография целиком
-        # занимала максимально возможную площадь рабочей области.
-        # Пропорции фотографии при этом сохраняются.
-
-        image_width = self.pixmap.width()
-        image_height = self.pixmap.height()
-
-        area_width = max(1, self.width())
-        area_height = max(1, self.height())
-
-        self.fit_scale = min(
-            area_width / image_width,
-            area_height / image_height
-        )
-
-        # Учитываем ручное масштабирование пользователя.
-        draw_width = image_width * self.fit_scale * self.zoom
-        draw_height = image_height * self.fit_scale * self.zoom
-
-        # Центрируем фотографию в рабочей области.
-        # Ручное перемещение учитывается отдельно.
-        x = (self.width() - draw_width) / 2 + self.pan_offset.x()
-        y = (self.height() - draw_height) / 2 + self.pan_offset.y()
-
-        target = QRectF(
-            x,
-            y,
-            draw_width,
-            draw_height
-        )
-        self.image_rect = target
+        # The transform is shared with mouse mapping and preserved on resize.
+        self._update_image_geometry()
+        target = self.image_rect
 
         painter.drawPixmap(
             target,
@@ -650,33 +835,32 @@ class MarkupView(QWidget):
         # Отображаем удалённые участки фотографии красным цветом.
         # Маска содержит прозрачность: 255 — оставить, 0 — удалить.
         if (
-            self.background_mask is not None
+            self._background_mask is not None
             and self.background_brush_enabled
         ):
             painter.drawImage(target, self._get_background_overlay())
 
-        # Отображаем контур кисти при ручной коррекции.
-        if self.background_brush_enabled:
-            scale_x = target.width() / self.pixmap.width()
-            scale_y = target.height() / self.pixmap.height()
-
-            brush_diameter = (
-                self.background_brush_size
-                * (scale_x + scale_y)
-                / 2
-            )
-
-            cursor_pos = self.mapFromGlobal(
-                self.cursor().pos()
-            )
-
+        # Outline the same full-resolution, feathered footprint that the
+        # worker applies, scaled through the current photo transform.
+        if self.background_brush_enabled and not self._space_down:
+            cursor_pos = QPointF(self.mapFromGlobal(self.cursor().pos()))
+            diameter, _ = self.background_brush_geometry()
+            scale = target.width() / self.pixmap.width()
+            image_x = round((cursor_pos.x() - target.x()) / scale)
+            image_y = round((cursor_pos.y() - target.y()) / scale)
+            path = self._outline_path_for_position(cursor_pos, diameter)
+            painter.save()
+            painter.setClipRect(target)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(255, 255, 255), 1))
-            painter.drawEllipse(
-                cursor_pos,
-                brush_diameter / 2,
-                brush_diameter / 2
-            )
+            pen = QPen(QColor(255, 255, 255), 1)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.translate(target.x() + image_x * scale, target.y() + image_y * scale)
+            painter.scale(scale, scale)
+            painter.drawPath(path)
+            painter.restore()
+        else:
+            self._edge_outline_requested = None
 
         if not self.markup_enabled or self.crop_rect.isEmpty():
             return
@@ -955,11 +1139,71 @@ class MarkupView(QWidget):
 
         return None
 
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.RightButton:
-            self.pan_dragging = True
-            self.pan_start = event.position()
+    def set_space_pan(self, active):
+        self._space_down = bool(active)
+        if self.pan_dragging:
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        elif self._space_down:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        else:
+            self.setCursor(Qt.CursorShape.CrossCursor if self.background_brush_enabled
+                           else Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Space and not event.modifiers() & (
+                Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier
+                | Qt.KeyboardModifier.MetaModifier):
+            if not event.isAutoRepeat():
+                self.set_space_pan(True)
+            event.accept()
             return
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key.Key_Space and self._space_down:
+            if not event.isAutoRepeat():
+                self.set_space_pan(False)
+            event.accept()
+            return
+        super().keyReleaseEvent(event)
+
+    def focusOutEvent(self, event):
+        if self._space_down and not self.pan_dragging:
+            self.set_space_pan(False)
+        super().focusOutEvent(event)
+
+    def _brush_position(self, pos):
+        self._update_image_geometry()
+        brush_x = max(self.image_rect.left(), min(pos.x(), self.image_rect.right()))
+        brush_y = max(self.image_rect.top(), min(pos.y(), self.image_rect.bottom()))
+        scale = self.image_rect.width() / self.pixmap.width()
+        return QPointF((brush_x - self.image_rect.x()) / scale,
+                       (brush_y - self.image_rect.y()) / scale)
+
+    def _send_brush_segment(self, current_pos):
+        if self.background_brush_callback is not None:
+            diameter, _ = self.background_brush_geometry()
+            self.background_brush_callback(
+                self.background_brush_last_pos, current_pos,
+                self.background_brush_type, diameter, self.background_brush_softness,
+            )
+        self.background_brush_last_pos = current_pos
+
+    def mousePressEvent(self, event):
+        self._update_image_geometry()
+        if (not self.pixmap.isNull()
+                and (event.button() == Qt.MouseButton.RightButton
+                     or (event.button() == Qt.MouseButton.LeftButton and self._space_down))):
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            self.pan_dragging = True
+            self._pan_button = event.button()
+            self.pan_start = event.position()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton and self.image_rect.contains(event.position()):
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
 
         # Ручная коррекция маски фона левой кнопкой мыши.
         # Проверяем режим кисти до ограничений режима разметки.
@@ -969,31 +1213,12 @@ class MarkupView(QWidget):
             and not self.pixmap.isNull()
             and self.image_rect.contains(event.position())
         ):
-            pos = event.position()
-
-            scale_x = self.image_rect.width() / self.pixmap.width()
-            scale_y = self.image_rect.height() / self.pixmap.height()
-
-            image_x = (pos.x() - self.image_rect.x()) / scale_x
-            image_y = (pos.y() - self.image_rect.y()) / scale_y
-
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
             self.background_brush_dragging = True
-            self.background_brush_last_pos = QPointF(
-                image_x,
-                image_y
-            )
-
-            # Передаём первую точку мазка в главное окно.
-            if self.background_brush_callback is not None:
-                self.background_brush_callback(
-                    None,
-                    self.background_brush_last_pos,
-                    self.background_brush_type,
-                    self.background_brush_size,
-                    self.background_brush_softness
-                )
-
+            self.background_brush_last_pos = None
+            self._send_brush_segment(self._brush_position(event.position()))
             self.update()
+            event.accept()
             return
 
         if (
@@ -1125,6 +1350,8 @@ class MarkupView(QWidget):
             and not self.dragging
             and self.dragging_eye is None
             and not self.pan_dragging
+            and not self.background_brush_enabled
+            and not self._space_down
         ):
             handle = self.get_frame_resize_handle(pos)
 
@@ -1163,46 +1390,17 @@ class MarkupView(QWidget):
 
         if self.pan_dragging:
             delta = pos - self.pan_start
+            self._auto_fit = False
             self.pan_offset += delta
             self.pan_start = pos
+            self._update_image_geometry()
             self.update()
             return
 
         # Непрерывное рисование маски при движении мыши.
-        if (
-            self.background_brush_enabled
-            and self.background_brush_dragging
-            and not self.pixmap.isNull()
-        ):
-            # Ограничиваем движение границами фотографии.
-            brush_x = max(
-                self.image_rect.left(),
-                min(pos.x(), self.image_rect.right())
-            )
-            brush_y = max(
-                self.image_rect.top(),
-                min(pos.y(), self.image_rect.bottom())
-            )
-
-            scale_x = self.image_rect.width() / self.pixmap.width()
-            scale_y = self.image_rect.height() / self.pixmap.height()
-
-            image_x = (brush_x - self.image_rect.x()) / scale_x
-            image_y = (brush_y - self.image_rect.y()) / scale_y
-
-            current_pos = QPointF(image_x, image_y)
-
-            # Передаём предыдущую и текущую точки для непрерывного мазка.
-            if self.background_brush_callback is not None:
-                self.background_brush_callback(
-                    self.background_brush_last_pos,
-                    current_pos,
-                    self.background_brush_type,
-                    self.background_brush_size,
-                    self.background_brush_softness
-                )
-
-            self.background_brush_last_pos = current_pos
+        if (self.background_brush_enabled and self.background_brush_dragging
+                and not self.pixmap.isNull()):
+            self._send_brush_segment(self._brush_position(pos))
             self.update()
             return
 
@@ -1470,23 +1668,34 @@ class MarkupView(QWidget):
         self.update()
 
     def mouseReleaseEvent(self, event):
-        # Завершение всех действий, выполняемых левой кнопкой мыши.
+        if self.pan_dragging and event.button() == self._pan_button:
+            # Account for a final release position even without a move event.
+            delta = event.position() - self.pan_start
+            if not delta.isNull():
+                self._auto_fit = False
+                self.pan_offset += delta
+                self._update_image_geometry()
+            self.pan_dragging = False
+            self._pan_button = None
+            self.set_space_pan(self._space_down)
+            event.accept()
+            return
+
         if event.button() == Qt.MouseButton.LeftButton:
             self.dragging = False
-            # Завершаем ручную коррекцию маски.
-            self.background_brush_dragging = False
-            self.background_brush_last_pos = None
+            if self.background_brush_dragging:
+                if not self.pixmap.isNull():
+                    current = self._brush_position(event.position())
+                    if current != self.background_brush_last_pos:
+                        self._send_brush_segment(current)
+                self.background_brush_dragging = False
+                self.background_brush_last_pos = None
+                if self.background_brush_end_callback is not None:
+                    self.background_brush_end_callback()
             self.dragging_eye = None
             self.dragging_magnifier = False
-
-            # Завершаем изменение размера рамки.
             self.frame_resize_handle = None
             self.frame_resize_mode = None
-
-        # Завершение перемещения фотографии правой кнопкой мыши.
-        if event.button() == Qt.MouseButton.RightButton:
-            self.pan_dragging = False
-
         self.update()
 
     def wheelEvent(self, event):
@@ -1494,13 +1703,18 @@ class MarkupView(QWidget):
             if self.pixmap.isNull():
                 event.ignore()
                 return
+            self._update_image_geometry()
             delta = event.angleDelta().y()
-            if delta == 0:
+            steps = delta / 120.0 if delta else event.pixelDelta().y() / 40.0
+            if steps == 0:
                 event.ignore()
                 return
             old_zoom = self.zoom
-            new_zoom = old_zoom * (1.15 ** (delta / 120.0))
-            new_zoom = max(0.25, min(8.0, new_zoom))
+            new_zoom = old_zoom * (1.15 ** steps)
+            # A viewport resize can put the relative zoom outside the normal
+            # limits while preserving the same absolute scale. Never jump it
+            # back to a limit on the next wheel event.
+            new_zoom = max(min(0.25, old_zoom), min(max(8.0, old_zoom), new_zoom))
             if new_zoom != old_zoom:
                 cursor = event.position()
                 center = QPointF(
@@ -1513,6 +1727,8 @@ class MarkupView(QWidget):
                     * (new_zoom / old_zoom)
                 )
                 self.zoom = new_zoom
+                self._auto_fit = False
+                self._update_image_geometry()
                 self.update()
             event.accept()
             return
@@ -1535,6 +1751,4 @@ class MarkupView(QWidget):
         ):
             self.double_click_callback()
             return
-        self.zoom = 1.0
-        self.pan_offset = QPointF(0, 0)
-        self.update()
+        self.fit_photo()

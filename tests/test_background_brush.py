@@ -144,6 +144,36 @@ class ExactFootprintTests(unittest.TestCase):
         finally:
             cv2.setUseOptimized(was_optimized)
 
+    def test_large_scaled_brushes_and_fft_are_byte_exact(self):
+        if (cv2.__version__ != "5.0.0" or not hasattr(cv2, "getDefaultAlgorithmHint")
+                or cv2.getDefaultAlgorithmHint() != cv2.ALGO_HINT_ACCURATE):
+            self.skipTest("optimized exact OpenCV path not available")
+        rng = np.random.default_rng(7689)
+        ipp = bool(getattr(getattr(cv2, "ipp", None), "useIPP", lambda: False)())
+        was_optimized = cv2.useOptimized()
+        try:
+            for optimized in (True, False):
+                cv2.setUseOptimized(optimized)
+                for sigma in (120.0, 152.0, 200.0):
+                    weights = background_brush._validated_fixedpoint_kernel(
+                        sigma, cv2.__version__, cv2.useOptimized(), ipp
+                    )
+                    if weights is None:
+                        continue
+                    for shape in ((1, 337), (313, 1), (241, 279)):
+                        sample = rng.integers(0, 256, shape, dtype=np.uint8)
+                        expected = cv2.GaussianBlur(sample, (0, 0), sigmaX=sigma, sigmaY=sigma)
+                        with self.subTest(optimized=optimized, sigma=sigma, shape=shape):
+                            np.testing.assert_array_equal(
+                                background_brush._exact_fft_blur(sample, weights), expected
+                            )
+            for start, end in ((None, (460, 340)), ((0, 0), (160, 200)),
+                               ((890, 680), (920, 700))):
+                with self.subTest(start=start, end=end):
+                    self.compare((700, 920), start, end, 304, 100)
+        finally:
+            cv2.setUseOptimized(was_optimized)
+
     def test_failed_kernel_or_intermediate_uses_original_full_algorithm(self):
         shape, point = (1000, 1200), (600, 500)
         with patch.object(background_brush, "_validated_fixedpoint_kernel", return_value=None):
@@ -155,6 +185,10 @@ class ExactFootprintTests(unittest.TestCase):
                 x, y, layer = background_brush.brush_footprint(shape, None, point, 200, 100)
             self.assertEqual((x, y, layer.shape), (0, 0, shape))
             np.testing.assert_array_equal(layer, original_footprint(shape, None, point, 200, 100))
+            with patch.object(background_brush, "_exact_fft_blur", side_effect=ValueError("FFT")):
+                x, y, layer = background_brush.brush_footprint(shape, None, point, 260, 100)
+            self.assertEqual((x, y, layer.shape), (0, 0, shape))
+            np.testing.assert_array_equal(layer, original_footprint(shape, None, point, 260, 100))
 
     def test_unknown_opencv_and_outside_points_use_original_full_raster(self):
         shape, start, end = (83, 123), (-200, 20), (160, 70)

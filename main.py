@@ -30,7 +30,8 @@ from PySide6.QtWidgets import (
     QSlider,
     QAbstractItemView, QMenu,
     QStatusBar,
-    QSizePolicy, QScrollArea, QStackedWidget,
+    QSizePolicy, QScrollArea, QStackedWidget, QAbstractSpinBox,
+    QTextEdit, QPlainTextEdit,
 )
 from PySide6.QtGui import (
     QAction, QPixmap, QImage, QPainter, QPen, QColor, QPainterPath,
@@ -56,6 +57,8 @@ from print_physical import assess_print, create_printer, print_to_printer, print
 from PySide6.QtPrintSupport import QPrintDialog
 from mask_feather import MaskFeather
 from background_brush import brush_footprint
+from background_editor import BrushSession
+from brush_geometry import brush_diameter
 from diagnostics import PhotoDiagnostics
 
 
@@ -216,25 +219,46 @@ class ThumbnailTask(QRunnable):
             pass
 
 class BrushSignals(QObject):
+    patch = Signal(object, object)
     finished = Signal(object, object, object)
 
 
 class BrushTask(QRunnable):
-    """Calculate one exact footprint off the GUI thread; never touch widgets."""
+    """Calculate and composite one exact mask update without touching widgets."""
 
-    def __init__(self, job, signals):
+    def __init__(self, job, signals, session=None):
         super().__init__()
         self.job = job
         self.signals = signals
+        self.session = session
 
     def run(self):
         result = None
         error = None
         try:
-            result = brush_footprint(
-                self.job["shape"], self.job["start"], self.job["end"],
-                self.job["size"], self.job["softness"],
-            )
+            kind = self.job.get("kind", "brush")
+            if kind == "brush":
+                footprint = brush_footprint(
+                    self.job["shape"], self.job["start"], self.job["end"],
+                    self.job["size"], self.job["softness"],
+                )
+                result = (self.session.apply(footprint, self.job["type"],
+                                             self.job.get("stroke_id"))
+                          if self.session is not None else footprint)
+            elif kind == "finish":
+                result = self.session.finish_stroke(self.job["stroke_id"]) if self.session else []
+            elif kind in ("undo", "redo"):
+                if self.session is None:
+                    raise RuntimeError("Background history has no editable document")
+                def emit_patch(patch):
+                    try:
+                        self.signals.patch.emit(self.job, patch)
+                    except RuntimeError:
+                        pass  # The window closed during a long history operation.
+                result = self.session.restore(self.job["tiles"], redo=(kind == "redo"),
+                                              emit=emit_patch)
+            else:
+                raise ValueError(f"Unknown brush operation: {kind}")
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
         try:
@@ -2824,11 +2848,22 @@ class PhotoStudio(QMainWindow):
         self._brush_generation = 0
         self._brush_queue = deque()
         self._brush_active = None
+        self._brush_session = None
+        self._brush_stroke_id = None
+        self._brush_next_stroke_id = 0
+        self._brush_undo_stack = []
+        self._brush_redo_stack = []
+        self._brush_history_limit = 256 * 1024 * 1024
         self._brush_deferred_actions = {}
         self._brush_closed = False
+        self._brush_preview_timer = QTimer(self)
+        self._brush_preview_timer.setSingleShot(True)
+        self._brush_preview_timer.setInterval(120)
+        self._brush_preview_timer.timeout.connect(self._refresh_brush_side_preview)
         self.brush_thread_pool = QThreadPool(self)
         self.brush_thread_pool.setMaxThreadCount(1)
         self.brush_signals = BrushSignals(self)
+        self.brush_signals.patch.connect(self._on_brush_task_patch)
         self.brush_signals.finished.connect(self._on_brush_task_finished)
 
         # Сохранённый масштаб и положение оригинала в режиме разметки.
@@ -2932,6 +2967,115 @@ class PhotoStudio(QMainWindow):
                 self.folder_tree.scrollTo(index)
                 self.on_folder_selected(index)
         self.refresh_format_list()
+        # Physical brush keys must also work when a brush button/slider has
+        # focus, without stealing shortcuts from text fields or the file grid.
+        QApplication.instance().installEventFilter(self)
+
+    @staticmethod
+    def _native_physical_key(event, windows_scan, xkb_scan, mac_key):
+        """Match the keyboard position, independently of the active layout."""
+        scan = int(event.nativeScanCode())
+        virtual = int(event.nativeVirtualKey())
+        if sys.platform == "win32":
+            return (scan & 0xff) == windows_scan if scan else False
+        if sys.platform == "darwin":
+            return virtual == mac_key if virtual else False
+        # Qt's XKB keycodes use the evdev scan code plus 8 (X11/Wayland).
+        return scan == xkb_scan if scan else False
+
+    @classmethod
+    def _brush_key_direction(cls, event):
+        if event.modifiers() & (Qt.KeyboardModifier.ControlModifier
+                                | Qt.KeyboardModifier.AltModifier
+                                | Qt.KeyboardModifier.MetaModifier):
+            return 0
+        key, text = event.key(), event.text().lower()
+        if cls._native_physical_key(event, 0x1a, 34, 33):
+            return -1
+        if cls._native_physical_key(event, 0x1b, 35, 30):
+            return 1
+        if (key in (Qt.Key.Key_BracketLeft, Qt.Key.Key_BraceLeft, ord("Х"), ord("х"))
+                or text in ("[", "{", "х")):
+            return -1
+        if (key in (Qt.Key.Key_BracketRight, Qt.Key.Key_BraceRight, ord("Ъ"), ord("ъ"))
+                or text in ("]", "}", "ъ")):
+            return 1
+        return 0
+
+    @classmethod
+    def _is_history_key(cls, event):
+        modifiers = event.modifiers()
+        if not modifiers & Qt.KeyboardModifier.ControlModifier or modifiers & (
+                Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier):
+            return False
+        return (cls._native_physical_key(event, 0x2c, 52, 6)
+                or event.key() in (Qt.Key.Key_Z, ord("Я"), ord("я")))
+
+    @staticmethod
+    def _is_text_or_list_target(widget):
+        while widget is not None:
+            if isinstance(widget, (QLineEdit, QTextEdit, QPlainTextEdit,
+                                   QAbstractSpinBox, QAbstractItemView)):
+                return True
+            widget = widget.parentWidget()
+        return False
+
+    def eventFilter(self, watched, event):
+        if not hasattr(self, "photo_view") or self._brush_closed:
+            return super().eventFilter(watched, event)
+        view = self.photo_view
+        if watched is self and event.type() == QEvent.Type.WindowDeactivate:
+            if view._space_down:
+                view.set_space_pan(False)
+            return False
+        if (not isinstance(watched, QWidget) or watched.window() is not self
+                or QApplication.activeModalWidget() is not None
+                or self.view_stack.currentWidget() is not view):
+            return super().eventFilter(watched, event)
+        event_type = event.type()
+        if event_type == QEvent.Type.KeyRelease and event.key() == Qt.Key.Key_Space and view._space_down:
+            if not event.isAutoRepeat():
+                view.set_space_pan(False)
+            event.accept()
+            return True
+        if event_type not in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress):
+            return super().eventFilter(watched, event)
+        focus = QApplication.focusWidget()
+        if (self._is_text_or_list_target(watched)
+                or (focus is not None and focus.window() is self and self._is_text_or_list_target(focus))):
+            return super().eventFilter(watched, event)
+
+        direction = self._brush_key_direction(event) if view.background_brush_enabled else 0
+        history = self._is_history_key(event) and self.background_mask_edit is not None
+        space = (event.key() == Qt.Key.Key_Space and not view.pixmap.isNull()
+                 and not event.modifiers() & (Qt.KeyboardModifier.ControlModifier
+                                               | Qt.KeyboardModifier.AltModifier
+                                               | Qt.KeyboardModifier.MetaModifier)
+                 and (watched is view or view.hasFocus() or view.underMouse()))
+        if not (direction or history or space):
+            return super().eventFilter(watched, event)
+        event.accept()
+        if event_type == QEvent.Type.ShortcutOverride:
+            return True
+        if direction:
+            slider = self.background_brush_size_slider
+            old = slider.value()
+            value = max(slider.minimum(), min(slider.maximum(), old + direction * 5))
+            if not view.pixmap.isNull():
+                width, height = view.pixmap.width(), view.pixmap.height()
+                softness = view.background_brush_softness
+                previous = brush_diameter(width, height, old, softness)
+                # Skip slider values that quantize to the same source pixels,
+                # so each key press visibly changes the actual brush if possible.
+                while (slider.minimum() < value < slider.maximum()
+                       and brush_diameter(width, height, value, softness) == previous):
+                    value += direction
+            slider.setValue(value)
+        elif history:
+            self.undo_background_brush(redo=bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+        elif not event.isAutoRepeat():
+            view.set_space_pan(True)
+        return True
 
     # -----------------------------------------------------
     # ПРИЁМ ФОТОГРАФИЙ ИЗ ПРОВОДНИКА WINDOWS
@@ -2986,8 +3130,10 @@ class PhotoStudio(QMainWindow):
             event.ignore()
 
     def closeEvent(self, event):
+        QApplication.instance().removeEventFilter(self)
         self._brush_closed = True
         self._invalidate_pending_brush_work()
+        self._brush_preview_timer.stop()
         self.thumbnail_timer.stop()
         self._thumbnail_generation += 1
         self.thread_pool.clear()
@@ -3238,6 +3384,7 @@ class PhotoStudio(QMainWindow):
         mode_menu.addAction(print_action)
 
     def export_composition(self):
+        self.finish_background_brush()
         if self._defer_until_brush_finished("export", self.export_composition):
             return
         document = self.photo_document
@@ -3963,9 +4110,8 @@ class PhotoStudio(QMainWindow):
         self.photo_view.double_click_callback = self.auto_detect_face
 
         # Подключаем ручную коррекцию маски удаления фона.
-        self.photo_view.background_brush_callback = (
-            self.queue_background_brush
-        )
+        self.photo_view.background_brush_callback = self.queue_background_brush
+        self.photo_view.background_brush_end_callback = self.finish_background_brush
 
         self.detect_button = QPushButton("Найти лицо и глаза")
         self.detect_button.clicked.connect(self.auto_detect_face)
@@ -4453,6 +4599,9 @@ class PhotoStudio(QMainWindow):
             Qt.Orientation.Horizontal
         )
         self.background_brush_size_slider.setRange(1, 200)
+        self.background_brush_size_slider.setToolTip(
+            "Х / [ — уменьшить, Ъ / ] — увеличить. Размер относительно фотографии."
+        )
         self.background_brush_size_slider.setValue(30)
         self.background_brush_size_slider.valueChanged.connect(
             self.update_background_brush_settings
@@ -4609,6 +4758,8 @@ class PhotoStudio(QMainWindow):
             self.change_mode("formats")
 
     def change_mode(self, mode):
+        if mode == "print":
+            self.finish_background_brush()
         if mode != "print":
             # An explicit change of mode cancels a still-pending print request.
             self._brush_deferred_actions.pop("print-layout", None)
@@ -4735,8 +4886,15 @@ class PhotoStudio(QMainWindow):
         return QPixmap.fromImage(rendered)
 
     def set_background_replacement_color(self, color):
+        color = QColor(color)
+        self.finish_background_brush()
+        if self._defer_until_brush_finished(
+            "background-color", lambda color=color: self.set_background_replacement_color(color)
+        ):
+            return
+        self._brush_session = None
         # Сохраняем выбранный цвет нового фона.
-        self.background_replacement_color = QColor(color)
+        self.background_replacement_color = color
         self._update_background_replacement_color_controls()
 
         # Если маска уже создана, сразу обновляем фотографию.
@@ -4756,7 +4914,7 @@ class PhotoStudio(QMainWindow):
                 self.photo_view.update_photo_pixels(result_pixmap)
                 self.update_file_preview(result_pixmap)
 
-                self.photo_view.background_mask = (
+                self.photo_view.set_editor_background_mask(
                     self.background_feathered_mask.copy()
                 )
                 self.photo_view.update()
@@ -4802,6 +4960,28 @@ class PhotoStudio(QMainWindow):
         self._brush_generation += 1
         self._brush_queue.clear()
         self._brush_deferred_actions.clear()
+        self._brush_session = None
+        self._brush_stroke_id = None
+        self._brush_undo_stack.clear()
+        self._brush_redo_stack.clear()
+
+    def _ensure_brush_session(self):
+        if self._brush_session is not None:
+            if self._brush_session.layer_fingerprint != BrushSession.fingerprint(self.photo_document):
+                self._brush_session.refresh_layers(self.photo_document)
+            return self._brush_session
+        if self.photo_document is None or self.background_mask_edit is None:
+            return None
+        if not any(layer.layer_id == "working-image" for layer in self.photo_document.layers):
+            return None
+        if self.background_feathered_mask is None:
+            self._get_background_feathered_mask()
+        self._brush_session = BrushSession(
+            self.background_mask_edit, self.background_protected_mask,
+            self.background_mask_feather, self.background_border_slider.value(),
+            self.photo_document,
+        )
+        return self._brush_session
 
     def queue_background_brush(self, start_pos, end_pos, brush_type, brush_size, brush_softness):
         """Queue every input segment in order without blocking the Qt event loop."""
@@ -4809,13 +4989,21 @@ class PhotoStudio(QMainWindow):
             return
         start = (int(round(start_pos.x())), int(round(start_pos.y()))) if start_pos is not None else None
         end = (int(round(end_pos.x())), int(round(end_pos.y())))
-        job = {
-            "generation": self._brush_generation,
-            "document": self.photo_document,
-            "shape": self.background_mask_edit.shape,
-            "start": start, "end": end, "type": brush_type,
-            "size": brush_size, "softness": brush_softness,
-        }
+        if start is None and self._brush_stroke_id is not None:
+            self.finish_background_brush()
+        if self._brush_stroke_id is None:
+            self._brush_next_stroke_id += 1
+            self._brush_stroke_id = self._brush_next_stroke_id
+        job = self._new_brush_job("brush")
+        job.update(start=start, end=end, type=brush_type, size=brush_size,
+                   softness=brush_softness, stroke_id=self._brush_stroke_id)
+        self._enqueue_brush_job(job)
+
+    def _new_brush_job(self, kind):
+        return {"kind": kind, "generation": self._brush_generation,
+                "document": self.photo_document, "shape": self.background_mask_edit.shape}
+
+    def _enqueue_brush_job(self, job):
         self._brush_queue.append(job)
         active = int(self._brush_active is not None
                      and self._brush_active["generation"] == self._brush_generation)
@@ -4825,6 +5013,32 @@ class PhotoStudio(QMainWindow):
         if self._brush_active is None:
             self._start_next_brush_task()
 
+    def finish_background_brush(self):
+        """End one mouse gesture after all of its ordered input segments."""
+        stroke_id, self._brush_stroke_id = self._brush_stroke_id, None
+        if stroke_id is not None and self.background_mask_edit is not None:
+            job = self._new_brush_job("finish")
+            job["stroke_id"] = stroke_id
+            self._enqueue_brush_job(job)
+
+    def undo_background_brush(self, *, redo=False):
+        """Queue history operations in input order, even while painting is busy."""
+        if self.background_mask_edit is None or self.background_source_pixmap is None:
+            return
+        self.finish_background_brush()
+        self._enqueue_brush_job(self._new_brush_job("redo" if redo else "undo"))
+
+    @staticmethod
+    def _brush_history_bytes(entry):
+        return sum(before.nbytes + after.nbytes for _, _, before, after in entry)
+
+    def _trim_brush_history(self):
+        total = sum(self._brush_history_bytes(entry) for entry in self._brush_undo_stack)
+        # Always retain at least the most recent operation, even if it alone
+        # exceeds the cap. Dropping only the oldest gestures bounds memory.
+        while total > self._brush_history_limit and len(self._brush_undo_stack) > 1:
+            total -= self._brush_history_bytes(self._brush_undo_stack.pop(0))
+
     def _start_next_brush_task(self, *, report_finished=False):
         if self._brush_active is not None or self._brush_closed:
             return
@@ -4832,11 +5046,25 @@ class PhotoStudio(QMainWindow):
             job = self._brush_queue.popleft()
             if job["generation"] != self._brush_generation:
                 continue
+            kind = job["kind"]
+            if kind in ("undo", "redo"):
+                stack = self._brush_redo_stack if kind == "redo" else self._brush_undo_stack
+                if not stack:
+                    self.statusBar().showMessage(
+                        "Нет мазков для повтора" if kind == "redo" else "Нет мазков для отмены", 2000
+                    )
+                    continue
+                job["tiles"] = stack[-1]
             self._brush_active = job
             self.statusBar().showMessage(
                 f"Кисть: обработка мазков, осталось {len(self._brush_queue) + 1}"
             )
-            self.brush_thread_pool.start(BrushTask(job, self.brush_signals))
+            try:
+                session = self._ensure_brush_session()
+                job["session"] = session
+                self.brush_thread_pool.start(BrushTask(job, self.brush_signals, session))
+            except Exception as exc:
+                self._on_brush_task_finished(job, None, f"{type(exc).__name__}: {exc}")
             return
         actions = list(self._brush_deferred_actions.items())
         for key, action in actions:
@@ -4854,22 +5082,53 @@ class PhotoStudio(QMainWindow):
         if not actions and report_finished:
             self.statusBar().showMessage("Коррекция маски завершена", 2000)
 
+    def _brush_job_is_current(self, job):
+        return (not self._brush_closed and job["generation"] == self._brush_generation
+                and job["document"] is self.photo_document
+                and self.background_mask_edit is not None
+                and job["shape"] == self.background_mask_edit.shape)
+
+    def _on_brush_task_patch(self, job, patch):
+        if self._brush_active is not job or not self._brush_job_is_current(job) or job.get("patch_error"):
+            return
+        try:
+            self._apply_background_brush_patch(patch)
+        except Exception as exc:
+            job["patch_error"] = f"{type(exc).__name__}: {exc}"
+
     def _on_brush_task_finished(self, job, result, error):
         if self._brush_active is not job:
             return
         self._brush_active = None
-        current = (not self._brush_closed and job["generation"] == self._brush_generation
-                   and job["document"] is self.photo_document
-                   and self.background_mask_edit is not None
-                   and job["shape"] == self.background_mask_edit.shape)
+        current = self._brush_job_is_current(job)
+        error = error or job.get("patch_error")
         if current and not error:
             try:
-                self._apply_background_brush_footprint(*result, job["type"])
+                kind = job["kind"]
+                if kind == "finish":
+                    if result:
+                        self._brush_undo_stack.append(result)
+                        self._brush_redo_stack.clear()
+                        self._trim_brush_history()
+                elif kind == "brush" and job.get("session") is None:
+                    self._apply_background_brush_footprint(*result, job["type"])
+                else:
+                    if result is not None:
+                        self._apply_background_brush_patch(result)
+                    if kind in ("undo", "redo"):
+                        source = self._brush_redo_stack if kind == "redo" else self._brush_undo_stack
+                        target = self._brush_undo_stack if kind == "redo" else self._brush_redo_stack
+                        target.append(source.pop())
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
         if current and error:
             self._brush_queue.clear()
             self._brush_deferred_actions.clear()
+            self._brush_stroke_id = None
+            self._brush_session = None
+            self._brush_undo_stack.clear()
+            self._brush_redo_stack.clear()
+            self.background_mask_feather = MaskFeather(self.background_mask_feather.max_width_fraction)
             self.statusBar().showMessage("Не удалось применить мазок")
             QMessageBox.warning(
                 self, "Кисть",
@@ -4889,10 +5148,51 @@ class PhotoStudio(QMainWindow):
         self.statusBar().showMessage("Дождитесь завершения обработки мазков…")
         return True
 
+    def _apply_background_brush_patch(self, patch):
+        """Commit a worker's exact pixels without full-canvas recomposition."""
+        x, y, width, height = patch["rect"]
+        region = np.s_[y:y + height, x:x + width]
+        self.background_mask_edit[region] = patch["mask"]
+        self.background_mask = self.background_mask_edit
+        self.background_feathered_mask[region] = patch["feathered"]
+        if not self.photo_view.has_background_mask():
+            self.photo_view.set_editor_background_mask(self.background_feathered_mask.copy())
+        else:
+            self.photo_view.update_background_mask_region(patch["rect"], patch["feathered"])
+        self.photo_document.replace_layer_mask_region(
+            "working-image", QRect(x, y, width, height), patch["feathered"]
+        )
+        painter = QPainter(self.current_pixmap)
+        if not painter.isActive():
+            raise RuntimeError("Не удалось обновить фотографию")
+        try:
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            painter.drawImage(x, y, patch["image"])
+        finally:
+            painter.end()
+        self._background_composite_cache = None
+        # All three references intentionally share this private, mutable pixmap.
+        # The immutable source and document layers remain separate.
+        self.working_pixmap = self.current_pixmap
+        self.photo_view.update_photo_pixels(self.current_pixmap)
+        self._brush_preview_timer.start()
+
+    def _refresh_brush_side_preview(self):
+        if self._brush_work_pending():
+            self._brush_preview_timer.start()
+        elif not self.current_pixmap.isNull() and not self._brush_closed:
+            self.update_file_preview(self.current_pixmap)
+
     def _set_background_mask_edit(self, mask, changed_rect=None, *, brush_update=False):
         """Set M_edit while keeping the legacy mask name synchronized."""
         if not brush_update:
+            active_session = self._brush_active.get("session") if self._brush_active else None
             self._invalidate_pending_brush_work()
+            # A stale worker may still own the previous feather cache.
+            if active_session is not None and active_session.feather is self.background_mask_feather:
+                self.background_mask_feather = MaskFeather(
+                    self.background_mask_feather.max_width_fraction
+                )
         if mask is None:
             self.background_mask_edit = None
             self.background_mask = None
@@ -4973,6 +5273,10 @@ class PhotoStudio(QMainWindow):
 
     def _refresh_background_border_preview(self):
         """Render the latest slider value once after rapid changes settle."""
+        self.finish_background_brush()
+        if self._defer_until_brush_finished("background-border", self._refresh_background_border_preview):
+            return
+        self._brush_session = None
         if (
             self.background_mask_edit is None
             or self.background_source_pixmap is None
@@ -4993,7 +5297,7 @@ class PhotoStudio(QMainWindow):
         self.current_pixmap = result_pixmap
         self.working_pixmap = result_pixmap.copy()
         self.photo_view.update_photo_pixels(result_pixmap)
-        self.photo_view.background_mask = feathered_mask.copy()
+        self.photo_view.set_editor_background_mask(feathered_mask.copy())
         self.photo_view.update()
         self.update_file_preview(result_pixmap)
 
@@ -5018,6 +5322,10 @@ class PhotoStudio(QMainWindow):
         )
 
     def set_background_brush_type(self, brush_type, enabled):
+        if self.photo_view.background_brush_dragging:
+            self.finish_background_brush()
+            self.photo_view.background_brush_dragging = False
+            self.photo_view.background_brush_last_pos = None
         # Включаем или выключаем выбранную кисть.
         self.photo_view.background_brush_enabled = enabled
 
@@ -5032,13 +5340,9 @@ class PhotoStudio(QMainWindow):
             enabled and brush_type == "erase"
         )
 
-        # При включении кисти используем перекрестный курсор.
         if enabled:
-            self.photo_view.setCursor(Qt.CursorShape.CrossCursor)
-        else:
-            self.photo_view.setCursor(Qt.CursorShape.ArrowCursor)
-        # QWidget.update schedules a paint without waiting for mouse movement.
-        self.photo_view.update()
+            self.photo_view.setFocus(Qt.FocusReason.OtherFocusReason)
+        self.photo_view.set_space_pan(self.photo_view._space_down)
 
     def update_background_brush_settings(self, value=None):
         # Получаем текущие настройки кисти из ползунков.
@@ -5056,6 +5360,8 @@ class PhotoStudio(QMainWindow):
         # Передаём настройки в рабочую область фотографии.
         self.photo_view.background_brush_size = size
         self.photo_view.background_brush_softness = softness
+        # Repaint the outline immediately, including when changed by keyboard.
+        self.photo_view.update()
 
         # Обновляем окно предпросмотра.
         self.update_background_brush_preview()
@@ -5259,9 +5565,16 @@ class PhotoStudio(QMainWindow):
             or self.background_source_pixmap is None
         ):
             return
+        if self._brush_stroke_id is not None:
+            self.finish_background_brush()
         if self._brush_work_pending():
             self.queue_background_brush(start_pos, end_pos, brush_type, brush_size, brush_softness)
             return
+        # Compatibility entry point for callers expecting a synchronous edit.
+        # It cannot share a worker session/history with the legacy full render.
+        self._brush_session = None
+        self._brush_undo_stack.clear()
+        self._brush_redo_stack.clear()
 
         start = (int(round(start_pos.x())), int(round(start_pos.y()))) if start_pos is not None else None
         end = (int(round(end_pos.x())), int(round(end_pos.y())))
@@ -5306,7 +5619,7 @@ class PhotoStudio(QMainWindow):
 
         # Передаём обновлённую маску в область фотографии.
         feathered_mask = self._get_background_feathered_mask()
-        self.photo_view.background_mask = feathered_mask.copy()
+        self.photo_view.set_editor_background_mask(feathered_mask.copy())
         self.photo_view.update()
 
         # Создаём результат с выбранным цветом нового фона.
@@ -5330,6 +5643,9 @@ class PhotoStudio(QMainWindow):
         self.update_file_preview(result_pixmap)
 
     def remove_background(self):
+        self.finish_background_brush()
+        if self._defer_until_brush_finished("remove-background", self.remove_background):
+            return
         # Проверяем наличие рабочей копии для обработки.
         if (
             self.working_pixmap is None
@@ -5490,7 +5806,7 @@ class PhotoStudio(QMainWindow):
 
         # Передаём начальную маску в область фотографии.
         feathered_mask = self._get_background_feathered_mask()
-        self.photo_view.background_mask = feathered_mask.copy()
+        self.photo_view.set_editor_background_mask(feathered_mask.copy())
 
         # Создаём фотографию с выбранным цветом нового фона.
         result_pixmap = self.create_background_replacement_pixmap(feathered_mask)
@@ -5753,47 +6069,9 @@ class PhotoStudio(QMainWindow):
         # После применения разметки фиксируем пропорции выбранного формата.
         view.crop_ratio_locked = True
 
-        # Увеличиваем фотографию вместе с рамкой кадрирования.
-        # Масштаб рассчитываем по высоте рамки, чтобы её верхняя
-        # и нижняя границы максимально заполняли рабочую область.
-
-        if view.fit_scale is None or view.fit_scale <= 0:
-            image_width = view.pixmap.width()
-            image_height = view.pixmap.height()
-            area_width = max(1, view.width())
-            area_height = max(1, view.height())
-
-            if image_width > image_height:
-                view.fit_scale = area_height / image_height
-            else:
-                view.fit_scale = min(
-                    area_width / image_width,
-                    area_height / image_height
-                )
-
-        # Оставляем небольшой отступ сверху и снизу.
-        view.zoom = (
-            view.height() * 0.92
-        ) / (
-            crop_height * view.fit_scale
-        )
-
-        # Центрируем именно рамку, а не всю фотографию.
-        crop_center_x = crop_x + crop_width / 2
-        crop_center_y = crop_y + crop_height / 2
-
-        view.pan_offset = QPointF(
-            view.zoom * (
-                view.pixmap.width() * view.fit_scale / 2
-                - crop_center_x * view.fit_scale
-            ),
-            view.zoom * (
-                view.pixmap.height() * view.fit_scale / 2
-                - crop_center_y * view.fit_scale
-            )
-        )
-
-        view.update()
+        # После «Применить» видна и центрирована вся фотография. Рамка и
+        # отметки остаются в исходных координатах изображения.
+        view.fit_photo()
 
         unit_labels = {
             "mm": "мм",
@@ -6064,6 +6342,7 @@ class PhotoStudio(QMainWindow):
         working_pixmap = QPixmap.fromImage(
             self.composite_renderer.render(self.photo_document)
         )
+        view._update_image_geometry()
         self.markup_state_before_lock = {
             "pixmap": view.pixmap.copy(),
             "crop_rect": QRectF(view.crop_rect),
@@ -6076,6 +6355,8 @@ class PhotoStudio(QMainWindow):
             "zoom": view.zoom,
             "fit_scale": view.fit_scale,
             "pan_offset": QPointF(view.pan_offset),
+            "auto_fit": view._auto_fit,
+            "view_metrics": view._view_metrics,
             "crop_ratio_locked": view.crop_ratio_locked,
             "margin_fit_applied": view.margin_fit_applied,
             "show_markup_points": view.show_markup_points,
@@ -6092,41 +6373,10 @@ class PhotoStudio(QMainWindow):
         self.current_pixmap = working_pixmap.copy()
         self.update_file_preview(self.working_pixmap)
 
-        # Сохраняем экранный размер и положение зелёной рамки:
-        # вырезанный кадр займёт её прежнее место без меток и линий.
-        source_width = view.pixmap.width()
-        source_height = view.pixmap.height()
-        crop = state["crop_rect"]
-        crop_left = int(np.floor(crop.x()))
-        crop_top = int(np.floor(crop.y()))
-        source_fit_scale = state["fit_scale"]
-        if source_fit_scale is None or source_fit_scale <= 0:
-            source_fit_scale = min(
-                max(1, view.width()) / source_width,
-                max(1, view.height()) / source_height
-            )
-        display_scale = source_fit_scale * state["zoom"]
-        result_fit_scale = min(
-            max(1, view.width()) / working_pixmap.width(),
-            max(1, view.height()) / working_pixmap.height()
-        )
-
+        # Готовая композиция — новая рабочая фотография: вписываем её целиком.
+        # Исходное положение разметки сохранено выше для «Вернуться».
         view.update_photo_pixels(working_pixmap.copy())
-        view.fit_scale = None
-        if result_fit_scale > 0:
-            view.zoom = display_scale / result_fit_scale
-            view.pan_offset = QPointF(
-                state["pan_offset"].x()
-                + display_scale * (
-                    crop_left
-                    - (source_width - working_pixmap.width()) / 2
-                ),
-                state["pan_offset"].y()
-                + display_scale * (
-                    crop_top
-                    - (source_height - working_pixmap.height()) / 2
-                )
-            )
+        view.fit_photo()
         self.background_source_pixmap = None
         self._set_background_mask_edit(None)
         view.background_mask = None
@@ -6153,6 +6403,9 @@ class PhotoStudio(QMainWindow):
         )
 
     def unlock_composition(self):
+        self.finish_background_brush()
+        if self._defer_until_brush_finished("unlock-composition", self.unlock_composition):
+            return
         format_changed = (
             self.photo_document is not None
             and self.photo_document.metadata.get("export_format")
@@ -6175,6 +6428,9 @@ class PhotoStudio(QMainWindow):
             view.zoom = state["zoom"]
             view.fit_scale = state["fit_scale"]
             view.pan_offset = QPointF(state["pan_offset"])
+            view._auto_fit = state["auto_fit"]
+            view._view_metrics = state["view_metrics"]
+            view._update_image_geometry()
             view.crop_ratio_locked = state["crop_ratio_locked"]
             view.margin_fit_applied = state["margin_fit_applied"]
             view.show_markup_points = state["show_markup_points"]
@@ -6190,6 +6446,7 @@ class PhotoStudio(QMainWindow):
         self._set_background_mask_edit(None)
         self.background_protected_mask = None
         view.background_mask = None
+        self.set_background_brush_type(view.background_brush_type, False)
         view.composition_locked = False
         if format_changed:
             # Новый выбор не менял зафиксированный документ. Применяем его

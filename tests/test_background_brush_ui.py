@@ -117,6 +117,27 @@ class BackgroundBrushUiTests(unittest.TestCase):
         self.assertIsNone(view._get_background_overlay())
         self.assertIsNone(view._background_overlay_source)
 
+    def test_managed_overlay_remains_correct_when_the_public_mask_is_exposed(self):
+        view = MarkupView()
+        view.set_editor_background_mask(np.full((19, 23), 120, np.uint8))
+        original = view._get_background_overlay()
+        self.assertIsNone(view._background_overlay_source)  # no full copy on the private path
+        patch_pixels = np.full((4, 5), 77, np.uint8)
+        view.update_background_mask_region((3, 4, 5, 4), patch_pixels)
+        self.assertIs(original, view._get_background_overlay())
+        exposed = view.background_mask
+        self.assertIsNotNone(view._background_overlay_source)
+        exposed[1, 2] = 2
+        refreshed = view._get_background_overlay()
+        self.assertIsNot(original, refreshed)
+        mask = QImage(exposed.data, exposed.shape[1], exposed.shape[0], exposed.strides[0],
+                      QImage.Format.Format_Grayscale8).copy()
+        mask.invertPixels()
+        expected = QImage(exposed.shape[1], exposed.shape[0], QImage.Format.Format_ARGB32)
+        expected.fill(QColor(255, 50, 50, 110))
+        expected.setAlphaChannel(mask)
+        self.assertEqual(refreshed, expected)
+
     def test_one_composite_and_one_feather_per_stroke_matches_document(self):
         w = self.window
         for mode in ("paint", "erase"):
