@@ -13,6 +13,9 @@
 
     PHOTOSTUDIO_ONEFILE=1          один файл вместо каталога
     PHOTOSTUDIO_CONSOLE=1          оставить консоль (трассировки при старте)
+    PHOTOSTUDIO_SLIM=1             выкинуть неизвлекаемое: Qt-модули QML/Quick/
+                                   SVG/сеть, софтверный OpenGL, matplotlib и PIL,
+                                   кодек видео для cv2, лишние переводы Qt
     PHOTOSTUDIO_RUNTIME_HOOKS=a.py;b.py
                                    дополнительные runtime-хуки PyInstaller
 """
@@ -27,7 +30,84 @@ ROOT = Path(SPECPATH).resolve()
 
 ONEFILE = os.environ.get("PHOTOSTUDIO_ONEFILE") == "1"
 CONSOLE = os.environ.get("PHOTOSTUDIO_CONSOLE") == "1"
+SLIM = os.environ.get("PHOTOSTUDIO_SLIM") == "1"
 EXTRA_HOOKS = [item for item in os.environ.get("PHOTOSTUDIO_RUNTIME_HOOKS", "").replace(",", ";").split(";") if item]
+SLIM_HOOK = str(ROOT / "packaging" / "slim_runtime_hook.py")
+
+# --- slim-режим: что выкидываем и почему это безопасно ---------------------
+# Приложение использует QtCore/QtGui/QtWidgets/QtPrintSupport, cv2 (только
+# imgproc/core), numpy и mediapipe.tasks.vision. Всё перечисленное ниже
+# приезжает в бандл хуками PyInstaller и зависимостями mediapipe, но кодом
+# приложения не вызывается. Проверка — в docs/WINDOWS_BUILD.md.
+
+# Пакеты-иждивенцы: matplotlib нужен лишь для того, чтобы импорт
+# mediapipe.tasks.python.vision не падал (drawing_utils делает
+# `import matplotlib.pyplot` на уровне модуля) — его подменяет SLIM_HOOK.
+# certifi не исключаем: mediapipe импортирует его при загрузке пакета.
+SLIM_EXCLUDES = (
+    "matplotlib", "contourpy", "kiwisolver", "cycler", "pyparsing",
+    "fontTools", "tzdata", "PIL", "ssl", "unittest", "pydoc_data",
+)
+
+# Отдельные файлы: софтверный OpenGL, QML/Quick, SVG, виртуальная клавиатура,
+# сеть/TLS (приложение не работает с сетью), кодек видео для cv2 (видео ни
+# где не читается), QtTest.
+SLIM_DROP_NAMES = (
+    "opengl32sw.dll",
+    "qt6quick.dll", "qt6qml.dll", "qt6qmlmodels.dll", "qt6qmlmeta.dll",
+    "qt6qmlworkerscript.dll", "qt6qmldebug.dll", "qt6network.dll", "qt6svg.dll",
+    "qt6opengl.dll", "qt6openglwidgets.dll", "qt6virtualkeyboard.dll",
+    "libcrypto-3.dll", "libssl-3.dll", "libssl-3-x64.dll",
+    "qtnetwork.pyd", "qtsvg.pyd", "qtquick.pyd", "qtquickwidgets.pyd",
+    "qtopengl.pyd", "qtopenglwidgets.pyd", "qtqml.pyd", "qtvirtualkeyboard.pyd",
+    "qttest.pyd", "qtxml.pyd", "qtconcurrentrun.pyd",
+)
+# Qt6Pdf намеренно остаётся: печать в PDF идёт через QPrinter, и терять её
+# ради 4 МБ нельзя.
+SLIM_DROP_NAME_PREFIXES = ("opencv_videoio_ffmpeg", "qt6quick3d", "qt6rhi")
+
+# Каталоги плагинов целиком и конкретные плагины форматов. Платформу qwindows,
+# стиль qmodernwindowsstyle (от него зависят флаги окон меню), qoffscreen (нужен
+# для тестов) и imageformats qjpeg/qtiff/qwebp оставляем: приложение открывает
+# «*.jpg *.jpeg *.png *.bmp *.webp *.tif *.tiff», PNG и BMP встроены в Qt6Gui.
+SLIM_DROP_DEST_PREFIXES = (
+    "pyside6/plugins/tls", "pyside6/plugins/networkinformation",
+    "pyside6/plugins/iconengines", "pyside6/plugins/platforminputcontexts",
+    "pyside6/plugins/generic", "pyside6/qml", "pyside6/qt/qml",
+)
+SLIM_DROP_PLUGIN_NAMES = (
+    "qdirect2d.dll", "qminimal.dll", "qsvg.dll", "qpdf.dll", "qgif.dll",
+    "qicns.dll", "qico.dll", "qtga.dll", "qwbmp.dll", "qsvgicon.dll",
+)
+
+# Переводы Qt нужны только два: русский для стандартных кнопок диалогов и
+# английский как запасной.
+SLIM_KEPT_TRANSLATIONS = ("qtbase_ru.qm", "qt_ru.qm", "qtbase_en.qm", "qt_en.qm")
+
+
+def slim_reject(entry):
+    """True, если файл в slim-сборке не нужен.
+
+    Записи ``a.binaries``/``a.datas`` у PyInstaller — кортежи
+    ``(пункт_назначения_в_бандле, исходный_файл, тип)``, поэтому сравниваем с
+    началом пути, а не с именем исходника.
+    """
+    try:
+        destination = str(entry[0])
+    except (TypeError, IndexError, KeyError):
+        return False
+    lowered = destination.lower().replace("\\", "/")
+    name = lowered.rsplit("/", 1)[-1]
+    parent = lowered[: len(lowered) - len(name) - 1] if "/" in lowered else ""
+    if name in SLIM_DROP_NAMES or name in SLIM_DROP_PLUGIN_NAMES:
+        return True
+    if name.startswith(SLIM_DROP_NAME_PREFIXES):
+        return True
+    if parent.startswith(SLIM_DROP_DEST_PREFIXES):
+        return True
+    if parent.endswith("translations") and name not in SLIM_KEPT_TRANSLATIONS:
+        return True
+    return False
 
 # Пакеты, которые нужно унести в бандл целиком (данные, нативные библиотеки и
 # все подмодули). collect_all() для них не подходит: он импортирует пакет, а
@@ -147,8 +227,8 @@ a = Analysis(
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=list(EXTRA_HOOKS),
-    excludes=["tkinter"],
+    runtime_hooks=([SLIM_HOOK] if SLIM else []) + list(EXTRA_HOOKS),
+    excludes=sorted({"tkinter"} | set(SLIM_EXCLUDES if SLIM else ())),
 )
 
 def _is_system_crt(entry):
@@ -168,7 +248,34 @@ def _is_system_crt(entry):
     return in_system and (lowered == "ucrtbase.dll" or lowered.startswith("api-ms-win-"))
 
 
+def _foreign_platform_binary(entry):
+    """True для ELF-библиотек: в wheels иногда лежат macOS/Linux-файлы рядом с
+    Windows-двоичными (например libportaudio.dylib у sounddevice). Под Windows
+    они не загружаются, а в бандл попадают хуком пакета."""
+    try:
+        destination = str(entry[0]).lower()
+    except (TypeError, IndexError, KeyError):
+        return False
+    return destination.endswith((".so", ".dylib", ".dll.so"))
+
+
 a.binaries = [entry for entry in a.binaries if not _is_system_crt(entry)]
+a.datas = [entry for entry in a.datas if not _is_system_crt(entry)]
+for attribute in ("binaries", "datas"):
+    kept = [entry for entry in getattr(a, attribute) if not _foreign_platform_binary(entry)]
+    removed = len(getattr(a, attribute)) - len(kept)
+    if removed:
+        print(f"PhotoStudio.spec: убраны не-Windows библиотеки ({attribute}): {removed}")
+    setattr(a, attribute, kept)
+
+if SLIM:
+    dropped = 0
+    for attribute in ("binaries", "datas"):
+        collected = getattr(a, attribute)
+        kept = [entry for entry in collected if not slim_reject(entry)]
+        dropped += len(collected) - len(kept)
+        setattr(a, attribute, kept)
+    print(f"PhotoStudio.spec: PHOTOSTUDIO_SLIM — убрано файлов: {dropped}")
 
 pyz = PYZ(a.pure)
 

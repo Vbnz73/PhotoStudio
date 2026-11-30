@@ -38,8 +38,47 @@ python -m PyInstaller --noconfirm PhotoStudio.spec
 | Переменная | Назначение |
 | --- | --- |
 | `PHOTOSTUDIO_ONEFILE=1` | один файл `PhotoStudio.exe` (~155 МБ): при запуске распаковывается во временный каталог. Удобно переносить, стартует на несколько секунд медленнее |
+| `PHOTOSTUDIO_SLIM=1` | выкинуть из бандла то, что код приложения не вызывает: 392 → 278 МБ (one-file 153 → 105 МБ) |
 | `PHOTOSTUDIO_CONSOLE=1` | оставить консоль, чтобы видеть трассировки при старте |
 | `PHOTOSTUDIO_RUNTIME_HOOKS=a.py;b.py` | дополнительные runtime-хуки PyInstaller (диагностика содержимого бандла) |
+
+### Что убирает `PHOTOSTUDIO_SLIM=1` и чем это оплачено
+
+Убираются только те части зависимостей, которые никто в проекте не вызывает
+(проверено по всем `cv2.*`/`from PySide6...`/`import ...` в модулях проекта):
+
+| Что уходит | Размер | Что перестаёт работать |
+| --- | --- | --- |
+| `opencv_videoio_ffmpeg*.dll` | 29 МБ | чтение видео через `cv2.VideoCapture` (приложение читает только фотографии) |
+| QML/Quick, `Qt6OpenGL`, `Qt6Svg`, виртуальная клавиатура, `Qt6Network` + TLS-бэкенды | ~35 МБ | `PySide6.QtQml/QtQuick/QtNetwork/QtSvg/QtOpenGL`; сеть приложению не нужна |
+| `opengl32sw.dll` | 20 МБ | софтверный OpenGL-rast для Qt Quick; виджетам на растре не нужен |
+| matplotlib, PIL, contourpy, kiwisolver, tzdata | ~26 МБ | `mediapipe...drawing_utils` (визуализация сетей keypoints); вместо matplotlib в бандл кладётся `packaging/slim_runtime_hook.py`, и вызовы рисования поднимают `NotImplementedError` с объяснением |
+| переводы Qt, кроме `qtbase_ru/qt_ru` (+en) | 7 МБ | локализация стандартных диалогов на 90 других языков |
+| лишние imageformats-плагины (`qgif`, `qico`, `qsvg`, `qpdf`, `qtga`, `qwbmp`), `iconengines`, `generic` (тач-устройства), `platforminputcontexts` | ~3 МБ | открытие GIF/ICO/SVG/PDF как картинок; `QTouchDevice`/жесты Qt |
+| `libcrypto`/`libssl`, модуль `ssl` | ~6 МБ | исходящие HTTPS-соединения из Python |
+
+Сознательно **осталось**: `Qt6Pdf.dll` (печать в PDF через `QPrinter`, `print_physical.py`
+проверяет `OutputFormat.PdfFormat`), `platforms/qwindows.dll`, `styles/qmodernwindowsstyle.dll`
+(от него зависят флаги окон меню на Windows 11), `platforms/qoffscreen.dll` для тестов,
+`imageformats/qjpeg|qtiff|qwebp` — под фильтры «Открыть изображение» и экспорт JPEG.
+
+Режим включается явно, а не по умолчанию: если в проекте появится чтение SVG-иконок,
+GIF или видео, slim-бандл молча лишит их декодера, и собирать заново придётся без флага.
+
+### Что ещё можно сжать и чего нельзя
+
+- `opencv-contrib-python` → `opencv-python-headless` даёт −26 МБ (замерено по колесу
+  5.0.0.93: `cv2.pyd` 81.9 МБ против 107.7 МБ): в коде приложения нет ни одного
+  contrib-вызова (`ximgproc`, `xfeatures2d`, `aruco`, `bgsegm`, `tracking`) и нет
+  ни одного вызова у mediapipe. Потребуется правка `requirements.txt`, поэтому
+  в спецификацию не внесено.
+- UPX (`upx=True` в `EXE`/`COLLECT`) обычно даёт ещё −30…40 % по файлам, но сильно
+  повышает риск ложных срабатываний антивирусов; в этом окружении UPX не проверялся.
+- Дальше уменьшать нечего: `libmediapipe.dll` 66 МБ, `cv2.pyd` 82–108 МБ,
+  `libscipy_openblas64` 20 МБ, Qt (Core/Gui/Widgets/PrintSupport) 48 МБ и Python 3.12
+  ~15 МБ — это самодостаточность сборки. Чтобы получить десятки мегабайт, нужно
+  менять состав зависимостей (другой бэкенд разметки лица вместо MediaPipe, отказ от
+  OpenCV в пользу numpy/Qt), а не упаковку.
 
 Пример отладочной сборки в один файл с консолью:
 
