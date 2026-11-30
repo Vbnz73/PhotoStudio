@@ -71,7 +71,11 @@ class WidgetAppearanceTests(unittest.TestCase):
         for widget in self.widgets:
             if isinstance(widget, QComboBox):
                 widget.hidePopup()
-            widget.setStyle(None)
+            # Deliberately no widget.setStyle(None): unpolishing lets the style clear
+            # the popup window hints it had set, which re-enters the same
+            # style-replacement path show_widget() keeps the menus out of. Every
+            # widget here is closed and deleted a few lines later, so a per-widget
+            # style never outlives the widget it was installed on.
             widget.close()
             widget.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -84,6 +88,17 @@ class WidgetAppearanceTests(unittest.TestCase):
         base = QStyleFactory.create(style_name)
         self.assertIsNotNone(base)
         style = BrightNativeControls(base)
+        if isinstance(widget, QMenu):
+            # The Windows 11 style applies Qt.FramelessWindowHint and
+            # Qt.NoDropShadowWindowHint while it polishes a menu. Rebuilding the
+            # flags of a top-level popup makes QWidgetPrivate::inheritStyle()
+            # replace -- and release -- the QStyleSheetStyle wrapper that is still
+            # running polish(), which faults on Windows. Asking for the same hints
+            # first turns the style's calls into no-ops and leaves the popup with
+            # one style object; the rendered menu is unaffected.
+            widget.setWindowFlags(widget.windowFlags()
+                                  | Qt.WindowType.FramelessWindowHint
+                                  | Qt.WindowType.NoDropShadowWindowHint)
         widget.setStyle(style)
         widget.resize(250, 28 if isinstance(widget, (QLineEdit, QComboBox)) else 100)
         widget.show()
