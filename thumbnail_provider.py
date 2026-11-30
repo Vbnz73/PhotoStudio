@@ -70,6 +70,15 @@ ole32 = ctypes.WinDLL("ole32")
 gdi32 = ctypes.WinDLL("gdi32")
 user32 = ctypes.WinDLL("user32")
 
+# Handles are pointer-sized on 64-bit Windows. ctypes otherwise assumes a
+# 32-bit int return/arguments, which can corrupt the DC used by GetDIBits.
+user32.GetDC.argtypes = [wintypes.HWND]
+user32.GetDC.restype = wintypes.HDC
+user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+user32.ReleaseDC.restype = ctypes.c_int
+gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+gdi32.DeleteObject.restype = wintypes.BOOL
+
 
 # IID интерфейса IShellItemImageFactory
 IID_ISHELLITEMIMAGEFACTORY = GUID(
@@ -85,6 +94,7 @@ IID_ISHELLITEMIMAGEFACTORY = GUID(
 
 # Параметры Windows Shell
 SIIGBF_RESIZETOFIT = 0x00
+SIIGBF_THUMBNAILONLY = 0x08
 SIIGBF_INCACHEONLY = 0x10
 
 
@@ -318,21 +328,22 @@ def get_thumbnail(path, width=160, height=160):
         if interface is None:
             return None
 
-        # Сначала пробуем получить готовую миниатюру из кэша.
+        # Не принимаем значок типа файла за миниатюру фотографии. Если Shell
+        # не может её создать, вызывающий код попробует исходный декодер Qt.
         bitmap = _get_hbitmap(
             interface,
             width,
             height,
-            SIIGBF_INCACHEONLY
+            SIIGBF_INCACHEONLY | SIIGBF_THUMBNAILONLY
         )
 
-        # Если её нет, разрешаем Windows подготовить изображение.
+        # Если её нет в кэше, разрешаем Windows подготовить изображение.
         if bitmap is None:
             bitmap = _get_hbitmap(
                 interface,
                 width,
                 height,
-                SIIGBF_RESIZETOFIT
+                SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY
             )
 
         if bitmap is None:

@@ -5,13 +5,15 @@ from ctypes import wintypes
 import shutil
 import math
 import json
+import hashlib
 import cv2
-import mediapipe as mp
+import face_landmarker_lite
 import numpy as np
 import xml.etree.ElementTree as ET
 import copy
 import uuid
-import concurrent.futures
+import concurrent.futures.thread
+from collections import OrderedDict, deque
 concurrent.futures.ThreadPoolExecutor = concurrent.futures.thread.ThreadPoolExecutor
 
 from PySide6.QtWidgets import (
@@ -28,23 +30,38 @@ from PySide6.QtWidgets import (
     QSlider,
     QAbstractItemView, QMenu,
     QStatusBar,
-    QSizePolicy,
+    QSizePolicy, QScrollArea, QStackedWidget, QAbstractSpinBox,
+    QTextEdit, QPlainTextEdit,
 )
 from PySide6.QtGui import (
     QAction, QPixmap, QImage, QPainter, QPen, QColor, QPainterPath,
-    QIcon, QTransform, QImageReader, QKeySequence, QDrag, QShortcut
+    QIcon, QTransform, QImageReader, QImageWriter, QKeySequence, QDrag, QShortcut,
+    QActionGroup,
 )
 from PySide6.QtCore import (
-    QFile, QEvent,
-    Qt, QPointF, QRectF, QDir, QSize, QSettings, QTimer,
+    QFile, QSaveFile, QIODevice, QEvent,
+    Qt, QPointF, QRect, QRectF, QDir, QSize, QSettings, QTimer,
     QPoint, QObject, QRunnable, QThreadPool, Signal, QModelIndex,
-    QMimeData, QUrl
+    QMimeData, QUrl, qVersion
 )
 from thumbnail_provider import get_thumbnail
 from photo_grid import PhotoGrid, THUMBNAIL_SIZE
 from markup_view import MarkupView
 from photo_document import CompositeRenderer, PhotoDocument, PhotoLayer
+from photo_export import (
+    MIN_DPI, MAX_DPI, calculate_export_size, estimate_print_size_mm,
+    prepare_export_image, set_image_dpi,
+)
+from print_layout import render_print_sheet, selected_block
+from print_layout_ui import PrintConfirmationDialog, PrintLayoutPanel, PrintPhotoFormatDialog, PrintSheetPreview
+from print_physical import assess_print, create_printer, print_to_printer, printer_geometry
+from PySide6.QtPrintSupport import QPrintDialog
 from mask_feather import MaskFeather
+from background_brush import brush_footprint
+from background_editor import BrushSession
+from brush_geometry import brush_diameter
+from diagnostics import PhotoDiagnostics
+from ui_appearance import THEMES, ShortcutsDialog, apply_theme, themed_icon
 
 
 BASE_FORMATS = [
@@ -85,8 +102,10 @@ BASE_FORMATS = [
 # Размер миниатюры в сетке.
 
 
-# Количество одновременно работающих потоков загрузки.
-WORKERS = 12
+# Limit concurrent full-image decodes so opening a folder does not launch
+# twelve large JPEG decoders at once. Only visible thumbnails are requested.
+WORKERS = 4
+THUMBNAIL_CACHE_LIMIT = 512
 
 # Размер одной ячейки сетки фотографий.
 ITEM_WIDTH = 90
@@ -97,6 +116,9 @@ IMAGE_EXTENSIONS = (
     ".jpg", ".jpeg", ".png", ".bmp",
     ".webp", ".tif", ".tiff"
 )
+
+EXPORT_PNG_FILTER = "PNG (*.png)"
+EXPORT_JPEG_FILTER = "JPEG (*.jpg *.jpeg)"
 
 
 # ---------------------------------------------------------
@@ -109,73 +131,183 @@ IMAGE_EXTENSIONS = (
 # ---------------------------------------------------------
 
 class ThumbnailSignals(QObject):
-    # Передаём путь к файлу и готовую миниатюру.
-    finished = Signal(str, object)
+    # A generation and file stamp prevent stale workers from replacing new items.
+    finished = Signal(str, object, int, object)
 
 
 # ---------------------------------------------------------
 # ЗАДАЧА ЗАГРУЗКИ ОДНОЙ МИНИАТЮРЫ
 # ---------------------------------------------------------
 
+def _thumbnail_file_stamp(path):
+    """Identify the file version without reading the photo into the UI thread."""
+    try:
+        stat = os.stat(path)
+        return (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
+    except OSError:
+        return None
+
+
+def _transparent_shell_thumbnail(image):
+    """Some HBITMAPs carry RGB data but an entirely unset alpha channel.
+
+    The Shell's bitmap is ambiguous in that case. Decode the source instead of
+    treating a non-null yet invisible icon as a successfully loaded thumbnail.
+    Genuine transparency is preserved by the source decoder.
+    """
+    if image is None or image.isNull():
+        return True
+    if not image.hasAlphaChannel():
+        return False
+    rgba = image.convertToFormat(QImage.Format.Format_RGBA8888)
+    pixels = np.frombuffer(rgba.constBits(), dtype=np.uint8).reshape(
+        rgba.height(), rgba.bytesPerLine()
+    )[:, :rgba.width() * 4].reshape(rgba.height(), rgba.width(), 4)
+    return not np.any(pixels[:, :, 3])
+
+
 class ThumbnailTask(QRunnable):
+    """Load an image off-thread and always return a completion to the model."""
 
-    def __init__(self, path, signals):
+    def __init__(self, path, signals, generation, stamp, diagnostics):
         super().__init__()
-
         self.path = path
         self.signals = signals
+        self.generation = generation
+        self.stamp = stamp
+        self.diagnostics = diagnostics
 
     def run(self):
-        # Получаем миниатюру через Windows Shell.
-        image = get_thumbnail(
-            self.path,
-            THUMBNAIL_SIZE,
-            THUMBNAIL_SIZE
-        )
+        image = None
+        try:
+            with self.diagnostics.trace("thumbnail.load", self.path, generation=self.generation) as trace:
+                try:
+                    with trace.stage("shell"):
+                        image = get_thumbnail(self.path, THUMBNAIL_SIZE, THUMBNAIL_SIZE)
+                        if _transparent_shell_thumbnail(image):
+                            image = None
+                    trace.set_result(shell="empty" if image is None else "ok")
+                except Exception as error:
+                    # Shell errors must not leave a path permanently marked loading.
+                    trace.set_result(shell="error", shell_error=type(error).__name__)
+                    image = None
+                if image is None:
+                    with trace.stage("source_decode"):
+                        reader = QImageReader(self.path)
+                        reader.setAutoTransform(True)
+                        source_size = reader.size()
+                        if source_size.isValid():
+                            source_size.scale(QSize(THUMBNAIL_SIZE, THUMBNAIL_SIZE),
+                                              Qt.AspectRatioMode.KeepAspectRatio)
+                            reader.setScaledSize(source_size)
+                        image = reader.read()
+                        if image.isNull():
+                            # The decoder's free-form error text can contain a full path.
+                            trace.set_result(outcome="unreadable", decoder_error=reader.error().name)
+                if image is not None and not image.isNull():
+                    if image.width() > THUMBNAIL_SIZE or image.height() > THUMBNAIL_SIZE:
+                        image = image.scaled(
+                            THUMBNAIL_SIZE, THUMBNAIL_SIZE,
+                            Qt.AspectRatioMode.KeepAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
+                    trace.set_result(width=image.width(), height=image.height())
+        except Exception:
+            image = None
+        try:
+            self.signals.finished.emit(self.path, image, self.generation, self.stamp)
+        except RuntimeError:
+            # A closing window may already have destroyed its signal receiver.
+            pass
 
-        # Если Shell не смог получить изображение,
-        # пробуем прочитать его обычным способом.
-        if image is None or image.isNull():
-            reader = QImageReader(self.path)
-            reader.setAutoTransform(True)
-            image = reader.read()
+class BrushSignals(QObject):
+    patch = Signal(object, object)
+    finished = Signal(object, object, object)
 
-            if not image.isNull():
-                image = image.scaled(
-                    THUMBNAIL_SIZE,
-                    THUMBNAIL_SIZE,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation
+
+class BrushTask(QRunnable):
+    """Calculate and composite one exact mask update without touching widgets."""
+
+    def __init__(self, job, signals, session=None):
+        super().__init__()
+        self.job = job
+        self.signals = signals
+        self.session = session
+
+    def run(self):
+        result = None
+        error = None
+        try:
+            kind = self.job.get("kind", "brush")
+            if kind == "brush":
+                footprint = brush_footprint(
+                    self.job["shape"], self.job["start"], self.job["end"],
+                    self.job["size"], self.job["softness"],
                 )
+                result = (self.session.apply(footprint, self.job["type"],
+                                             self.job.get("stroke_id"))
+                          if self.session is not None else footprint)
+            elif kind == "finish":
+                result = self.session.finish_stroke(self.job["stroke_id"]) if self.session else []
+            elif kind in ("undo", "redo"):
+                if self.session is None:
+                    raise RuntimeError("Background history has no editable document")
+                def emit_patch(patch):
+                    try:
+                        self.signals.patch.emit(self.job, patch)
+                    except RuntimeError:
+                        pass  # The window closed during a long history operation.
+                result = self.session.restore(self.job["tiles"], redo=(kind == "redo"),
+                                              emit=emit_patch)
+            else:
+                raise ValueError(f"Unknown brush operation: {kind}")
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        try:
+            self.signals.finished.emit(self.job, result, error)
+        except RuntimeError:
+            # The window can have been closed while OpenCV was working.
+            pass
 
-        # Передаём результат главному окну.
-        self.signals.finished.emit(self.path, image)
 
 # ---------------------------------------------------------
 # МОДЕЛЬ ДЕРЕВА ПАПОК
 # ---------------------------------------------------------
 
 class FolderOnlyFileSystemModel(QFileSystemModel):
-    """Показывает раскрытие только у папок с вложенными папками."""
+    """Hide expanders on empty folders only after Qt's async scan completes."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._loaded_directories = set()
+        self.directoryLoaded.connect(self._directory_loaded)
+
+    @staticmethod
+    def _directory_key(path):
+        return os.path.normcase(os.path.normpath(os.path.abspath(path)))
+
+    def _directory_loaded(self, path):
+        self._loaded_directories.add(self._directory_key(path))
+        index = self.index(path)
+        if index.isValid():
+            # Tell the tree to reconsider just this expander, not the window.
+            self.dataChanged.emit(index, index, [])
 
     def hasChildren(self, parent=QModelIndex()):
-        # Корневой индекс и пустые индексы обрабатывает стандартная модель.
         if not parent.isValid():
             return super().hasChildren(parent)
-
-        # Если содержимое ещё не загружено, сначала загружаем его.
+        if parent.column() != 0 or not self.isDir(parent):
+            return False
+        key = self._directory_key(self.filePath(parent))
         if self.canFetchMore(parent):
+            self._loaded_directories.discard(key)
             self.fetchMore(parent)
-
-        # После загрузки проверяем наличие вложенных папок.
-        for row in range(self.rowCount(parent)):
-            child_index = self.index(row, 0, parent)
-
-            if self.isDir(child_index):
-                return True
-
-        # Подпапок нет — треугольник не показываем.
-        return False
+            return True
+        if key not in self._loaded_directories:
+            # fetchMore is asynchronous: rowCount() is not authoritative yet.
+            return True
+        return any(self.isDir(self.index(row, 0, parent))
+                   for row in range(self.rowCount(parent)))
 
 # ---------------------------------------------------------
 # ДЕРЕВО ПАПОК С ПОДДЕРЖКОЙ ПЕРЕМЕЩЕНИЯ ФОТОГРАФИЙ
@@ -950,15 +1082,8 @@ def detect_face_and_eyes(pixmap):
                 f"Не найдена модель распознавания лица:\n{model_path}\n\n"
                 "Файл face_landmarker.task должен находиться рядом с main.py."
             )
-        options = mp.tasks.vision.FaceLandmarkerOptions(
-            base_options=mp.tasks.BaseOptions(
-                model_asset_path=model_path
-            ),
-            running_mode=mp.tasks.vision.RunningMode.IMAGE,
-            num_faces=1
-        )
         try:
-            _face_landmarker = mp.tasks.vision.FaceLandmarker.create_from_options(options)
+            _face_landmarker = face_landmarker_lite.FaceLandmarker(model_path)
         except Exception as e:
             raise RuntimeError(f"Ошибка инициализации модели: {e}")
 
@@ -973,11 +1098,7 @@ def detect_face_and_eyes(pixmap):
     data = data.reshape((height, width, 3))
     data = np.ascontiguousarray(data)
 
-    mp_image = mp.Image(
-        image_format=mp.ImageFormat.SRGB,
-        data=data
-    )
-    result = _face_landmarker.detect(mp_image)
+    result = _face_landmarker.detect(data)
 
     if not result.face_landmarks:
         return None
@@ -1205,7 +1326,7 @@ class FormatPreview(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#444444"))
+        painter.fillRect(self.rect(), self.palette().dark())
 
         if self.pixmap.isNull():
             return
@@ -2533,9 +2654,163 @@ class ScreenColorPicker(QWidget):
         self.setFocus()
 
 
+class ExportOptionsDialog(QDialog):
+    """PPI and explicit re-selection of the locked physical format."""
+
+    def __init__(self, format_info, previous_size=None, parent=None,
+                 selection_changed=False, for_print=False):
+        super().__init__(parent)
+        self.setWindowTitle("Параметры фотографии для листа" if for_print else "Параметры экспорта")
+        self.format_info = format_info
+        self.previous_size = previous_size
+        self._size = None
+        try:
+            # При первом открытии формат выбирается с исходным PPI 300.
+            # Дальнейшее изменение одного PPI сохраняет этот растр.
+            self.baseline_size = previous_size or calculate_export_size(
+                format_info.get("width"), format_info.get("height"),
+                format_info.get("units", "mm"), 300,
+            )
+        except (ValueError, TypeError, OverflowError):
+            # Если 300 PPI не даёт допустимого растра, сначала нужен
+            # явный расчёт формата при другом разрешении.
+            self.baseline_size = None
+
+        layout = QFormLayout(self)
+        description = QLabel(
+            f"{format_info.get('name', 'Выбранный формат')}: "
+            f"{format_info.get('width')} × {format_info.get('height')} "
+            f"{format_info.get('units', 'mm')}"
+        )
+        description.setTextFormat(Qt.TextFormat.PlainText)
+        description.setWordWrap(True)
+        layout.addRow("Формат для листа:" if for_print else "Зафиксированный формат:", description)
+        if selection_changed:
+            notice = QLabel(
+                "Формат в списке изменён после фиксации. "
+                "Экспортируется формат зафиксированной композиции."
+            )
+            notice.setWordWrap(True)
+            layout.addRow(notice)
+
+        self.ppi_spin = QSpinBox(self)
+        self.ppi_spin.setRange(MIN_DPI, MAX_DPI)
+        self.ppi_spin.setValue(previous_size.dpi if previous_size else 300)
+        layout.addRow("Разрешение, PPI:", self.ppi_spin)
+
+        self.recalculate_check = QCheckBox(
+            "Пересчитать пиксели по формату листа" if for_print
+            else "Пересчитать пиксели по зафиксированному формату", self
+        )
+        self.recalculate_check.setChecked(self.baseline_size is None)
+        self.recalculate_check.setEnabled(self.baseline_size is not None)
+        self.recalculate_check.setToolTip(
+            "Без повторного выбора формата изменение PPI не меняет размер в пикселях."
+        )
+        layout.addRow(self.recalculate_check)
+
+        self.preview_label = QLabel(self)
+        self.preview_label.setWordWrap(True)
+        layout.addRow("Результат:", self.preview_label)
+        self.buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            parent=self,
+        )
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Далее")
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addRow(self.buttons)
+        self.ppi_spin.valueChanged.connect(self._update_preview)
+        self.recalculate_check.toggled.connect(self._update_preview)
+        self._update_preview()
+
+    def _update_preview(self, *_):
+        try:
+            dpi = self.ppi_spin.value()
+            if self.baseline_size is not None and not self.recalculate_check.isChecked():
+                size = calculate_export_size(
+                    self.baseline_size.width_px, self.baseline_size.height_px, "px", dpi
+                )
+            else:
+                size = calculate_export_size(
+                    self.format_info.get("width"), self.format_info.get("height"),
+                    self.format_info.get("units", "mm"), dpi,
+                )
+            width_mm, height_mm = estimate_print_size_mm(size.width_px, size.height_px, dpi)
+        except (ValueError, TypeError, OverflowError) as error:
+            self._size = None
+            self.preview_label.setText(f"Невозможно рассчитать размер: {error}")
+        else:
+            self._size = size
+            self.preview_label.setText(
+                f"{size.width_px} × {size.height_px} px\n"
+                f"При {dpi} PPI ≈ {width_mm:.6f} × {height_mm:.6f} мм"
+            )
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(self._size is not None)
+
+    def selected_size(self):
+        return self._size
+
+
+def _export_target_path(path, selected_filter):
+    """Choose the encoder by explicit extension, or append the selected one."""
+    extension = os.path.splitext(path)[1].lower()
+    if extension == ".png":
+        return path, "png"
+    if extension in (".jpg", ".jpeg"):
+        return path, "jpeg"
+    if extension:
+        raise ValueError("Выберите файл с расширением .png, .jpg или .jpeg.")
+    if selected_filter == EXPORT_JPEG_FILTER:
+        return path + ".jpg", "jpeg"
+    return path + ".png", "png"
+
+
+def _same_export_path(first, second):
+    """Protect the source even if the chosen path is a link or alias."""
+    if not first or not second:
+        return False
+    try:
+        if os.path.samefile(first, second):
+            return True
+    except OSError:
+        pass
+    return os.path.normcase(os.path.realpath(first)) == os.path.normcase(os.path.realpath(second))
+
+
+def _write_export_image(path, image, image_format):
+    """Write the prepared image atomically; leave an existing file intact on failure."""
+    target = QSaveFile(path)
+    target.setDirectWriteFallback(False)
+    if not target.open(QIODevice.OpenModeFlag.WriteOnly):
+        raise OSError(target.errorString())
+    try:
+        writer = QImageWriter(target, b"JPEG" if image_format == "jpeg" else b"PNG")
+        if image_format == "jpeg":
+            writer.setQuality(95)
+        if not writer.write(image):
+            raise OSError(writer.errorString())
+        if not target.commit():
+            raise OSError(target.errorString())
+    except Exception:
+        if target.isOpen():
+            # cancelWriting only marks an error; commit closes the device and
+            # discards its temporary file even if something retains QSaveFile.
+            target.cancelWriting()
+            target.commit()
+        raise
+
+
 class PhotoStudio(QMainWindow):
     def __init__(self):
         super().__init__()
+        self.diagnostics = PhotoDiagnostics()
+        self.diagnostics.event(
+            "app.start", platform=sys.platform, python=sys.version.split()[0],
+            qt=qVersion(), opencv=cv2.__version__, numpy=np.__version__,
+        )
+        # resizeEvent может прийти до открытия первой фотографии.
+        self.current_pixmap = QPixmap()
         self.settings = QSettings("PhotoStudio", "PhotoStudio")
         self.setWindowTitle("Фото на документы — PhotoStudio")
 
@@ -2548,6 +2823,14 @@ class PhotoStudio(QMainWindow):
         # Формат папки может открыть фото ещё до первого выбора формата.
         self.current_markup_type = "Разметка по двум точкам"
         self.photo_document = None
+        self._export_size = None
+        self._export_cache = None
+        self._print_document = None
+        self._print_size = None
+        self._print_signature = None
+        self._print_image = None
+        self._print_format_info = None
+        self._format_dock_was_visible = None
         self.composite_renderer = CompositeRenderer()
         # background_mask_edit is M_edit: the source mask modified by brushes.
         # background_mask remains a compatibility alias used by older handlers.
@@ -2556,6 +2839,27 @@ class PhotoStudio(QMainWindow):
         self.background_feathered_mask = None
         self.background_mask_feather = MaskFeather()
         self.background_protected_mask = None
+        self._background_composite_cache = None
+        self._brush_generation = 0
+        self._brush_queue = deque()
+        self._brush_active = None
+        self._brush_session = None
+        self._brush_stroke_id = None
+        self._brush_next_stroke_id = 0
+        self._brush_undo_stack = []
+        self._brush_redo_stack = []
+        self._brush_history_limit = 256 * 1024 * 1024
+        self._brush_deferred_actions = {}
+        self._brush_closed = False
+        self._brush_preview_timer = QTimer(self)
+        self._brush_preview_timer.setSingleShot(True)
+        self._brush_preview_timer.setInterval(120)
+        self._brush_preview_timer.timeout.connect(self._refresh_brush_side_preview)
+        self.brush_thread_pool = QThreadPool(self)
+        self.brush_thread_pool.setMaxThreadCount(1)
+        self.brush_signals = BrushSignals(self)
+        self.brush_signals.patch.connect(self._on_brush_task_patch)
+        self.brush_signals.finished.connect(self._on_brush_task_finished)
 
         # Сохранённый масштаб и положение оригинала в режиме разметки.
         self.markup_state_before_lock = None
@@ -2573,11 +2877,17 @@ class PhotoStudio(QMainWindow):
         self.thread_pool = QThreadPool(self)
         self.thread_pool.setMaxThreadCount(WORKERS)
 
-        # Сигнал для передачи готовых миниатюр в главное окно.
-        self.thumbnail_signals = ThumbnailSignals()
-        self.thumbnail_signals.finished.connect(
-            self.on_thumbnail_loaded
-        )
+        # Signals and an owned coalescing timer update individual model items.
+        self.thumbnail_signals = ThumbnailSignals(self)
+        self.thumbnail_signals.finished.connect(self.on_thumbnail_loaded)
+        self.thumbnail_timer = QTimer(self)
+        self.thumbnail_timer.setSingleShot(True)
+        self.thumbnail_timer.setInterval(50)
+        self.thumbnail_timer.timeout.connect(self.load_visible_thumbnails)
+        self._thumbnail_generation = 0
+        self._thumbnail_cache = OrderedDict()
+        self._thumbnail_item_stamps = {}
+        self._thumbnail_failures = {}
 
         # Список фотографий текущей папки.
         self.photo_files = []
@@ -2585,8 +2895,8 @@ class PhotoStudio(QMainWindow):
         # Связь полного пути к фотографии с элементом сетки.
         self.items_by_path = {}
 
-        # Пути фотографий, миниатюры которых уже загружаются.
-        self.loading_paths = set()
+        # Path -> (folder generation, file stamp) for in-flight requests.
+        self.loading_paths = {}
 
         # Последний обработанный видимый диапазон сетки.
         self.last_visible_range = (-1, -1)
@@ -2630,17 +2940,21 @@ class PhotoStudio(QMainWindow):
             "formats_ru.json"
         )
         self._deleted_base_ids = []
+        self._shortcuts_dialog = None
         self.load_formats()
         self.create_menu()
         self.create_interface()
-        
+        self.set_theme(self.settings.value("appearance/theme", "light", type=str), persist=False)
+
         saved_mode = self.settings.value("current_mode", "Форматы фотографий")
         if saved_mode in ("Форматы фотографий", "Разметка"):
             self.mode_combo.setCurrentText(saved_mode)
 
         dock_state = self.settings.value("dock_state")
         if dock_state:
-            self.restoreState(dock_state)        
+            self.restoreState(dock_state)
+        # Печатный режим нельзя восстановить без заново открытой композиции.
+        self.print_dock.hide()
 
         last_folder = self.settings.value("last_folder", "")
         if last_folder and os.path.isdir(last_folder):
@@ -2650,6 +2964,115 @@ class PhotoStudio(QMainWindow):
                 self.folder_tree.scrollTo(index)
                 self.on_folder_selected(index)
         self.refresh_format_list()
+        # Physical brush keys must also work when a brush button/slider has
+        # focus, without stealing shortcuts from text fields or the file grid.
+        QApplication.instance().installEventFilter(self)
+
+    @staticmethod
+    def _native_physical_key(event, windows_scan, xkb_scan, mac_key):
+        """Match the keyboard position, independently of the active layout."""
+        scan = int(event.nativeScanCode())
+        virtual = int(event.nativeVirtualKey())
+        if sys.platform == "win32":
+            return (scan & 0xff) == windows_scan if scan else False
+        if sys.platform == "darwin":
+            return virtual == mac_key if virtual else False
+        # Qt's XKB keycodes use the evdev scan code plus 8 (X11/Wayland).
+        return scan == xkb_scan if scan else False
+
+    @classmethod
+    def _brush_key_direction(cls, event):
+        if event.modifiers() & (Qt.KeyboardModifier.ControlModifier
+                                | Qt.KeyboardModifier.AltModifier
+                                | Qt.KeyboardModifier.MetaModifier):
+            return 0
+        key, text = event.key(), event.text().lower()
+        if cls._native_physical_key(event, 0x1a, 34, 33):
+            return -1
+        if cls._native_physical_key(event, 0x1b, 35, 30):
+            return 1
+        if (key in (Qt.Key.Key_BracketLeft, Qt.Key.Key_BraceLeft, ord("Х"), ord("х"))
+                or text in ("[", "{", "х")):
+            return -1
+        if (key in (Qt.Key.Key_BracketRight, Qt.Key.Key_BraceRight, ord("Ъ"), ord("ъ"))
+                or text in ("]", "}", "ъ")):
+            return 1
+        return 0
+
+    @classmethod
+    def _is_history_key(cls, event):
+        modifiers = event.modifiers()
+        if not modifiers & Qt.KeyboardModifier.ControlModifier or modifiers & (
+                Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier):
+            return False
+        return (cls._native_physical_key(event, 0x2c, 52, 6)
+                or event.key() in (Qt.Key.Key_Z, ord("Я"), ord("я")))
+
+    @staticmethod
+    def _is_text_or_list_target(widget):
+        while widget is not None:
+            if isinstance(widget, (QLineEdit, QTextEdit, QPlainTextEdit,
+                                   QAbstractSpinBox, QAbstractItemView)):
+                return True
+            widget = widget.parentWidget()
+        return False
+
+    def eventFilter(self, watched, event):
+        if not hasattr(self, "photo_view") or self._brush_closed:
+            return super().eventFilter(watched, event)
+        view = self.photo_view
+        if watched is self and event.type() == QEvent.Type.WindowDeactivate:
+            if view._space_down:
+                view.set_space_pan(False)
+            return False
+        if (not isinstance(watched, QWidget) or watched.window() is not self
+                or QApplication.activeModalWidget() is not None
+                or self.view_stack.currentWidget() is not view):
+            return super().eventFilter(watched, event)
+        event_type = event.type()
+        if event_type == QEvent.Type.KeyRelease and event.key() == Qt.Key.Key_Space and view._space_down:
+            if not event.isAutoRepeat():
+                view.set_space_pan(False)
+            event.accept()
+            return True
+        if event_type not in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress):
+            return super().eventFilter(watched, event)
+        focus = QApplication.focusWidget()
+        if (self._is_text_or_list_target(watched)
+                or (focus is not None and focus.window() is self and self._is_text_or_list_target(focus))):
+            return super().eventFilter(watched, event)
+
+        direction = self._brush_key_direction(event) if view.background_brush_enabled else 0
+        history = self._is_history_key(event) and self.background_mask_edit is not None
+        space = (event.key() == Qt.Key.Key_Space and not view.pixmap.isNull()
+                 and not event.modifiers() & (Qt.KeyboardModifier.ControlModifier
+                                               | Qt.KeyboardModifier.AltModifier
+                                               | Qt.KeyboardModifier.MetaModifier)
+                 and (watched is view or view.hasFocus() or view.underMouse()))
+        if not (direction or history or space):
+            return super().eventFilter(watched, event)
+        event.accept()
+        if event_type == QEvent.Type.ShortcutOverride:
+            return True
+        if direction:
+            slider = self.background_brush_size_slider
+            old = slider.value()
+            value = max(slider.minimum(), min(slider.maximum(), old + direction * 5))
+            if not view.pixmap.isNull():
+                width, height = view.pixmap.width(), view.pixmap.height()
+                softness = view.background_brush_softness
+                previous = brush_diameter(width, height, old, softness)
+                # Skip slider values that quantize to the same source pixels,
+                # so each key press visibly changes the actual brush if possible.
+                while (slider.minimum() < value < slider.maximum()
+                       and brush_diameter(width, height, value, softness) == previous):
+                    value += direction
+            slider.setValue(value)
+        elif history:
+            self.undo_background_brush(redo=bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+        elif not event.isAutoRepeat():
+            view.set_space_pan(True)
+        return True
 
     # -----------------------------------------------------
     # ПРИЁМ ФОТОГРАФИЙ ИЗ ПРОВОДНИКА WINDOWS
@@ -2704,6 +3127,20 @@ class PhotoStudio(QMainWindow):
             event.ignore()
 
     def closeEvent(self, event):
+        QApplication.instance().removeEventFilter(self)
+        self._brush_closed = True
+        self._invalidate_pending_brush_work()
+        self._brush_preview_timer.stop()
+        self.thumbnail_timer.stop()
+        self._thumbnail_generation += 1
+        self.thread_pool.clear()
+        self.loading_paths.clear()
+        self.diagnostics.event("app.close")
+        if self.view_stack.currentWidget() is self.print_preview:
+            # На новом запуске документа нет: сохраняем расположение обычных панелей.
+            self.print_dock.hide()
+            if self._format_dock_was_visible is not None:
+                self.format_dock.setVisible(self._format_dock_was_visible)
         self.settings.setValue("window_geometry", self.saveGeometry())
         self.settings.setValue("dock_state", self.saveState())
         self.settings.setValue("current_mode", self.mode_combo.currentText())
@@ -2910,28 +3347,661 @@ class PhotoStudio(QMainWindow):
 
     def create_menu(self):
         menu_bar = self.menuBar()
+        self._icon_actions = []
+
+        def action(text, icon, callback, *, shortcut=None, tooltip=None):
+            item = QAction(text, self)
+            item.triggered.connect(callback)
+            if shortcut:
+                item.setShortcut(QKeySequence(shortcut))
+            item.setToolTip(tooltip or text)
+            self._icon_actions.append((item, icon))
+            return item
+
         file_menu = menu_bar.addMenu("Файл")
-        open_photo_action = QAction("Открыть фотографию", self)
-        open_photo_action.triggered.connect(self.open_photo)
-        file_menu.addAction(open_photo_action)
-
-        open_folder_action = QAction("Открыть папку с фотографиями", self)
-        open_folder_action.triggered.connect(self.open_folder)
-        file_menu.addAction(open_folder_action)
-
+        self.open_photo_action = action("Открыть фотографию", "open_photo", self.open_photo,
+                                        shortcut="Ctrl+O")
+        self.open_photo_action.setIconText("Открыть фото")
+        self.open_folder_action = action("Открыть папку с фотографиями", "folder", self.open_folder)
+        self.open_folder_action.setIconText("Папка")
+        file_menu.addAction(self.open_photo_action)
+        file_menu.addAction(self.open_folder_action)
         file_menu.addSeparator()
-        exit_action = QAction("Выход", self)
-        exit_action.triggered.connect(self.close)
-        file_menu.addAction(exit_action)
+        self.export_action = action("Экспорт композиции…", "export", self.export_composition,
+                                    shortcut="Ctrl+Shift+S")
+        file_menu.addAction(self.export_action)
+        file_menu.addAction(action("Сохранить печатный лист…", "sheet", self.save_print_sheet))
+        file_menu.addAction(action("Печать листа…", "print", self.print_sheet))
+        file_menu.addSeparator()
+        file_menu.addAction(action("Выход", "exit", self.close))
 
         mode_menu = menu_bar.addMenu("Режим")
-        formats_action = QAction("Форматы фотографий", self)
-        formats_action.triggered.connect(lambda: self.change_mode("formats"))
-        mode_menu.addAction(formats_action)
+        self.mode_action_group = QActionGroup(self)
+        self.mode_action_group.setExclusive(True)
+        self.mode_actions = {}
+        for mode, label, icon, tooltip in (
+                ("formats", "Фотографии", "photos", "Фотографии и выбор формата"),
+                ("markup", "Разметка", "markup", "Разметка и кадрирование фотографии"),
+                ("processing", "Обработка", "processing", "Обработка и коррекция фона"),
+                ("print", "Раскладка на печатном листе", "print", "Раскладка фотографий на листе")):
+            item = action(label, icon, lambda checked=False, mode=mode: self._request_mode(mode),
+                          tooltip=tooltip)
+            item.setCheckable(True)
+            self.mode_action_group.addAction(item)
+            self.mode_actions[mode] = item
+            mode_menu.addAction(item)
+        self.mode_actions["print"].setIconText("Печать")
+        self.mode_actions["formats"].setChecked(True)
 
-        markup_action = QAction("Разметка", self)
-        markup_action.triggered.connect(lambda: self.change_mode("markup"))
-        mode_menu.addAction(markup_action)
+        self.view_menu = menu_bar.addMenu("Вид")
+        theme_group = QActionGroup(self)
+        theme_group.setExclusive(True)
+        self.light_theme_action = action("Светлая тема", "light", lambda: self.set_theme("light"))
+        self.dark_theme_action = action("Тёмная тема", "dark", lambda: self.set_theme("dark"))
+        for item in (self.light_theme_action, self.dark_theme_action):
+            item.setCheckable(True)
+            theme_group.addAction(item)
+            self.view_menu.addAction(item)
+        self.theme_action_group = theme_group
+        self.view_menu.addSeparator()
+        self.theme_toggle_action = QAction(self)
+        self.theme_toggle_action.triggered.connect(lambda: self.toggle_theme())
+
+        help_menu = menu_bar.addMenu("Справка")
+        self.shortcuts_action = action("Горячие клавиши", "help", self.show_shortcuts,
+                                       shortcut="F1", tooltip="Горячие клавиши и управление (F1)")
+        self.shortcuts_action.setIconText("Справка")
+        help_menu.addAction(self.shortcuts_action)
+
+    def set_theme(self, theme, *, persist=True):
+        theme = theme if theme in THEMES else "light"
+        self._theme = theme
+        apply_theme(QApplication.instance(), theme)
+        for item, icon_name in self._icon_actions:
+            item.setIcon(themed_icon(icon_name, theme))
+        self.light_theme_action.setChecked(theme == "light")
+        self.dark_theme_action.setChecked(theme == "dark")
+        next_theme = "dark" if theme == "light" else "light"
+        next_label = "Тёмная тема" if next_theme == "dark" else "Светлая тема"
+        self.theme_toggle_action.setText(next_label)
+        self.theme_toggle_action.setIconText(next_label)
+        self.theme_toggle_action.setToolTip(f"Переключить на: {next_label.lower()}")
+        self.theme_toggle_action.setIcon(themed_icon(next_theme, theme))
+        if persist:
+            self.settings.setValue("appearance/theme", theme)
+            self.settings.sync()
+
+    def toggle_theme(self):
+        self.set_theme("dark" if self._theme == "light" else "light")
+
+    def show_shortcuts(self):
+        if self._shortcuts_dialog is None:
+            self._shortcuts_dialog = ShortcutsDialog(self)
+        self._shortcuts_dialog.show()
+        self._shortcuts_dialog.raise_()
+        self._shortcuts_dialog.activateWindow()
+
+    def _request_mode(self, mode):
+        names = {"formats": "Форматы фотографий", "markup": "Разметка",
+                 "processing": "Обработка", "print": "Раскладка на печатном листе"}
+        if (self.mode_combo.currentText() == names[mode]
+                and not (mode != "print" and "print-layout" in self._brush_deferred_actions)):
+            # Reopen/raise the relevant dock without rebuilding the document or
+            # resetting a prepared sheet when the current mode is clicked.
+            dock = {"formats": self.format_dock, "markup": self.markup_dock,
+                    "processing": self.processing_dock, "print": self.print_dock}[mode]
+            dock.show()
+            dock.raise_()
+            self.mode_actions[mode].setChecked(True)
+            return
+        self.change_mode(mode)
+
+    def _sync_mode_actions(self, mode):
+        self.mode_actions.get(mode, self.mode_actions["formats"]).setChecked(True)
+
+    def export_composition(self):
+        self.finish_background_brush()
+        if self._defer_until_brush_finished("export", self.export_composition):
+            return
+        document = self.photo_document
+        if document is None or not self.photo_view.composition_locked:
+            QMessageBox.warning(
+                self, "Экспорт композиции",
+                "Сначала откройте фотографию и зафиксируйте композицию."
+            )
+            return
+        if self._background_border_slider_dragging:
+            QMessageBox.warning(
+                self, "Экспорт композиции",
+                "Отпустите ползунок границы фона перед экспортом."
+            )
+            return
+
+        format_info = document.metadata.get("export_format")
+        if not isinstance(format_info, dict):
+            QMessageBox.warning(
+                self, "Экспорт композиции",
+                "У зафиксированной композиции нет формата. Вернитесь в разметку, "
+                "выберите формат и зафиксируйте композицию заново."
+            )
+            return
+
+        options = ExportOptionsDialog(
+            format_info, self._export_size, self,
+            selection_changed=format_info != self.format_combo.currentData(),
+        )
+        if options.exec() != QDialog.DialogCode.Accepted:
+            return
+        size = options.selected_size()
+        if size is None:
+            QMessageBox.warning(self, "Экспорт композиции", "Некорректный размер экспорта.")
+            return
+        if self.photo_document is not document or not self.photo_view.composition_locked:
+            QMessageBox.warning(
+                self, "Экспорт композиции", "Композиция изменилась. Начните экспорт заново."
+            )
+            return
+
+        source_path = getattr(self, "current_photo_path", None) or document.source_path
+        if source_path:
+            name = os.path.splitext(os.path.basename(source_path))[0] + "_готово"
+            suggested_path = os.path.join(os.path.dirname(source_path), name)
+        else:
+            suggested_path = ""
+        default_filter = (
+            EXPORT_JPEG_FILTER
+            if self._export_cache is not None and self._export_cache["format"] == "jpeg"
+            else EXPORT_PNG_FILTER
+        )
+        path, selected_filter = QFileDialog.getSaveFileName(
+            self, "Экспорт композиции", suggested_path,
+            f"{EXPORT_PNG_FILTER};;{EXPORT_JPEG_FILTER}",
+            default_filter, QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if not path:
+            return
+        try:
+            path, image_format = _export_target_path(path, selected_filter or default_filter)
+        except ValueError as error:
+            QMessageBox.warning(self, "Экспорт композиции", str(error))
+            return
+
+        def is_source_path():
+            return any(
+                _same_export_path(path, source)
+                for source in (document.source_path, getattr(self, "current_photo_path", None))
+            )
+
+        if is_source_path():
+            QMessageBox.warning(
+                self, "Экспорт композиции",
+                "Нельзя перезаписать исходную фотографию. Выберите другое имя."
+            )
+            return
+        if os.path.lexists(path):
+            answer = QMessageBox.question(
+                self, "Замена файла", f"Файл уже существует:\n{path}\n\nЗаменить его?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+
+        # Модальные диалоги обрабатывают события: перед снимком проверяем
+        # документ и применяем последнее ожидающее обновление ползунка.
+        if self._brush_work_pending():
+            QMessageBox.warning(
+                self, "Экспорт композиции", "Дождитесь завершения мазков и повторите экспорт."
+            )
+            return
+        if self.photo_document is not document or not self.photo_view.composition_locked:
+            QMessageBox.warning(
+                self, "Экспорт композиции", "Композиция изменилась. Начните экспорт заново."
+            )
+            return
+        if self._background_border_slider_dragging:
+            QMessageBox.warning(
+                self, "Экспорт композиции", "Отпустите ползунок границы фона перед экспортом."
+            )
+            return
+        if is_source_path():
+            QMessageBox.warning(
+                self, "Экспорт композиции",
+                "Нельзя перезаписать исходную фотографию. Выберите другое имя."
+            )
+            return
+
+        try:
+            if self.background_border_preview_timer.isActive():
+                self.background_border_preview_timer.stop()
+                try:
+                    self._refresh_background_border_preview()
+                except Exception:
+                    # Не теряем отложенное изменение при ошибке подготовки.
+                    self.background_border_preview_timer.start()
+                    raise
+
+            # Проверяем размер холста до выделения памяти под композит.
+            canvas = document.canvas_size
+            calculate_export_size(canvas.width(), canvas.height(), "px", size.dpi)
+            # Сверяем хэш пикселей композита, а не предпросмотр виджета:
+            # изменения слоёв, масок или видимости обновляют кэш экспорта.
+            composite = self.composite_renderer.render(document)
+            if composite.isNull() or composite.size() != document.canvas_size:
+                raise RuntimeError("Не удалось создать композит документа")
+            signature = hashlib.sha256(composite.constBits()).digest()
+            del composite
+            cache = self._export_cache
+            if (
+                cache is not None
+                and cache["document"] is document
+                and cache["format"] == image_format
+                and cache["image"].size() == QSize(size.width_px, size.height_px)
+                and cache["signature"] == signature
+            ):
+                # Изменение только PPI готового растра не вызывает ресэмплинг.
+                image = set_image_dpi(cache["image"], size.dpi)
+            else:
+                image = prepare_export_image(
+                    document, size.width_px, size.height_px, "px", size.dpi,
+                    image_format=image_format,
+                )
+            _write_export_image(path, image, image_format)
+        except Exception as error:
+            QMessageBox.critical(
+                self, "Ошибка экспорта",
+                f"Не удалось сохранить композицию:\n{str(error) or type(error).__name__}",
+            )
+            return
+
+        self._export_size = size
+        self._export_cache = {
+            "document": document, "format": image_format,
+            "signature": signature, "image": image,
+        }
+        self.statusBar().showMessage(
+            f"Сохранено: {path} ({size.width_px} × {size.height_px} px, {size.dpi} PPI)"
+        )
+
+    def _forget_print_photo(self):
+        self._print_document = None
+        self._print_size = None
+        self._print_signature = None
+        self._print_image = None
+        self._print_format_info = None
+
+    def _print_source_signature(self, document, dpi):
+        """Apply pending background work and identify the actual composite."""
+        if self._brush_work_pending():
+            raise ValueError("Дождитесь завершения обработки мазков перед печатью.")
+        if self.photo_document is not document or not self.photo_view.composition_locked:
+            raise ValueError("Композиция изменилась. Зафиксируйте фотографию заново.")
+        if self._background_border_slider_dragging:
+            raise ValueError("Отпустите ползунок границы фона перед раскладкой.")
+        if self.background_border_preview_timer.isActive():
+            self.background_border_preview_timer.stop()
+            try:
+                self._refresh_background_border_preview()
+            except Exception:
+                self.background_border_preview_timer.start()
+                raise
+        canvas = document.canvas_size
+        calculate_export_size(canvas.width(), canvas.height(), "px", dpi)
+        composite = self.composite_renderer.render(document)
+        if composite.isNull() or composite.size() != canvas:
+            raise RuntimeError("Не удалось создать композит документа")
+        return hashlib.sha256(composite.constBits()).digest()
+
+    def _set_print_photo(self, document, size, signature, format_info, *, replace_pending=False):
+        """Reuse a prepared raster when only PPI changes; never resample copies."""
+        image = None
+        same_print_raster = (
+            self._print_document is document and self._print_signature == signature
+            and self._print_image is not None
+            and self._print_image.size() == QSize(size.width_px, size.height_px)
+        )
+        cache = self._export_cache
+        same_export_raster = (
+            cache is not None and cache["document"] is document
+            and cache["format"] == "png" and cache["signature"] == signature
+            and cache["image"].size() == QSize(size.width_px, size.height_px)
+        )
+        if same_print_raster:
+            image = (self._print_image if self._print_size.dpi == size.dpi
+                     else set_image_dpi(self._print_image, size.dpi))
+        elif same_export_raster:
+            # Только PNG сохраняет возможную внутреннюю прозрачность фотографии.
+            image = set_image_dpi(cache["image"], size.dpi)
+        else:
+            image = prepare_export_image(
+                document, size.width_px, size.height_px, "px", size.dpi,
+                image_format="png",
+            )
+        # An explicit user choice can replace a deferred template photo (e.g.
+        # when preparing its saved raster failed). Keep it on failure and only
+        # publish the new main-window state after the panel accepted the image.
+        panel = self.print_panel
+        pending = panel.pending_template_photo
+        if replace_pending:
+            panel.pending_template_photo = None
+        try:
+            panel.set_photo(size, image, format_info)
+        except Exception:
+            panel.pending_template_photo = pending
+            raise
+        self._print_document = document
+        self._print_size = size
+        self._print_signature = signature
+        self._print_image = image
+        self._print_format_info = copy.deepcopy(panel.photo_format_info)
+        panel.source_paths = (document.source_path, getattr(self, "current_photo_path", None))
+
+    def _enter_print_layout(self):
+        document = self.photo_document
+        self.print_panel.source_paths = (document.source_path if document else None,
+                                         getattr(self, "current_photo_path", None))
+        if document is None or not self.photo_view.composition_locked:
+            self._forget_print_photo()
+            self.print_panel.clear_photo()
+            return
+        if self._print_document is not document:
+            self._forget_print_photo()
+        pending_photo = self.print_panel.pending_template_photo
+        format_info = (pending_photo["format"] if pending_photo else
+                       self._print_format_info or document.metadata.get("export_format"))
+        if not isinstance(format_info, dict):
+            self.print_panel.clear_photo(
+                "У композиции нет формата. Вернитесь в разметку, выберите формат "
+                "и зафиксируйте композицию заново."
+            )
+            return
+        try:
+            if pending_photo:
+                size = calculate_export_size(pending_photo["width_px"], pending_photo["height_px"],
+                                             "px", pending_photo["dpi"])
+            else:
+                size = self._print_size or self._export_size or calculate_export_size(
+                    format_info.get("width"), format_info.get("height"),
+                    format_info.get("units", "mm"), 300,
+                )
+        except (ValueError, TypeError, OverflowError) as error:
+            self.print_panel.clear_photo(
+                f"Размер при 300 PPI недоступен: {error}\nВыберите размер и PPI вручную.",
+                can_choose_size=True,
+            )
+            return
+        try:
+            signature = self._print_source_signature(document, size.dpi)
+            self._set_print_photo(document, size, signature, format_info)
+        except Exception as error:
+            self._forget_print_photo()
+            self.print_panel.clear_photo(
+                f"Не удалось подготовить фотографию: {str(error) or type(error).__name__}\n"
+                "Повторите выбор размера и PPI.", can_choose_size=True,
+            )
+
+    def _apply_print_template_photo(self, spec):
+        """Prepare a template's saved raster and format, without touching single export."""
+        document = self.photo_document
+        if document is None or not self.photo_view.composition_locked:
+            raise ValueError("Сначала зафиксируйте композицию для шаблона.")
+        size = calculate_export_size(spec["width_px"], spec["height_px"], "px", spec["dpi"])
+        signature = self._print_source_signature(document, size.dpi)
+        self._set_print_photo(document, size, signature, spec["format"])
+
+    def choose_print_photo_format(self):
+        """Choose a separate output size for this sheet, without changing the document/export."""
+        document = self.photo_document
+        if document is None or not self.photo_view.composition_locked:
+            QMessageBox.warning(self, "Печатный лист", "Сначала зафиксируйте композицию.")
+            return
+        if self._print_document is document and not self._print_preview_is_fresh():
+            return
+        format_info = self._print_format_info or document.metadata.get("export_format")
+        if not isinstance(format_info, dict):
+            QMessageBox.warning(self, "Печатный лист", "У композиции нет формата.")
+            return
+        dpi = self._print_size.dpi if self._print_document is document and self._print_size else 300
+        dialog = PrintPhotoFormatDialog(self.formats, format_info, dpi, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        chosen_format, size = dialog.selected()
+        if not isinstance(chosen_format, dict) or size is None:
+            QMessageBox.warning(self, "Печатный лист", "Некорректный формат фотографии.")
+            return
+        if self.photo_document is not document or not self.photo_view.composition_locked:
+            QMessageBox.warning(self, "Печатный лист", "Композиция изменилась. Начните заново.")
+            return
+        try:
+            signature = self._print_source_signature(document, size.dpi)
+            self._set_print_photo(document, size, signature, chosen_format, replace_pending=True)
+        except Exception as error:
+            QMessageBox.critical(
+                self, "Печатный лист",
+                f"Не удалось подготовить фотографию:\n{str(error) or type(error).__name__}",
+            )
+
+    def choose_print_photo_size(self):
+        document = self.photo_document
+        if document is None or not self.photo_view.composition_locked:
+            QMessageBox.warning(self, "Печатный лист", "Сначала зафиксируйте композицию.")
+            return
+        locked_format = document.metadata.get("export_format")
+        format_info = (self._print_format_info if self._print_document is document
+                       else locked_format) or locked_format
+        if not isinstance(format_info, dict):
+            QMessageBox.warning(self, "Печатный лист", "У композиции нет формата.")
+            return
+        previous_size = self._print_size if self._print_document is document else self._export_size
+        options = ExportOptionsDialog(
+            format_info, previous_size, self,
+            selection_changed=(format_info == locked_format and format_info != self.format_combo.currentData()),
+            for_print=True,
+        )
+        if options.exec() != QDialog.DialogCode.Accepted:
+            return
+        size = options.selected_size()
+        if size is None:
+            QMessageBox.warning(self, "Печатный лист", "Некорректный размер фотографии.")
+            return
+        if self.photo_document is not document or not self.photo_view.composition_locked:
+            QMessageBox.warning(self, "Печатный лист", "Композиция изменилась. Начните заново.")
+            return
+        try:
+            signature = self._print_source_signature(document, size.dpi)
+            self._set_print_photo(document, size, signature, format_info, replace_pending=True)
+        except Exception as error:
+            QMessageBox.critical(
+                self, "Печатный лист",
+                f"Не удалось подготовить фотографию:\n{str(error) or type(error).__name__}",
+            )
+
+    def _print_preview_is_fresh(self):
+        document = self._print_document
+        if (document is None or self._print_size is None or self._print_image is None
+                or self.photo_document is not document or not self.photo_view.composition_locked):
+            self._forget_print_photo()
+            self.print_panel.clear_photo()
+            QMessageBox.warning(self, "Печатный лист", "Композиция изменилась. Начните заново.")
+            return False
+        if self._background_border_slider_dragging:
+            QMessageBox.warning(self, "Печатный лист", "Отпустите ползунок границы фона.")
+            return False
+        try:
+            signature = self._print_source_signature(document, self._print_size.dpi)
+            if signature != self._print_signature:
+                format_info = self._print_format_info or document.metadata.get("export_format")
+                if not isinstance(format_info, dict):
+                    raise ValueError("У композиции нет формата.")
+                self._set_print_photo(document, self._print_size, signature, format_info)
+                QMessageBox.warning(
+                    self, "Печатный лист",
+                    "Композиция изменилась. Предпросмотр обновлён; проверьте его и сохраните лист снова.",
+                )
+                return False
+        except Exception as error:
+            QMessageBox.critical(
+                self, "Печатный лист",
+                f"Не удалось проверить композицию:\n{str(error) or type(error).__name__}",
+            )
+            return False
+        return True
+
+    def save_print_sheet(self):
+        layout = self.print_panel.current_layout
+        if layout is None or not layout.count or self._print_image is None:
+            QMessageBox.warning(self, "Печатный лист", "На листе нет подготовленных фотографий.")
+            return
+        if layout.validation_errors:
+            QMessageBox.warning(self, "Печатный лист", "\n".join(layout.validation_errors))
+            return
+        if not self._print_preview_is_fresh():
+            return
+        document = self._print_document
+        photo = self._print_image
+        source_path = getattr(self, "current_photo_path", None) or document.source_path
+        suggested_path = ""
+        if source_path:
+            name = os.path.splitext(os.path.basename(source_path))[0] + "_лист"
+            suggested_path = os.path.join(os.path.dirname(source_path), name)
+        path, selected_filter = QFileDialog.getSaveFileName(
+            self, "Сохранить печатный лист", suggested_path,
+            f"{EXPORT_PNG_FILTER};;{EXPORT_JPEG_FILTER}",
+            EXPORT_PNG_FILTER, QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if not path:
+            return
+        try:
+            path, image_format = _export_target_path(path, selected_filter or EXPORT_PNG_FILTER)
+        except ValueError as error:
+            QMessageBox.warning(self, "Печатный лист", str(error))
+            return
+
+        def is_source_path():
+            return any(
+                _same_export_path(path, source)
+                for source in (document.source_path, getattr(self, "current_photo_path", None))
+            )
+
+        if is_source_path():
+            QMessageBox.warning(
+                self, "Печатный лист", "Нельзя перезаписать исходную фотографию. Выберите другое имя."
+            )
+            return
+        if os.path.lexists(path):
+            answer = QMessageBox.question(
+                self, "Замена файла", f"Файл уже существует:\n{path}\n\nЗаменить его?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        # Модальные диалоги могут обработать события и изменить документ/настройки.
+        if not self._print_preview_is_fresh():
+            return
+        if (self._print_document is not document or self._print_image is not photo
+                or self.print_panel.current_layout != layout):
+            QMessageBox.warning(
+                self, "Печатный лист", "Раскладка изменилась. Проверьте предпросмотр и сохраните снова."
+            )
+            return
+        if is_source_path():
+            QMessageBox.warning(
+                self, "Печатный лист", "Нельзя перезаписать исходную фотографию. Выберите другое имя."
+            )
+            return
+        try:
+            sheet = render_print_sheet(layout, photo, image_format=image_format)
+            _write_export_image(path, sheet, image_format)
+        except Exception as error:
+            QMessageBox.critical(
+                self, "Ошибка сохранения листа",
+                f"Не удалось сохранить лист:\n{str(error) or type(error).__name__}",
+            )
+            return
+        self.statusBar().showMessage(
+            f"Сохранён лист: {path} ({layout.count} фото, "
+            f"{layout.sheet_size.width_px} × {layout.sheet_size.height_px} px, "
+            f"{layout.sheet_size.dpi} PPI)"
+        )
+
+    def print_sheet(self, *, selected_only=False):
+        """Use the native print dialog and send the current geometry at 100%."""
+        panel = self.print_panel
+        layout = panel.current_layout
+        if layout is None or not layout.count or self._print_image is None:
+            QMessageBox.warning(self, "Печать", "На листе нет подготовленных фотографий.")
+            return
+        if layout.validation_errors:
+            QMessageBox.warning(self, "Печать", "\n".join(layout.validation_errors))
+            return
+        if not self._print_preview_is_fresh():
+            return
+        selected = frozenset(panel.preview.selected_slots)
+        try:
+            output_layout = selected_block(layout, selected) if selected_only else layout
+        except ValueError as error:
+            QMessageBox.warning(self, "Печать блоков", str(error))
+            return
+        document, photo = self._print_document, self._print_image
+        paper_type = panel.paper_combo.currentData()
+        paper_label = panel.paper_combo.currentText()
+
+        def snapshot_is_current():
+            if not self._print_preview_is_fresh():
+                return False
+            if (self._print_document is not document or self._print_image is not photo or
+                    panel.current_layout != layout or panel.paper_combo.currentData() != paper_type or
+                    (selected_only and frozenset(panel.preview.selected_slots) != selected)):
+                QMessageBox.warning(
+                    self, "Печать", "Раскладка или настройки изменились. Проверьте предпросмотр и начните печать снова."
+                )
+                return False
+            return True
+
+        try:
+            printer = create_printer(output_layout)
+            dialog = QPrintDialog(printer, self)
+            dialog.setWindowTitle("Печать выбранных фото" if selected_only else "Печать листа")
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            # Native print dialogs and confirmation dialogs process UI events.
+            if not snapshot_is_current():
+                return
+            output_path = printer.outputFileName()
+            if output_path and any(_same_export_path(output_path, source) for source in (
+                    document.source_path, getattr(self, "current_photo_path", None))):
+                QMessageBox.warning(self, "Печать", "Нельзя перезаписать исходную фотографию печатью в файл.")
+                return
+            geometry = printer_geometry(printer)
+            assessment = assess_print(output_layout, geometry)
+            if assessment.errors:
+                QMessageBox.warning(self, "Печать невозможна", "\n\n".join(assessment.errors))
+                return
+            confirmation = PrintConfirmationDialog(output_layout, photo, geometry, assessment, paper_label, self)
+            if confirmation.exec() != QDialog.DialogCode.Accepted:
+                return
+            if not snapshot_is_current():
+                return
+            if (printer.outputFileName() != output_path or printer_geometry(printer) != geometry):
+                QMessageBox.warning(self, "Печать", "Настройки принтера изменились. Начните печать снова.")
+                return
+            if output_path and any(_same_export_path(output_path, source) for source in (
+                    document.source_path, getattr(self, "current_photo_path", None))):
+                QMessageBox.warning(self, "Печать", "Нельзя перезаписать исходную фотографию печатью в файл.")
+                return
+            print_to_printer(printer, output_layout, photo,
+                             blank_edge_confirmed=confirmation.blank_edge_confirmed())
+        except Exception as error:
+            QMessageBox.critical(self, "Ошибка печати", f"Не удалось отправить лист:\n{str(error) or type(error).__name__}")
+            return
+        self.statusBar().showMessage(
+            f"Задание отправлено на принтер: {geometry.name} ({output_layout.count} фото, "
+            f"масштаб 100%, {output_layout.sheet_size.dpi} PPI)"
+        )
+
+    def print_selected_blocks(self):
+        self.print_sheet(selected_only=True)
 
     def open_format_settings(self):
         dialog = FormatSettingsDialog(self.formats, self)
@@ -2965,27 +4035,32 @@ class PhotoStudio(QMainWindow):
         toolbar = QToolBar("Основная панель")
         toolbar.setObjectName("main_toolbar")
         toolbar.setMovable(False)
+        toolbar.setIconSize(QSize(20, 20))
+        toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.addToolBar(toolbar)
-
-        open_action = QAction("Открыть фото", self)
-        open_action.triggered.connect(self.open_photo)
-        toolbar.addAction(open_action)
-
-        folder_action = QAction("Открыть папку", self)
-        folder_action.triggered.connect(self.open_folder)
-        toolbar.addAction(folder_action)
+        self.main_toolbar = toolbar
+        toolbar.addAction(self.open_photo_action)
+        toolbar.addAction(self.open_folder_action)
         toolbar.addSeparator()
+        for mode in ("formats", "markup", "processing", "print"):
+            toolbar.addAction(self.mode_actions[mode])
+        spacer = QWidget(toolbar)
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        toolbar.addWidget(spacer)
+        toolbar.addAction(self.theme_toggle_action)
+        toolbar.addAction(self.shortcuts_action)
 
-        self.mode_combo = QComboBox()
+        # Preserve the existing mode/state interface; visible actions above
+        # share the same change_mode path and stay synchronized with it.
+        self.mode_combo = QComboBox(toolbar)
         self.mode_combo.addItems([
             "Форматы фотографий",
             "Разметка",
-            "Обработка"
+            "Обработка",
+            "Раскладка на печатном листе",
         ])
-        self.mode_combo.currentTextChanged.connect(
-            self.on_mode_combo_changed
-        )
-        toolbar.addWidget(self.mode_combo)
+        self.mode_combo.currentTextChanged.connect(self.on_mode_combo_changed)
+        self.mode_combo.hide()
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         main_layout.addWidget(splitter)
@@ -3060,10 +4135,11 @@ class PhotoStudio(QMainWindow):
             self.on_current_item_changed
         )
 
-        # При прокрутке проверяем, какие миниатюры стали видимыми.
-        self.files_list.verticalScrollBar().valueChanged.connect(
-            self.schedule_thumbnail_loading
-        )
+        # Scroll, layout and resize can all expose new cells. Coalesce bursts.
+        self.files_list.verticalScrollBar().valueChanged.connect(self.schedule_thumbnail_loading)
+        self.files_list.verticalScrollBar().rangeChanged.connect(self.schedule_thumbnail_loading)
+        self.files_list.horizontalScrollBar().valueChanged.connect(self.schedule_thumbnail_loading)
+        self.files_list.visibleAreaChanged.connect(self.schedule_thumbnail_loading)
 
         # Двойной щелчок открывает фотографию в редакторе.
         self.files_list.itemDoubleClicked.connect(
@@ -3084,9 +4160,7 @@ class PhotoStudio(QMainWindow):
         self.file_preview = QLabel("Предпросмотр")
         self.file_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.file_preview.setMinimumHeight(80)
-        self.file_preview.setStyleSheet(
-            "background-color: #303030; color: white;"
-        )
+        self.file_preview.setObjectName("filePreview")
         self.left_splitter.addWidget(self.file_preview)
 
         self.left_splitter.setStretchFactor(0, 3)
@@ -3106,13 +4180,16 @@ class PhotoStudio(QMainWindow):
         )
 
         self.photo_view = MarkupView()
-        self.setCentralWidget(self.photo_view)
+        self.print_preview = PrintSheetPreview()
+        self.view_stack = QStackedWidget()
+        self.view_stack.addWidget(self.photo_view)
+        self.view_stack.addWidget(self.print_preview)
+        self.setCentralWidget(self.view_stack)
         self.photo_view.double_click_callback = self.auto_detect_face
 
         # Подключаем ручную коррекцию маски удаления фона.
-        self.photo_view.background_brush_callback = (
-            self.apply_background_brush
-        )
+        self.photo_view.background_brush_callback = self.queue_background_brush
+        self.photo_view.background_brush_end_callback = self.finish_background_brush
 
         self.detect_button = QPushButton("Найти лицо и глаза")
         self.detect_button.clicked.connect(self.auto_detect_face)
@@ -3144,6 +4221,8 @@ class PhotoStudio(QMainWindow):
         format_row = QHBoxLayout()
 
         self.format_combo = QComboBox()
+        self.format_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.format_combo.setMinimumContentsLength(18)
         self.format_combo.setMaxVisibleItems(8)
         self.format_combo.currentIndexChanged.connect(self.on_format_selected)
         format_row.addWidget(self.format_combo, 1)
@@ -3186,7 +4265,10 @@ class PhotoStudio(QMainWindow):
         self.format_dock.setAllowedAreas(
             Qt.DockWidgetArea.AllDockWidgetAreas
         )
-        self.format_dock.setWidget(self.format_panel)
+        self.format_scroll = QScrollArea()
+        self.format_scroll.setWidgetResizable(True)
+        self.format_scroll.setWidget(self.format_panel)
+        self.format_dock.setWidget(self.format_scroll)
         self.addDockWidget(
             Qt.DockWidgetArea.RightDockWidgetArea,
             self.format_dock
@@ -3592,6 +4674,19 @@ class PhotoStudio(QMainWindow):
         )
         brush_layout.addWidget(self.background_erase_button)
 
+        history_row = QHBoxLayout()
+        self.background_undo_button = QPushButton("↶ Отменить")
+        self.background_undo_button.setToolTip("Отменить последний жест кисти (Ctrl+Z)")
+        self.background_undo_button.setEnabled(False)
+        self.background_undo_button.clicked.connect(lambda: self.undo_background_brush())
+        history_row.addWidget(self.background_undo_button)
+        self.background_redo_button = QPushButton("↷ Повторить")
+        self.background_redo_button.setToolTip("Повторить отменённый жест кисти (Ctrl+Shift+Z)")
+        self.background_redo_button.setEnabled(False)
+        self.background_redo_button.clicked.connect(lambda: self.undo_background_brush(redo=True))
+        history_row.addWidget(self.background_redo_button)
+        brush_layout.addLayout(history_row)
+
         # Размер кисти.
         self.background_brush_size_label = QLabel("Размер кисти: 30")
         brush_layout.addWidget(self.background_brush_size_label)
@@ -3600,6 +4695,9 @@ class PhotoStudio(QMainWindow):
             Qt.Orientation.Horizontal
         )
         self.background_brush_size_slider.setRange(1, 200)
+        self.background_brush_size_slider.setToolTip(
+            "Х / [ — уменьшить, Ъ / ] — увеличить. Размер относительно фотографии."
+        )
         self.background_brush_size_slider.setValue(30)
         self.background_brush_size_slider.valueChanged.connect(
             self.update_background_brush_settings
@@ -3640,20 +4738,66 @@ class PhotoStudio(QMainWindow):
         # Устанавливаем начальные настройки предпросмотра кисти.
         self.update_background_brush_settings()
 
-        self.processing_dock.setWidget(self.processing_panel)
+        # Keep all processing controls reachable on smaller windows without
+        # forcing the entire main window taller than the screen.
+        self.processing_scroll = QScrollArea()
+        self.processing_scroll.setWidgetResizable(True)
+        self.processing_scroll.setMinimumWidth(320)
+        self.processing_scroll.setWidget(self.processing_panel)
+        self.processing_dock.setWidget(self.processing_scroll)
 
         self.addDockWidget(
             Qt.DockWidgetArea.RightDockWidgetArea,
             self.processing_dock
         )
+        # Both panels remain available as tabs, while the active tool gets
+        # the full vertical space instead of squeezing the brush controls.
+        self.tabifyDockWidget(self.format_dock, self.processing_dock)
+        self.processing_dock.hide()
 
-        self.processing_dock.hide()        
-        
-        view_menu = self.menuBar().addMenu("Вид")
-        view_menu.addAction(self.files_dock.toggleViewAction())
-        view_menu.addAction(self.format_dock.toggleViewAction())
-        view_menu.addAction(self.markup_dock.toggleViewAction())  
-        view_menu.addAction(self.processing_dock.toggleViewAction())        
+        self.print_panel = PrintLayoutPanel(self.print_preview)
+        self.print_panel.source_paths_provider = lambda: (
+            self.photo_document.source_path if self.photo_document else None,
+            getattr(self, "current_photo_path", None),
+        )
+        self.print_panel.template_photo_loader = self._apply_print_template_photo
+        self.print_panel.photoFormatRequested.connect(self.choose_print_photo_format)
+        self.print_panel.sizeRequested.connect(self.choose_print_photo_size)
+        self.print_panel.saveRequested.connect(self.save_print_sheet)
+        self.print_panel.printRequested.connect(self.print_sheet)
+        self.print_panel.printBlocksRequested.connect(self.print_selected_blocks)
+        print_scroll = QScrollArea()
+        print_scroll.setWidgetResizable(True)
+        print_scroll.setWidget(self.print_panel)
+        # Действия доступны и при небольшой высоте окна; прокручиваются настройки.
+        for button in (self.print_panel.print_button, self.print_panel.print_blocks_button,
+                       self.print_panel.save_button):
+            self.print_panel.layout().removeWidget(button)
+        print_container = QWidget()
+        print_container_layout = QVBoxLayout(print_container)
+        print_container_layout.setContentsMargins(0, 0, 0, 0)
+        print_container_layout.addWidget(print_scroll, 1)
+        print_actions = QHBoxLayout()
+        print_actions.addWidget(self.print_panel.print_button)
+        print_actions.addWidget(self.print_panel.print_blocks_button)
+        print_container_layout.addLayout(print_actions)
+        print_container_layout.addWidget(self.print_panel.save_button)
+        self.print_dock = QDockWidget("Печатный лист", self)
+        self.print_dock.setObjectName("print_dock")
+        self.print_dock.setFeatures(
+            QDockWidget.DockWidgetFeature.DockWidgetMovable |
+            QDockWidget.DockWidgetFeature.DockWidgetFloatable
+        )
+        self.print_dock.setAllowedAreas(Qt.DockWidgetArea.AllDockWidgetAreas)
+        self.print_dock.setWidget(print_container)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.print_dock)
+        self.print_dock.hide()
+
+        for dock, icon_name in ((self.files_dock, "folder"), (self.format_dock, "sheet"),
+                                (self.markup_dock, "markup"), (self.processing_dock, "processing")):
+            dock_action = dock.toggleViewAction()
+            self._icon_actions.append((dock_action, icon_name))
+            self.view_menu.addAction(dock_action)
         self.statusBar().showMessage("Готово")
         # -------------------------------------------------
         # ГОРЯЧИЕ КЛАВИШИ ДЛЯ РАБОТЫ С ФОТОГРАФИЯМИ
@@ -3712,21 +4856,64 @@ class PhotoStudio(QMainWindow):
             self.change_mode("markup")
         elif text == "Обработка":
             self.change_mode("processing")
+        elif text == "Раскладка на печатном листе":
+            self.change_mode("print")
         else:
             self.change_mode("formats")
 
     def change_mode(self, mode):
+        if mode == "print":
+            self.finish_background_brush()
+        if mode != "print":
+            # An explicit change of mode cancels a still-pending print request.
+            self._brush_deferred_actions.pop("print-layout", None)
+        if mode == "print" and self._defer_until_brush_finished(
+            "print-layout", lambda: self.change_mode("print")
+        ):
+            # The combo may already have changed before its signal was delivered.
+            if self.mode_combo.currentText() == "Раскладка на печатном листе":
+                self.mode_combo.blockSignals(True)
+                self.mode_combo.setCurrentText(
+                    "Обработка" if self.photo_view.composition_locked else "Форматы фотографий"
+                )
+                self.mode_combo.blockSignals(False)
+            current = {"Форматы фотографий": "formats", "Разметка": "markup",
+                       "Обработка": "processing", "Раскладка на печатном листе": "print"}
+            self._sync_mode_actions(current[self.mode_combo.currentText()])
+            return
         # Зафиксированную композицию можно вернуть в разметку только
         # через unlock_composition(), который сначала восстанавливает её состояние.
         if mode == "markup" and self.photo_view.composition_locked:
             mode = "processing"
-        # В режиме обработки оставляем вкладку разметки доступной,
-        # но выбранной делаем вкладку обработки.
+        if mode == "print" and self._background_border_slider_dragging:
+            QMessageBox.warning(
+                self, "Печатный лист", "Отпустите ползунок границы фона перед раскладкой."
+            )
+            mode = "processing" if self.photo_view.composition_locked else "formats"
+
+        was_print = self.view_stack.currentWidget() is self.print_preview
+        if mode == "print":
+            if not was_print:
+                self._format_dock_was_visible = not self.format_dock.isHidden()
+                self.format_dock.hide()
+            self.view_stack.setCurrentWidget(self.print_preview)
+            self.print_dock.show()
+            self.print_dock.raise_()
+        elif was_print:
+            self.print_dock.hide()
+            self.view_stack.setCurrentWidget(self.photo_view)
+            if self._format_dock_was_visible is not None:
+                self.format_dock.setVisible(self._format_dock_was_visible)
+                self._format_dock_was_visible = None
+            if self._print_document is not self.photo_document:
+                self._forget_print_photo()
+                self.print_panel.clear_photo()
+
+        # The markup panel belongs to its own mode; in processing it would
+        # otherwise take space from the brush controls. It remains available
+        # via the mode and View menu without recreating any of its state.
         self.photo_view.set_markup_enabled(False)
-        if mode == "processing":
-            self.markup_dock.show()
-        else:
-            self.markup_dock.hide()
+        self.markup_dock.hide()
 
         if hasattr(self, "processing_dock"):
             self.processing_dock.hide()
@@ -3748,6 +4935,11 @@ class PhotoStudio(QMainWindow):
             )
             target_text = "Обработка"
 
+        elif mode == "print":
+            self._enter_print_layout()
+            self.statusBar().showMessage("Раскладка на печатном листе")
+            target_text = "Раскладка на печатном листе"
+
         else:
             self.statusBar().showMessage(
                 "Режим выбора форматов"
@@ -3759,6 +4951,8 @@ class PhotoStudio(QMainWindow):
             self.mode_combo.blockSignals(True)
             self.mode_combo.setCurrentText(target_text)
             self.mode_combo.blockSignals(False)
+        self._sync_mode_actions(mode)
+
     def choose_background_color(self):
         # Запускаем глобальную пипетку, которая позволяет выбрать
         # цвет не только в PhotoStudio, но и в любом месте экрана.
@@ -3772,7 +4966,9 @@ class PhotoStudio(QMainWindow):
         # Показываем пипетку поверх остальных окон.
         self.screen_color_picker.start_picker()
 
-    def _refresh_document_from_processing_result(self, result_pixmap):
+    def _refresh_document_from_processing_result(
+        self, result_pixmap, *, layers_already_rendered=False
+    ):
         """Sync a legacy tool result into the transitional document layer."""
         if self.photo_document is None:
             return result_pixmap
@@ -3781,7 +4977,10 @@ class PhotoStudio(QMainWindow):
             layer.layer_id for layer in self.photo_document.layers
         }
         if {"background-fill", "working-image"}.issubset(layer_ids):
-            # Layer-based results are already rendered; keep source pixels.
+            # create_background_replacement_pixmap has already rendered this
+            # exact unchanged document. Other callers retain the old behavior.
+            if layers_already_rendered:
+                return result_pixmap
             return QPixmap.fromImage(
                 self.composite_renderer.render(self.photo_document)
             )
@@ -3793,8 +4992,15 @@ class PhotoStudio(QMainWindow):
         return QPixmap.fromImage(rendered)
 
     def set_background_replacement_color(self, color):
+        color = QColor(color)
+        self.finish_background_brush()
+        if self._defer_until_brush_finished(
+            "background-color", lambda color=color: self.set_background_replacement_color(color)
+        ):
+            return
+        self._brush_session = None
         # Сохраняем выбранный цвет нового фона.
-        self.background_replacement_color = QColor(color)
+        self.background_replacement_color = color
         self._update_background_replacement_color_controls()
 
         # Если маска уже создана, сразу обновляем фотографию.
@@ -3805,14 +5011,16 @@ class PhotoStudio(QMainWindow):
             result_pixmap = self.create_background_replacement_pixmap()
 
             if result_pixmap is not None:
-                result_pixmap = self._refresh_document_from_processing_result(result_pixmap)
+                result_pixmap = self._refresh_document_from_processing_result(
+                    result_pixmap, layers_already_rendered=True
+                )
                 self.current_pixmap = result_pixmap
                 self.working_pixmap = result_pixmap.copy()
 
                 self.photo_view.update_photo_pixels(result_pixmap)
                 self.update_file_preview(result_pixmap)
 
-                self.photo_view.background_mask = (
+                self.photo_view.set_editor_background_mask(
                     self.background_feathered_mask.copy()
                 )
                 self.photo_view.update()
@@ -3848,13 +5056,274 @@ class PhotoStudio(QMainWindow):
         )
         self.background_replacement_color_button.setIconSize(QSize(18, 18))
 
-    def _set_background_mask_edit(self, mask, changed_rect=None):
+    def _brush_work_pending(self):
+        active = self._brush_active
+        return bool((active is not None and active["generation"] == self._brush_generation)
+                    or any(job["generation"] == self._brush_generation for job in self._brush_queue))
+
+    def _invalidate_pending_brush_work(self):
+        """Discard old-image tasks; a running worker only owns its own raster."""
+        self._brush_generation += 1
+        self._brush_queue.clear()
+        self._brush_deferred_actions.clear()
+        self._brush_session = None
+        self._brush_stroke_id = None
+        self._brush_undo_stack.clear()
+        self._brush_redo_stack.clear()
+        self._update_brush_history_controls()
+
+    def _update_brush_history_controls(self):
+        if not hasattr(self, "background_undo_button"):
+            return
+        available = (not self._brush_closed and self.background_mask_edit is not None
+                     and getattr(self, "background_source_pixmap", None) is not None
+                     and self._brush_stroke_id is None and not self._brush_work_pending())
+        self.background_undo_button.setEnabled(bool(available and self._brush_undo_stack))
+        self.background_redo_button.setEnabled(bool(available and self._brush_redo_stack))
+
+    def _disable_brush_history_controls(self):
+        self.background_undo_button.setEnabled(False)
+        self.background_redo_button.setEnabled(False)
+
+    def _ensure_brush_session(self):
+        if self._brush_session is not None:
+            if self._brush_session.layer_fingerprint != BrushSession.fingerprint(self.photo_document):
+                self._brush_session.refresh_layers(self.photo_document)
+            return self._brush_session
+        if self.photo_document is None or self.background_mask_edit is None:
+            return None
+        if not any(layer.layer_id == "working-image" for layer in self.photo_document.layers):
+            return None
+        if self.background_feathered_mask is None:
+            self._get_background_feathered_mask()
+        self._brush_session = BrushSession(
+            self.background_mask_edit, self.background_protected_mask,
+            self.background_mask_feather, self.background_border_slider.value(),
+            self.photo_document,
+        )
+        return self._brush_session
+
+    def queue_background_brush(self, start_pos, end_pos, brush_type, brush_size, brush_softness):
+        """Queue every input segment in order without blocking the Qt event loop."""
+        if self.background_mask_edit is None or self.background_source_pixmap is None:
+            return
+        start = (int(round(start_pos.x())), int(round(start_pos.y()))) if start_pos is not None else None
+        end = (int(round(end_pos.x())), int(round(end_pos.y())))
+        if start is None and self._brush_stroke_id is not None:
+            self.finish_background_brush()
+        if self._brush_stroke_id is None:
+            self._brush_next_stroke_id += 1
+            self._brush_stroke_id = self._brush_next_stroke_id
+            # Only touch the controls once per gesture, not on every segment.
+            self._disable_brush_history_controls()
+        job = self._new_brush_job("brush")
+        job.update(start=start, end=end, type=brush_type, size=brush_size,
+                   softness=brush_softness, stroke_id=self._brush_stroke_id)
+        self._enqueue_brush_job(job)
+
+    def _new_brush_job(self, kind):
+        return {"kind": kind, "generation": self._brush_generation,
+                "document": self.photo_document, "shape": self.background_mask_edit.shape}
+
+    def _enqueue_brush_job(self, job):
+        self._brush_queue.append(job)
+        active = int(self._brush_active is not None
+                     and self._brush_active["generation"] == self._brush_generation)
+        self.statusBar().showMessage(
+            f"Кисть: обработка мазков, осталось {len(self._brush_queue) + active}"
+        )
+        if self._brush_active is None:
+            self._start_next_brush_task()
+
+    def finish_background_brush(self):
+        """End one mouse gesture after all of its ordered input segments."""
+        stroke_id, self._brush_stroke_id = self._brush_stroke_id, None
+        if stroke_id is not None and self.background_mask_edit is not None:
+            job = self._new_brush_job("finish")
+            job["stroke_id"] = stroke_id
+            self._enqueue_brush_job(job)
+
+    def undo_background_brush(self, *, redo=False):
+        """Queue history operations in input order, even while painting is busy."""
+        if self.background_mask_edit is None or self.background_source_pixmap is None:
+            return
+        self.finish_background_brush()
+        self._disable_brush_history_controls()
+        self._enqueue_brush_job(self._new_brush_job("redo" if redo else "undo"))
+
+    @staticmethod
+    def _brush_history_bytes(entry):
+        return sum(before.nbytes + after.nbytes for _, _, before, after in entry)
+
+    def _trim_brush_history(self):
+        total = sum(self._brush_history_bytes(entry) for entry in self._brush_undo_stack)
+        # Always retain at least the most recent operation, even if it alone
+        # exceeds the cap. Dropping only the oldest gestures bounds memory.
+        while total > self._brush_history_limit and len(self._brush_undo_stack) > 1:
+            total -= self._brush_history_bytes(self._brush_undo_stack.pop(0))
+
+    def _start_next_brush_task(self, *, report_finished=False):
+        if self._brush_active is not None or self._brush_closed:
+            return
+        while self._brush_queue:
+            job = self._brush_queue.popleft()
+            if job["generation"] != self._brush_generation:
+                continue
+            kind = job["kind"]
+            if kind in ("undo", "redo"):
+                stack = self._brush_redo_stack if kind == "redo" else self._brush_undo_stack
+                if not stack:
+                    self.statusBar().showMessage(
+                        "Нет мазков для повтора" if kind == "redo" else "Нет мазков для отмены", 2000
+                    )
+                    continue
+                job["tiles"] = stack[-1]
+            self._brush_active = job
+            self.statusBar().showMessage(
+                f"Кисть: обработка мазков, осталось {len(self._brush_queue) + 1}"
+            )
+            try:
+                session = self._ensure_brush_session()
+                job["session"] = session
+                self.brush_thread_pool.start(BrushTask(job, self.brush_signals, session))
+            except Exception as exc:
+                self._on_brush_task_finished(job, None, f"{type(exc).__name__}: {exc}")
+            return
+        actions = list(self._brush_deferred_actions.items())
+        for key, action in actions:
+            def invoke(key=key, action=action):
+                # Keep the request cancellable until its posted callback runs.
+                # A replacement request with the same key must not run twice.
+                if self._brush_deferred_actions.get(key) is not action:
+                    return
+                del self._brush_deferred_actions[key]
+                generation, document, callback = action
+                if (not self._brush_closed and generation == self._brush_generation
+                        and self.photo_document is document):
+                    callback()
+            QTimer.singleShot(0, invoke)
+        if not actions and report_finished:
+            self.statusBar().showMessage("Коррекция маски завершена", 2000)
+        self._update_brush_history_controls()
+
+    def _brush_job_is_current(self, job):
+        return (not self._brush_closed and job["generation"] == self._brush_generation
+                and job["document"] is self.photo_document
+                and self.background_mask_edit is not None
+                and job["shape"] == self.background_mask_edit.shape)
+
+    def _on_brush_task_patch(self, job, patch):
+        if self._brush_active is not job or not self._brush_job_is_current(job) or job.get("patch_error"):
+            return
+        try:
+            self._apply_background_brush_patch(patch)
+        except Exception as exc:
+            job["patch_error"] = f"{type(exc).__name__}: {exc}"
+
+    def _on_brush_task_finished(self, job, result, error):
+        if self._brush_active is not job:
+            return
+        self._brush_active = None
+        current = self._brush_job_is_current(job)
+        error = error or job.get("patch_error")
+        if current and not error:
+            try:
+                kind = job["kind"]
+                if kind == "finish":
+                    if result:
+                        self._brush_undo_stack.append(result)
+                        self._brush_redo_stack.clear()
+                        self._trim_brush_history()
+                elif kind == "brush" and job.get("session") is None:
+                    self._apply_background_brush_footprint(*result, job["type"])
+                else:
+                    if result is not None:
+                        self._apply_background_brush_patch(result)
+                    if kind in ("undo", "redo"):
+                        source = self._brush_redo_stack if kind == "redo" else self._brush_undo_stack
+                        target = self._brush_undo_stack if kind == "redo" else self._brush_redo_stack
+                        target.append(source.pop())
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+        if current and error:
+            self._brush_queue.clear()
+            self._brush_deferred_actions.clear()
+            self._brush_stroke_id = None
+            self._brush_session = None
+            self._brush_undo_stack.clear()
+            self._brush_redo_stack.clear()
+            self.background_mask_feather = MaskFeather(self.background_mask_feather.max_width_fraction)
+            self._update_brush_history_controls()
+            self.statusBar().showMessage("Не удалось применить мазок")
+            QMessageBox.warning(
+                self, "Кисть",
+                f"Не удалось применить мазок; ожидающие мазки отменены. Повторите их.\n{error}",
+            )
+            return
+        self._start_next_brush_task(report_finished=current)
+
+    def _defer_until_brush_finished(self, key, callback):
+        if not self._brush_work_pending():
+            # A direct request supersedes any callback posted after queue drain.
+            self._brush_deferred_actions.pop(key, None)
+            return False
+        self._brush_deferred_actions[key] = (
+            self._brush_generation, self.photo_document, callback
+        )
+        self.statusBar().showMessage("Дождитесь завершения обработки мазков…")
+        return True
+
+    def _apply_background_brush_patch(self, patch):
+        """Commit a worker's exact pixels without full-canvas recomposition."""
+        x, y, width, height = patch["rect"]
+        region = np.s_[y:y + height, x:x + width]
+        self.background_mask_edit[region] = patch["mask"]
+        self.background_mask = self.background_mask_edit
+        self.background_feathered_mask[region] = patch["feathered"]
+        if not self.photo_view.has_background_mask():
+            self.photo_view.set_editor_background_mask(self.background_feathered_mask.copy())
+        else:
+            self.photo_view.update_background_mask_region(patch["rect"], patch["feathered"])
+        self.photo_document.replace_layer_mask_region(
+            "working-image", QRect(x, y, width, height), patch["feathered"]
+        )
+        painter = QPainter(self.current_pixmap)
+        if not painter.isActive():
+            raise RuntimeError("Не удалось обновить фотографию")
+        try:
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            painter.drawImage(x, y, patch["image"])
+        finally:
+            painter.end()
+        self._background_composite_cache = None
+        # All three references intentionally share this private, mutable pixmap.
+        # The immutable source and document layers remain separate.
+        self.working_pixmap = self.current_pixmap
+        self.photo_view.update_photo_pixels(self.current_pixmap)
+        self._brush_preview_timer.start()
+
+    def _refresh_brush_side_preview(self):
+        if self._brush_work_pending():
+            self._brush_preview_timer.start()
+        elif not self.current_pixmap.isNull() and not self._brush_closed:
+            self.update_file_preview(self.current_pixmap)
+
+    def _set_background_mask_edit(self, mask, changed_rect=None, *, brush_update=False):
         """Set M_edit while keeping the legacy mask name synchronized."""
+        if not brush_update:
+            active_session = self._brush_active.get("session") if self._brush_active else None
+            self._invalidate_pending_brush_work()
+            # A stale worker may still own the previous feather cache.
+            if active_session is not None and active_session.feather is self.background_mask_feather:
+                self.background_mask_feather = MaskFeather(
+                    self.background_mask_feather.max_width_fraction
+                )
         if mask is None:
             self.background_mask_edit = None
             self.background_mask = None
             self.background_feathered_mask = None
             self.background_mask_feather.reset()
+            self._background_composite_cache = None
             if hasattr(self, "background_border_preview_timer"):
                 self.background_border_preview_timer.stop()
             if hasattr(self, "background_border_slider"):
@@ -3864,9 +5333,11 @@ class PhotoStudio(QMainWindow):
                 self.background_border_label.setText("Граница: 0%")
             return
 
-        edit_mask = np.ascontiguousarray(
-            np.asarray(mask, dtype=np.uint8)
-        ).copy()
+        edit_mask = np.ascontiguousarray(np.asarray(mask, dtype=np.uint8))
+        # A brush update passes its newly allocated, privately owned array.
+        # Other callers retain the original defensive-copy behavior.
+        if not brush_update:
+            edit_mask = edit_mask.copy()
         if edit_mask.ndim != 2:
             raise ValueError("Background edit mask must be two-dimensional")
 
@@ -3927,6 +5398,10 @@ class PhotoStudio(QMainWindow):
 
     def _refresh_background_border_preview(self):
         """Render the latest slider value once after rapid changes settle."""
+        self.finish_background_brush()
+        if self._defer_until_brush_finished("background-border", self._refresh_background_border_preview):
+            return
+        self._brush_session = None
         if (
             self.background_mask_edit is None
             or self.background_source_pixmap is None
@@ -3937,17 +5412,17 @@ class PhotoStudio(QMainWindow):
         if feathered_mask is None:
             return
 
-        result_pixmap = self.create_background_replacement_pixmap()
+        result_pixmap = self.create_background_replacement_pixmap(feathered_mask)
         if result_pixmap is None:
             return
 
         result_pixmap = self._refresh_document_from_processing_result(
-            result_pixmap
+            result_pixmap, layers_already_rendered=True
         )
         self.current_pixmap = result_pixmap
         self.working_pixmap = result_pixmap.copy()
         self.photo_view.update_photo_pixels(result_pixmap)
-        self.photo_view.background_mask = feathered_mask.copy()
+        self.photo_view.set_editor_background_mask(feathered_mask.copy())
         self.photo_view.update()
         self.update_file_preview(result_pixmap)
 
@@ -3972,6 +5447,10 @@ class PhotoStudio(QMainWindow):
         )
 
     def set_background_brush_type(self, brush_type, enabled):
+        if self.photo_view.background_brush_dragging:
+            self.finish_background_brush()
+            self.photo_view.background_brush_dragging = False
+            self.photo_view.background_brush_last_pos = None
         # Включаем или выключаем выбранную кисть.
         self.photo_view.background_brush_enabled = enabled
 
@@ -3986,11 +5465,9 @@ class PhotoStudio(QMainWindow):
             enabled and brush_type == "erase"
         )
 
-        # При включении кисти используем перекрестный курсор.
         if enabled:
-            self.photo_view.setCursor(Qt.CursorShape.CrossCursor)
-        else:
-            self.photo_view.setCursor(Qt.CursorShape.ArrowCursor)
+            self.photo_view.setFocus(Qt.FocusReason.OtherFocusReason)
+        self.photo_view.set_space_pan(self.photo_view._space_down)
 
     def update_background_brush_settings(self, value=None):
         # Получаем текущие настройки кисти из ползунков.
@@ -4008,6 +5485,8 @@ class PhotoStudio(QMainWindow):
         # Передаём настройки в рабочую область фотографии.
         self.photo_view.background_brush_size = size
         self.photo_view.background_brush_softness = softness
+        # Repaint the outline immediately, including when changed by keyboard.
+        self.photo_view.update()
 
         # Обновляем окно предпросмотра.
         self.update_background_brush_preview()
@@ -4062,7 +5541,25 @@ class PhotoStudio(QMainWindow):
 
         self.background_brush_preview.setPixmap(preview)
 
-    def create_background_replacement_pixmap(self):
+    @staticmethod
+    def _background_document_fingerprint(document):
+        """Cheaply detect any layer change that would invalidate the composite."""
+        return tuple(
+            (id(layer), layer._image.cacheKey(), layer._mask.cacheKey(),
+             layer.visible, layer.opacity)
+            for layer in document.layers
+        )
+
+    def _remember_background_composite(self, document, image, render_mask):
+        self._background_composite_cache = {
+            "document": document,
+            "layers": self._background_document_fingerprint(document),
+            "color": self.background_replacement_color.rgba(),
+            "mask": render_mask.copy(),
+            "image": image,
+        }
+
+    def create_background_replacement_pixmap(self, render_mask=None):
         # Проверяем наличие исходной фотографии и маски.
         if (
             self.background_source_pixmap is None
@@ -4070,7 +5567,8 @@ class PhotoStudio(QMainWindow):
         ):
             return None
 
-        render_mask = self._get_background_feathered_mask()
+        if render_mask is None:
+            render_mask = self._get_background_feathered_mask()
         if render_mask is None:
             return None
 
@@ -4081,26 +5579,50 @@ class PhotoStudio(QMainWindow):
         )
 
         if {"background-fill", "working-image"}.issubset(layer_ids):
-            # Keep the subject pixels, its mask and the replacement fill apart.
-            self.photo_document.replace_layer_mask(
-                "working-image",
-                self._grayscale_qimage_from_array(render_mask),
+            document = self.photo_document
+            cache = self._background_composite_cache
+            cache_valid = (
+                cache is not None and cache["document"] is document
+                and cache["layers"] == self._background_document_fingerprint(document)
+                and cache["color"] == self.background_replacement_color.rgba()
+                and cache["mask"].shape == render_mask.shape
             )
+            changed = None
+            if cache_valid:
+                difference = cv2.compare(cache["mask"], render_mask, cv2.CMP_NE)
+                x, y, width, height = cv2.boundingRect(difference)
+                if width == 0 or height == 0:
+                    return QPixmap.fromImage(cache["image"])
+                changed = QRect(x, y, width, height)
 
-            fill_image = QImage(
-                render_mask.shape[1],
-                render_mask.shape[0],
-                QImage.Format.Format_RGBA8888,
+            # Keep source pixels, mask and fill apart as in the full renderer.
+            document.replace_layer_mask(
+                "working-image", self._grayscale_qimage_from_array(render_mask)
             )
-            fill_image.fill(self.background_replacement_color)
-            self.photo_document.replace_layer_image(
-                "background-fill",
-                fill_image,
-            )
+            canvas_area = render_mask.shape[0] * render_mask.shape[1]
+            if cache_valid and changed.width() * changed.height() < canvas_area // 2:
+                # The full mask comparison above includes every feathered pixel.
+                # Recompose from transparent, in the same layer order and pixel
+                # formats; Source replaces rather than blends the old rectangle.
+                patch = self.composite_renderer.render_region(document, changed)
+                image = cache["image"]
+                painter = QPainter(image)
+                painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+                painter.drawImage(changed.topLeft(), patch)
+                painter.end()
+            else:
+                # Any changed layer, colour, large dirty region or missing cache
+                # uses the original full composition path.
+                fill_image = QImage(
+                    render_mask.shape[1], render_mask.shape[0],
+                    QImage.Format.Format_RGBA8888,
+                )
+                fill_image.fill(self.background_replacement_color)
+                document.replace_layer_image("background-fill", fill_image)
+                image = self.composite_renderer.render(document)
 
-            return QPixmap.fromImage(
-                self.composite_renderer.render(self.photo_document)
-            )
+            self._remember_background_composite(document, image, render_mask)
+            return QPixmap.fromImage(image)
 
         # Получаем исходные пиксели фотографии.
         image = self.background_source_pixmap.toImage().convertToFormat(
@@ -4168,131 +5690,88 @@ class PhotoStudio(QMainWindow):
             or self.background_source_pixmap is None
         ):
             return
+        if self._brush_stroke_id is not None:
+            self.finish_background_brush()
+        if self._brush_work_pending():
+            self.queue_background_brush(start_pos, end_pos, brush_type, brush_size, brush_softness)
+            return
+        # Compatibility entry point for callers expecting a synchronous edit.
+        # It cannot share a worker session/history with the legacy full render.
+        self._brush_session = None
+        self._brush_undo_stack.clear()
+        self._brush_redo_stack.clear()
+        self._update_brush_history_controls()
 
-        height, width = self.background_mask_edit.shape
-
-        # Создаём отдельный слой для мазка кисти.
-        brush_layer = np.zeros(
-            (height, width),
-            dtype=np.uint8
+        start = (int(round(start_pos.x())), int(round(start_pos.y()))) if start_pos is not None else None
+        end = (int(round(end_pos.x())), int(round(end_pos.y())))
+        x0, y0, brush_layer = brush_footprint(
+            self.background_mask_edit.shape, start, end, brush_size, brush_softness
         )
+        self._apply_background_brush_footprint(x0, y0, brush_layer, brush_type)
 
-        # Размер кисти задаётся как диаметр.
-        radius = max(1, int(brush_size / 2))
-
-        # Переводим координаты мыши в целые координаты изображения.
-        end_x = int(round(end_pos.x()))
-        end_y = int(round(end_pos.y()))
-
-        if start_pos is None:
-            # Первый щелчок — круглый отпечаток кисти.
-            cv2.circle(
-                brush_layer,
-                (end_x, end_y),
-                radius,
-                255,
-                -1
-            )
-        else:
-            start_x = int(round(start_pos.x()))
-            start_y = int(round(start_pos.y()))
-
-            # Соединяем точки, чтобы мазок был непрерывным.
-            cv2.line(
-                brush_layer,
-                (start_x, start_y),
-                (end_x, end_y),
-                255,
-                thickness=radius * 2
-            )
-
-        # Мягкость регулирует размытие края кисти.
-        softness = max(0, min(100, int(brush_softness)))
-
-        if softness > 0:
-            sigma = max(0.1, radius * softness / 100)
-
-            brush_layer = cv2.GaussianBlur(
-                brush_layer,
-                (0, 0),
-                sigmaX=sigma,
-                sigmaY=sigma
-            )
-
-        # Защищённый уголок не меняется от ручных мазков.
-        if (
-            self.background_protected_mask is not None
-            and self.background_protected_mask.shape == brush_layer.shape
-        ):
-            brush_layer[self.background_protected_mask > 0] = 0
-
-        # Кисть окраски возвращает объект на фотографию.
-        if brush_type == "paint":
-            edited_mask = np.maximum(
-                self.background_mask_edit,
-                brush_layer
-            )
-
-        # Кисть отмены удаляет объект из маски.
-        elif brush_type == "erase":
-            edited_mask = np.minimum(
-                self.background_mask_edit,
-                255 - brush_layer
-            )
-        else:
+    def _apply_background_brush_footprint(self, x0, y0, brush_layer, brush_type):
+        """Apply the exact footprint and update the full-resolution document."""
+        if self.background_mask_edit is None or self.background_source_pixmap is None:
+            return
+        if brush_type not in ("paint", "erase"):
             return
 
-        if (
-            self.background_protected_mask is not None
-            and self.background_protected_mask.shape == edited_mask.shape
-        ):
-            edited_mask = np.maximum(
-                edited_mask,
-                self.background_protected_mask
-            )
+        height, width = brush_layer.shape
+        region = np.s_[y0:y0 + height, x0:x0 + width]
+        protected = self.background_protected_mask
+        has_protection = protected is not None and protected.shape == self.background_mask_edit.shape
+        if has_protection:
+            brush_layer[protected[region] > 0] = 0
 
-        brush_x, brush_y, brush_width, brush_height = cv2.boundingRect(
-            brush_layer
-        )
+        edited_mask = self.background_mask_edit.copy()
+        if brush_type == "paint":
+            np.maximum(edited_mask[region], brush_layer, out=edited_mask[region])
+        else:
+            np.minimum(edited_mask[region], 255 - brush_layer, out=edited_mask[region])
+        if has_protection:
+            np.maximum(edited_mask, protected, out=edited_mask)
+
+        brush_x, brush_y, brush_width, brush_height = cv2.boundingRect(brush_layer)
         changed_rect = (
-            (brush_x, brush_y, brush_width, brush_height)
+            (x0 + brush_x, y0 + brush_y, brush_width, brush_height)
             if brush_width > 0 and brush_height > 0
             else None
         )
         self._set_background_mask_edit(
             edited_mask,
             changed_rect=changed_rect,
+            brush_update=True,
         )
 
         # Передаём обновлённую маску в область фотографии.
         feathered_mask = self._get_background_feathered_mask()
-        self.photo_view.background_mask = feathered_mask.copy()
+        self.photo_view.set_editor_background_mask(feathered_mask.copy())
         self.photo_view.update()
 
         # Создаём результат с выбранным цветом нового фона.
-        result_pixmap = self.create_background_replacement_pixmap()
-
+        result_pixmap = self.create_background_replacement_pixmap(feathered_mask)
 
         if result_pixmap is None:
             return
 
-        result_pixmap = self._refresh_document_from_processing_result(result_pixmap)
+        result_pixmap = self._refresh_document_from_processing_result(
+            result_pixmap, layers_already_rendered=True
+        )
         self.current_pixmap = result_pixmap
         self.working_pixmap = result_pixmap.copy()
 
         # Обновляем фотографию без сброса кадрирования и масштаба.
         self.photo_view.update_photo_pixels(result_pixmap)
 
-        # Обновляем маску для визуального отображения.
-        self.photo_view.background_mask = (
-            self.background_feathered_mask.copy()
-        )
-        self.photo_view.update()
+        # The same feathered overlay was already assigned above.
 
         # Обновляем миниатюру.
         self.update_file_preview(result_pixmap)
 
     def remove_background(self):
+        self.finish_background_brush()
+        if self._defer_until_brush_finished("remove-background", self.remove_background):
+            return
         # Проверяем наличие рабочей копии для обработки.
         if (
             self.working_pixmap is None
@@ -4453,16 +5932,18 @@ class PhotoStudio(QMainWindow):
 
         # Передаём начальную маску в область фотографии.
         feathered_mask = self._get_background_feathered_mask()
-        self.photo_view.background_mask = feathered_mask.copy()
+        self.photo_view.set_editor_background_mask(feathered_mask.copy())
 
         # Создаём фотографию с выбранным цветом нового фона.
-        result_pixmap = self.create_background_replacement_pixmap()
+        result_pixmap = self.create_background_replacement_pixmap(feathered_mask)
 
         if result_pixmap is None:
             return
 
         # Сохраняем результат обработки.
-        result_pixmap = self._refresh_document_from_processing_result(result_pixmap)
+        result_pixmap = self._refresh_document_from_processing_result(
+            result_pixmap, layers_already_rendered=True
+        )
         self.current_pixmap = result_pixmap
         self.working_pixmap = result_pixmap.copy()
 
@@ -4714,47 +6195,9 @@ class PhotoStudio(QMainWindow):
         # После применения разметки фиксируем пропорции выбранного формата.
         view.crop_ratio_locked = True
 
-        # Увеличиваем фотографию вместе с рамкой кадрирования.
-        # Масштаб рассчитываем по высоте рамки, чтобы её верхняя
-        # и нижняя границы максимально заполняли рабочую область.
-
-        if view.fit_scale is None or view.fit_scale <= 0:
-            image_width = view.pixmap.width()
-            image_height = view.pixmap.height()
-            area_width = max(1, view.width())
-            area_height = max(1, view.height())
-
-            if image_width > image_height:
-                view.fit_scale = area_height / image_height
-            else:
-                view.fit_scale = min(
-                    area_width / image_width,
-                    area_height / image_height
-                )
-
-        # Оставляем небольшой отступ сверху и снизу.
-        view.zoom = (
-            view.height() * 0.92
-        ) / (
-            crop_height * view.fit_scale
-        )
-
-        # Центрируем именно рамку, а не всю фотографию.
-        crop_center_x = crop_x + crop_width / 2
-        crop_center_y = crop_y + crop_height / 2
-
-        view.pan_offset = QPointF(
-            view.zoom * (
-                view.pixmap.width() * view.fit_scale / 2
-                - crop_center_x * view.fit_scale
-            ),
-            view.zoom * (
-                view.pixmap.height() * view.fit_scale / 2
-                - crop_center_y * view.fit_scale
-            )
-        )
-
-        view.update()
+        # После «Применить» видна и центрирована вся фотография. Рамка и
+        # отметки остаются в исходных координатах изображения.
+        view.fit_photo()
 
         unit_labels = {
             "mm": "мм",
@@ -5017,10 +6460,15 @@ class PhotoStudio(QMainWindow):
             ),
             composition_rect=composition_rect,
             source_path=self.current_photo_path,
+            # Сохраняем формат рамки в момент фиксации, а не выбранный позже.
+            metadata={"export_format": self.format_combo.currentData()},
         )
+        self._export_size = None
+        self._export_cache = None
         working_pixmap = QPixmap.fromImage(
             self.composite_renderer.render(self.photo_document)
         )
+        view._update_image_geometry()
         self.markup_state_before_lock = {
             "pixmap": view.pixmap.copy(),
             "crop_rect": QRectF(view.crop_rect),
@@ -5033,6 +6481,8 @@ class PhotoStudio(QMainWindow):
             "zoom": view.zoom,
             "fit_scale": view.fit_scale,
             "pan_offset": QPointF(view.pan_offset),
+            "auto_fit": view._auto_fit,
+            "view_metrics": view._view_metrics,
             "crop_ratio_locked": view.crop_ratio_locked,
             "margin_fit_applied": view.margin_fit_applied,
             "show_markup_points": view.show_markup_points,
@@ -5049,41 +6499,10 @@ class PhotoStudio(QMainWindow):
         self.current_pixmap = working_pixmap.copy()
         self.update_file_preview(self.working_pixmap)
 
-        # Сохраняем экранный размер и положение зелёной рамки:
-        # вырезанный кадр займёт её прежнее место без меток и линий.
-        source_width = view.pixmap.width()
-        source_height = view.pixmap.height()
-        crop = state["crop_rect"]
-        crop_left = int(np.floor(crop.x()))
-        crop_top = int(np.floor(crop.y()))
-        source_fit_scale = state["fit_scale"]
-        if source_fit_scale is None or source_fit_scale <= 0:
-            source_fit_scale = min(
-                max(1, view.width()) / source_width,
-                max(1, view.height()) / source_height
-            )
-        display_scale = source_fit_scale * state["zoom"]
-        result_fit_scale = min(
-            max(1, view.width()) / working_pixmap.width(),
-            max(1, view.height()) / working_pixmap.height()
-        )
-
+        # Готовая композиция — новая рабочая фотография: вписываем её целиком.
+        # Исходное положение разметки сохранено выше для «Вернуться».
         view.update_photo_pixels(working_pixmap.copy())
-        view.fit_scale = None
-        if result_fit_scale > 0:
-            view.zoom = display_scale / result_fit_scale
-            view.pan_offset = QPointF(
-                state["pan_offset"].x()
-                + display_scale * (
-                    crop_left
-                    - (source_width - working_pixmap.width()) / 2
-                ),
-                state["pan_offset"].y()
-                + display_scale * (
-                    crop_top
-                    - (source_height - working_pixmap.height()) / 2
-                )
-            )
+        view.fit_photo()
         self.background_source_pixmap = None
         self._set_background_mask_edit(None)
         view.background_mask = None
@@ -5110,6 +6529,14 @@ class PhotoStudio(QMainWindow):
         )
 
     def unlock_composition(self):
+        self.finish_background_brush()
+        if self._defer_until_brush_finished("unlock-composition", self.unlock_composition):
+            return
+        format_changed = (
+            self.photo_document is not None
+            and self.photo_document.metadata.get("export_format")
+            != self.format_combo.currentData()
+        )
         state = self.markup_state_before_lock
         view = self.photo_view
 
@@ -5127,6 +6554,9 @@ class PhotoStudio(QMainWindow):
             view.zoom = state["zoom"]
             view.fit_scale = state["fit_scale"]
             view.pan_offset = QPointF(state["pan_offset"])
+            view._auto_fit = state["auto_fit"]
+            view._view_metrics = state["view_metrics"]
+            view._update_image_geometry()
             view.crop_ratio_locked = state["crop_ratio_locked"]
             view.margin_fit_applied = state["margin_fit_applied"]
             view.show_markup_points = state["show_markup_points"]
@@ -5135,12 +6565,19 @@ class PhotoStudio(QMainWindow):
 
         self.markup_state_before_lock = None
         self.photo_document = None
+        self._export_size = None
+        self._export_cache = None
         self.working_pixmap = None
         self.background_source_pixmap = None
         self._set_background_mask_edit(None)
         self.background_protected_mask = None
         view.background_mask = None
+        self.set_background_brush_type(view.background_brush_type, False)
         view.composition_locked = False
+        if format_changed:
+            # Новый выбор не менял зафиксированный документ. Применяем его
+            # к рамке только после возвращения в разметку.
+            self.on_format_selected(self.format_combo.currentIndex())
         view.update()
 
         self.left_eye_button.setEnabled(True)
@@ -5373,113 +6810,119 @@ class PhotoStudio(QMainWindow):
     # ЗАГРУЗКА МИНИАТЮР ТОЛЬКО ДЛЯ ВИДИМОЙ ЧАСТИ СЕТКИ
     # -----------------------------------------------------
 
+    def _visible_thumbnail_range(self):
+        """Find all rows intersecting the viewport, even for a wide icon grid.
+
+        PhotoGrid is a static, wrapping, uniformly sized, left-to-right grid;
+        item tops and bottoms are therefore monotonic in model order. Binary
+        searches avoid probing every item in folders containing many photos.
+        """
+        count = self.files_list.count()
+        viewport = self.files_list.viewport()
+        if not count or not self.files_list.isVisible() or viewport.height() <= 0:
+            return None
+
+        def rect(index):
+            return self.files_list.visualItemRect(self.files_list.item(index))
+
+        if rect(0).isEmpty() or rect(count - 1).isEmpty():
+            return None  # Qt has not laid out the list yet; a resize/show retries.
+        low, high = 0, count
+        while low < high:
+            middle = (low + high) // 2
+            if rect(middle).bottom() < 0:
+                low = middle + 1
+            else:
+                high = middle
+        first = low
+        low, high = first, count
+        while low < high:
+            middle = (low + high) // 2
+            if rect(middle).top() < viewport.height():
+                low = middle + 1
+            else:
+                high = middle
+        last = low - 1
+        if first >= count or last < first:
+            return None
+        columns = max(1, viewport.width() // ITEM_WIDTH + 1)
+        return max(0, first - columns), min(count - 1, last + 2 * columns)
+
     def load_visible_thumbnails(self):
-
-        if not self.photo_files:
+        visible_range = self._visible_thumbnail_range()
+        if visible_range is None:
             return
-
-        # Определяем верхний и нижний видимые элементы.
-        top_item = self.files_list.itemAt(5, 5)
-
-        bottom_item = self.files_list.itemAt(
-            5,
-            self.files_list.viewport().height() - 5
-        )
-
-        if top_item is None:
-            first_index = 0
-        else:
-            first_index = self.files_list.row(top_item)
-
-        if bottom_item is None:
-            last_index = min(
-                len(self.photo_files) - 1,
-                first_index + 30
-            )
-        else:
-            last_index = self.files_list.row(bottom_item)
-
-        # Добавляем запас элементов вокруг видимой области.
-        first_index = max(0, first_index - 10)
-
-        last_index = min(
-            len(self.photo_files) - 1,
-            last_index + 20
-        )
-
-        visible_range = (first_index, last_index)
-
-        if visible_range == self.last_visible_range:
-            return
-
         self.last_visible_range = visible_range
-
-        # Отправляем на загрузку только нужные миниатюры.
+        first_index, last_index = visible_range
         for index in range(first_index, last_index + 1):
-
             path = self.photo_files[index]
-
-            if path in self.loading_paths:
+            item = self.items_by_path.get(path)
+            if item is None:
                 continue
-
-            item = self.items_by_path[path]
-
+            stamp = _thumbnail_file_stamp(path)
+            if not item.icon().isNull() and self._thumbnail_item_stamps.get(path) == stamp:
+                continue
             if not item.icon().isNull():
+                item.setIcon(QIcon())
+                self._thumbnail_item_stamps.pop(path, None)
+
+            cached = self._thumbnail_cache.get(path)
+            if cached is not None and cached[0] == stamp and stamp is not None:
+                self._thumbnail_cache.move_to_end(path)
+                item.setIcon(cached[1])
+                item.setText(os.path.basename(path))
+                self._thumbnail_item_stamps[path] = stamp
                 continue
+            if cached is not None:
+                self._thumbnail_cache.pop(path, None)
+            if path in self._thumbnail_failures and self._thumbnail_failures[path] == stamp:
+                continue
+            if stamp is None:
+                self._thumbnail_failures[path] = stamp
+                item.setText(os.path.basename(path) + "\nОшибка")
+                continue
+            token = (self._thumbnail_generation, stamp)
+            if self.loading_paths.get(path) == token:
+                continue
+            self.loading_paths[path] = token
+            self.thread_pool.start(ThumbnailTask(path, self.thumbnail_signals, *token, self.diagnostics))
 
-            self.loading_paths.add(path)
+    def schedule_thumbnail_loading(self, *_args):
+        # A single timer, not one timer per scroll event.
+        self.thumbnail_timer.start()
 
-            task = ThumbnailTask(
-                path,
-                self.thumbnail_signals
-            )
-
-            self.thread_pool.start(task)
-
-    # -----------------------------------------------------
-    # ЗАПУСК ЗАГРУЗКИ МИНИАТЮР ПРИ ПРОКРУТКЕ
-    # -----------------------------------------------------
-
-    def schedule_thumbnail_loading(self):
-
-        # Сбрасываем предыдущий диапазон.
-        self.last_visible_range = (-1, -1)
-
-        # Даём сетке время завершить прокрутку.
-        # Затем загружаем миниатюры новых видимых фотографий.
-        QTimer.singleShot(
-            50,
-            self.load_visible_thumbnails
-        )
-
-    # -----------------------------------------------------
-    # ПРИЁМ ГОТОВОЙ МИНИАТЮРЫ И ОТОБРАЖЕНИЕ В СЕТКЕ
-    # -----------------------------------------------------
-
-    def on_thumbnail_loaded(self, path, image):
-
-        self.loading_paths.discard(path)
-
+    def on_thumbnail_loaded(self, path, image, generation, stamp):
+        token = (generation, stamp)
+        if self.loading_paths.get(path) != token:
+            return  # an older task must not clear a newer request
+        del self.loading_paths[path]
+        if generation != self._thumbnail_generation or self._brush_closed:
+            return
         item = self.items_by_path.get(path)
-
         if item is None:
             return
-
-        if image is None or image.isNull():
-            item.setText(
-                os.path.basename(path) + "\nОшибка"
-            )
+        if _thumbnail_file_stamp(path) != stamp:
+            # The file was replaced while the worker was decoding it.
+            self.schedule_thumbnail_loading()
             return
-
+        if image is None or image.isNull():
+            self._thumbnail_failures[path] = stamp
+            item.setText(os.path.basename(path) + "\nОшибка")
+            return
         pixmap = QPixmap.fromImage(image)
-
-        item.setIcon(
-            QIcon(pixmap)
-        )
-
-        item.setText(
-            os.path.basename(path)
-        )
+        if pixmap.isNull():
+            self._thumbnail_failures[path] = stamp
+            item.setText(os.path.basename(path) + "\nОшибка")
+            return
+        icon = QIcon(pixmap)
+        item.setIcon(icon)  # QListWidget emits dataChanged for this item only.
+        item.setText(os.path.basename(path))
+        self._thumbnail_failures.pop(path, None)
+        self._thumbnail_item_stamps[path] = stamp
+        self._thumbnail_cache[path] = (stamp, icon)
+        self._thumbnail_cache.move_to_end(path)
+        while len(self._thumbnail_cache) > THUMBNAIL_CACHE_LIMIT:
+            self._thumbnail_cache.popitem(last=False)
 
     def on_folder_selected(self, index):
         folder = self.folder_model.filePath(index)
@@ -5495,12 +6938,20 @@ class PhotoStudio(QMainWindow):
 
     def load_folder_images(self, folder):
 
+        # Queued jobs belong to the previous model. Running jobs may finish,
+        # but their generation can no longer update or clear new items.
+        self.thumbnail_timer.stop()
+        self._thumbnail_generation += 1
+        self.thread_pool.clear()
+        self.loading_paths.clear()
+        self._thumbnail_item_stamps.clear()
+        self._thumbnail_failures.clear()
+
         # Очищаем старый список фотографий.
         self.files_list.clear()
 
         self.photo_files.clear()
         self.items_by_path.clear()
-        self.loading_paths.clear()
 
         # Сбрасываем запомненный видимый диапазон.
         self.last_visible_range = (-1, -1)
@@ -5565,11 +7016,8 @@ class PhotoStudio(QMainWindow):
                 f"Найдено фотографий: {len(self.photo_files)}"
             )
 
-            # Через небольшую задержку загружаем видимые миниатюры.
-            QTimer.singleShot(
-                50,
-                self.load_visible_thumbnails
-            )
+            # Let the grid finish its layout before querying visible cells.
+            self.schedule_thumbnail_loading()
 
         else:
             self.file_preview.setText("Предпросмотр")
@@ -5604,14 +7052,29 @@ class PhotoStudio(QMainWindow):
 
         path = current.data(Qt.ItemDataRole.UserRole)
 
-        if not path or not os.path.isfile(path):
+        if not path:
             return
 
-        # Показываем выбранную фотографию в нижнем предпросмотре.
-        preview_pixmap = QPixmap(path)
-
-        if not preview_pixmap.isNull():
-            self.update_file_preview(preview_pixmap)
+        # This preview also decodes synchronously, before a double click opens
+        # the editor. Record it separately so the last started stage is visible.
+        with self.diagnostics.trace(
+            "grid.selection_preview", path,
+            thumbnails_active=self.thread_pool.activeThreadCount(),
+            thumbnails_pending=len(self.loading_paths),
+        ) as trace:
+            with trace.stage("file_stat"):
+                exists = os.path.isfile(path)
+            if not exists:
+                trace.set_result(outcome="missing")
+                return
+            with trace.stage("decode"):
+                preview_pixmap = QPixmap(path)
+            if not preview_pixmap.isNull():
+                with trace.stage("scale_preview"):
+                    self.update_file_preview(preview_pixmap)
+                trace.set_result(width=preview_pixmap.width(), height=preview_pixmap.height())
+            else:
+                trace.set_result(outcome="unreadable")
 
         # Обновляем строку состояния.
         self.statusBar().showMessage(
@@ -5634,8 +7097,19 @@ class PhotoStudio(QMainWindow):
 
         path = item.data(Qt.ItemDataRole.UserRole)
 
-        if path and os.path.isfile(path):
-            self.load_photo(path)
+        if path:
+            with self.diagnostics.trace(
+                "grid.open_selected", path,
+                thumbnails_active=self.thread_pool.activeThreadCount(),
+                thumbnails_pending=len(self.loading_paths),
+            ) as trace:
+                with trace.stage("file_stat"):
+                    exists = os.path.isfile(path)
+                if exists:
+                    with trace.stage("open_photo"):
+                        self.load_photo(path)
+                else:
+                    trace.set_result(outcome="missing")
 
     def photo_grid_has_focus(self):
         """Проверяет, находится ли фокус на сетке фотографий или дереве папок."""
@@ -6167,86 +7641,114 @@ class PhotoStudio(QMainWindow):
         self.load_folder_images(self.current_folder)
 
     def load_photo(self, path):
-        pixmap = QPixmap(path)
+        with self.diagnostics.trace(
+            "photo.open", path, thumbnails_active=self.thread_pool.activeThreadCount(),
+            thumbnails_pending=len(self.loading_paths),
+        ) as trace:
+            with trace.stage("file_stat"):
+                stamp = _thumbnail_file_stamp(path)
+            trace.add_fields(file_bytes=stamp[0] if stamp else None)
+            self._load_photo_traced(path, trace)
+
+    def _load_photo_traced(self, path, trace):
+        with trace.stage("decode"):
+            pixmap = QPixmap(path)
         if pixmap.isNull():
+            trace.set_result(outcome="unreadable")
             QMessageBox.warning(
                 self,
                 "Ошибка",
                 "Не удалось открыть выбранную фотографию."
             )
             return
-        self.photo_document = None
-        self.current_photo_path = path
-        self.current_pixmap = pixmap
-        # Для новой фотографии рабочая копия ещё не создана.
-        self.working_pixmap = None
-        self.markup_state_before_lock = None
+        with trace.stage("reset_state"):
+            format_changed = (
+                self.photo_document is not None
+                and self.photo_document.metadata.get("export_format")
+                != self.format_combo.currentData()
+            )
+            self.photo_document = None
+            self._export_size = None
+            self._export_cache = None
+            self.current_photo_path = path
+            self.current_pixmap = pixmap
+            # Для новой фотографии рабочая копия ещё не создана.
+            self.working_pixmap = None
+            self.markup_state_before_lock = None
 
-        # Сбрасываем сохранённое положение предыдущей фотографии.
-        self.markup_saved_zoom = 1.0
-        self.markup_saved_pan_x = 0.0
-        self.markup_saved_pan_y = 0.0
+            # Сбрасываем сохранённое положение предыдущей фотографии.
+            self.markup_saved_zoom = 1.0
+            self.markup_saved_pan_x = 0.0
+            self.markup_saved_pan_y = 0.0
 
-        # Сохраняем нетронутую копию исходной фотографии.
-        # Она понадобится для отмены обработки и восстановления оригинала.
-        self.original_pixmap = pixmap.copy()
+            # Сохраняем нетронутую копию исходной фотографии.
+            # Она понадобится для отмены обработки и восстановления оригинала.
+            self.original_pixmap = pixmap.copy()
 
-        # Чистая копия подготовленной фотографии для повторной обработки фона.
-        self.background_source_pixmap = None
+            # Чистая копия подготовленной фотографии для повторной обработки фона.
+            self.background_source_pixmap = None
 
-        # Сбрасываем маску удаления фона и кисть предыдущей фотографии.
-        self._set_background_mask_edit(None)
-        self.background_protected_mask = None
-        self.photo_view.background_mask = None
-        self.photo_view.background_brush_enabled = False
-        self.photo_view.background_brush_dragging = False
-        self.photo_view.background_brush_last_pos = None
+            # Сбрасываем маску удаления фона и кисть предыдущей фотографии.
+            self._set_background_mask_edit(None)
+            self.background_protected_mask = None
+            self.photo_view.background_mask = None
+            self.photo_view.background_brush_enabled = False
+            self.photo_view.background_brush_dragging = False
+            self.photo_view.background_brush_last_pos = None
 
-        # При открытии новой фотографии сбрасываем выбранный цвет фона.
-        self.background_color = None
+            # При открытии новой фотографии сбрасываем выбранный цвет фона.
+            self.background_color = None
 
-        # Цвет, которым будет заменяться удалённый фон.
-        self.background_replacement_color = QColor("#FFFFFF")
-        self._update_background_replacement_color_controls()
+            # Цвет, которым будет заменяться удалённый фон.
+            self.background_replacement_color = QColor("#FFFFFF")
+            self._update_background_replacement_color_controls()
 
-        self.photo_view.set_photo(pixmap)
+        with trace.stage("workspace_init"):
+            self.photo_view.trace_next_photo_paint(trace)
+            self.photo_view.set_photo(pixmap)
+            if format_changed:
+                self.on_format_selected(self.format_combo.currentIndex())
 
-        # Снимаем блокировки кнопок, оставшиеся от предыдущей фотографии.
-        for button in (
-            self.detect_button,
-            self.left_eye_button,
-            self.right_eye_button,
-            self.head_top_button,
-            self.chin_button,
-            self.align_eyes_button,
-            self.align_vertical_button,
-            self.reset_marks_button,
-            self.apply_margins_button,
-        ):
-            button.setEnabled(True)
+        with trace.stage("reset_controls"):
+            # Снимаем блокировки кнопок, оставшиеся от предыдущей фотографии.
+            for button in (
+                self.detect_button,
+                self.left_eye_button,
+                self.right_eye_button,
+                self.head_top_button,
+                self.chin_button,
+                self.align_eyes_button,
+                self.align_vertical_button,
+                self.reset_marks_button,
+                self.apply_margins_button,
+            ):
+                button.setEnabled(True)
 
-        is_gost = (
-            self.current_markup_type == "Разметка по трём точкам (ГОСТ)"
-        )
-        self.top_margin_input.setEnabled(True)
-        self.bottom_margin_input.setEnabled(not is_gost)
-        self.head_size_input.setEnabled(not is_gost)
-        self.face_size_input.setEnabled(is_gost)
-        self.margin_fit_status.setText("Поля ещё не применены")
-        self.set_markup_tool("move")
+            is_gost = (
+                self.current_markup_type == "Разметка по трём точкам (ГОСТ)"
+            )
+            self.top_margin_input.setEnabled(True)
+            self.bottom_margin_input.setEnabled(not is_gost)
+            self.head_size_input.setEnabled(not is_gost)
+            self.face_size_input.setEnabled(is_gost)
+            self.margin_fit_status.setText("Поля ещё не применены")
+            self.set_markup_tool("move")
 
-        # Для новой фотографии разрешаем разметку.
-        self.photo_view.composition_locked = False
-        self.photo_view.show_markup_points = True
+            # Для новой фотографии разрешаем разметку.
+            self.photo_view.composition_locked = False
+            self.photo_view.show_markup_points = True
         
-        # Восстанавливаем кнопки разметки для новой фотографии.
-        self.lock_composition_button.setEnabled(True)
-        self.unlock_composition_button.setEnabled(False)
+            # Восстанавливаем кнопки разметки для новой фотографии.
+            self.lock_composition_button.setEnabled(True)
+            self.unlock_composition_button.setEnabled(False)
 
         # Возвращаем интерфейс в режим разметки.
-        self.change_mode("markup")
+        with trace.stage("switch_mode"):
+            self.change_mode("markup")
         
-        self.update_file_preview(pixmap)
+        with trace.stage("scale_preview"):
+            self.update_file_preview(pixmap)
+        trace.set_result(width=pixmap.width(), height=pixmap.height())
         self.statusBar().showMessage(
             f"Открыто: {os.path.basename(path)} "
             f"({pixmap.width()} × {pixmap.height()} пикселей)"

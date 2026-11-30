@@ -5,7 +5,7 @@ from typing import Any, Dict, Iterable, Optional
 import uuid
 
 import numpy as np
-from PySide6.QtCore import QRectF, QSize, Qt
+from PySide6.QtCore import QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QImage, QPainter
 
 
@@ -90,6 +90,19 @@ class PhotoLayer:
 
     def set_mask(self, mask: QImage) -> None:
         self._mask = self._make_mask(mask)
+
+    def set_mask_region(self, rect: QRect, pixels: np.ndarray) -> None:
+        """Replace a grayscale patch without copying the full-resolution mask."""
+        rect = QRect(rect)
+        bounds = QRect(0, 0, self._mask.width(), self._mask.height())
+        values = np.asarray(pixels)
+        if (rect.isEmpty() or not bounds.contains(rect) or values.dtype != np.uint8
+                or values.shape != (rect.height(), rect.width())):
+            raise ValueError("Mask patch must be uint8 and fully inside the layer")
+        rows = np.frombuffer(self._mask.bits(), dtype=np.uint8,
+                             count=self._mask.sizeInBytes()).reshape(
+                                 self._mask.height(), self._mask.bytesPerLine())
+        rows[rect.y():rect.y() + rect.height(), rect.x():rect.x() + rect.width()] = values
 
     def copy(self, layer_id: Optional[str] = None) -> "PhotoLayer":
         return PhotoLayer(
@@ -199,6 +212,9 @@ class PhotoDocument:
     def replace_layer_mask(self, layer_id: str, mask: QImage) -> None:
         self.get_layer(layer_id).set_mask(mask)
 
+    def replace_layer_mask_region(self, layer_id: str, rect: QRect, pixels: np.ndarray) -> None:
+        self.get_layer(layer_id).set_mask_region(rect, pixels)
+
     def copy(self) -> "PhotoDocument":
         return PhotoDocument(
             original_image=self._original_image.copy(),
@@ -232,6 +248,30 @@ class CompositeRenderer:
             pixels.data, width, height, pixels.strides[0],
             QImage.Format.Format_RGBA8888,
         ).copy()
+
+    def render_region(self, document: PhotoDocument, rect: QRect) -> QImage:
+        """Render an unscaled canvas rectangle using exactly the normal layer path."""
+        if not isinstance(document, PhotoDocument):
+            raise TypeError("document must be a PhotoDocument")
+        bounds = QRect(0, 0, document.canvas_size.width(), document.canvas_size.height())
+        rect = QRect(rect).intersected(bounds)
+        if rect.isEmpty():
+            return QImage()
+        result = QImage(rect.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        result.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(result)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        try:
+            for layer in document.layers:
+                if not layer.visible or layer.opacity <= 0:
+                    continue
+                image = self._masked_image(layer._image.copy(rect), layer._mask.copy(rect))
+                image = image.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+                painter.setOpacity(layer.opacity)
+                painter.drawImage(0, 0, image)
+        finally:
+            painter.end()
+        return result.copy()
 
     def render(self, document: PhotoDocument,
                output_size: Optional[QSize] = None) -> QImage:
