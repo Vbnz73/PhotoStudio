@@ -1,0 +1,4 @@
+# Install in the existing PhotoStudio LiteRT environment, not into the app bundle.
+onnxruntime==1.32.0
+Pillow==13.0.0
+psutil==7.2.2
