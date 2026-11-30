@@ -7,6 +7,10 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import QDialog, QDialogButtonBox, QTextBrowser, QVBoxLayout
 
+# Registers the arrows used by Qt's stylesheet. After changing their sources,
+# regenerate with: pyside6-rcc resources/spinbox.qrc -o ui_spinbox_icons_rc.py
+import ui_spinbox_icons_rc  # noqa: F401
+
 
 THEMES = {
     "light": {
@@ -85,8 +89,45 @@ def apply_theme(application, theme):
                                            selection-color: %(accent_text)s;
                                            border: 1px solid %(border)s; }
         QLineEdit, QComboBox { border-radius: 3px; padding: 3px; }
-        QLineEdit:disabled, QComboBox:disabled { color: %(muted)s; background: %(window)s; }
-        QAbstractSpinBox:disabled { color: %(muted)s; }
+        QLineEdit:disabled, QTextEdit:disabled, QPlainTextEdit:disabled, QTextBrowser:disabled,
+        QComboBox:disabled, QListView:disabled, QTreeView:disabled, QTableView:disabled {
+            color: %(muted)s; background: %(window)s;
+        }
+        /* Native spinbox backgrounds can ignore the palette (notably on Windows).
+           Style the whole control and both arrows so foreground and background
+           stay readable without relying on the operating-system theme. */
+        QAbstractSpinBox { background: %(surface)s; color: %(text)s;
+                           border: 1px solid %(border)s; border-radius: 3px;
+                           padding: 1px 20px 1px 3px;
+                           selection-background-color: %(accent)s;
+                           selection-color: %(accent_text)s; }
+        QAbstractSpinBox:focus { border-color: %(accent)s; }
+        QAbstractSpinBox:disabled { background: %(window)s; color: %(muted)s; }
+        QAbstractSpinBox QLineEdit { background: transparent; color: %(text)s;
+                                     border: 0; padding: 0; }
+        QAbstractSpinBox QLineEdit:disabled { background: transparent; color: %(muted)s; }
+        QAbstractSpinBox::up-button, QAbstractSpinBox::down-button {
+            subcontrol-origin: border; width: 17px; background: %(panel)s;
+            border-left: 1px solid %(border)s;
+        }
+        QAbstractSpinBox::up-button { subcontrol-position: top right;
+                                      border-bottom: 1px solid %(border)s;
+                                      border-top-right-radius: 3px; }
+        QAbstractSpinBox::down-button { subcontrol-position: bottom right;
+                                        border-bottom-right-radius: 3px; }
+        QAbstractSpinBox::up-button:hover, QAbstractSpinBox::down-button:hover { background: %(hover)s; }
+        QAbstractSpinBox::up-button:pressed, QAbstractSpinBox::down-button:pressed { background: %(selected)s; }
+        QAbstractSpinBox::up-button:disabled, QAbstractSpinBox::down-button:disabled { background: %(window)s; }
+        QAbstractSpinBox::up-arrow { image: url(:/photostudio/spinbox/%(theme)s/up.svg);
+                                     width: 9px; height: 6px; }
+        QAbstractSpinBox::down-arrow { image: url(:/photostudio/spinbox/%(theme)s/down.svg);
+                                       width: 9px; height: 6px; }
+        QAbstractSpinBox::up-arrow:disabled, QAbstractSpinBox::up-arrow:off {
+            image: url(:/photostudio/spinbox/%(theme)s/up-disabled.svg);
+        }
+        QAbstractSpinBox::down-arrow:disabled, QAbstractSpinBox::down-arrow:off {
+            image: url(:/photostudio/spinbox/%(theme)s/down-disabled.svg);
+        }
         QCheckBox::indicator:unchecked { width: 12px; height: 12px;
                                         border: 1px solid %(muted)s; background: %(surface)s; }
         QCheckBox::indicator:unchecked:disabled { border-color: %(border)s; background: %(window)s; }
@@ -99,7 +140,7 @@ def apply_theme(application, theme):
         QSlider::handle:horizontal { width: 14px; margin: -5px 0; border-radius: 7px;
                                      background: %(accent)s; }
         QLabel#filePreview { background: %(canvas)s; color: %(text)s; border: 1px solid %(border)s; }
-    """ % colors)
+    """ % {**colors, "theme": theme})
 
 
 def _draw_icon(painter, name):

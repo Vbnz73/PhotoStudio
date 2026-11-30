@@ -18,6 +18,7 @@ if fixtures.DEPENDENCY_ERROR is None:
     from PySide6.QtTest import QSignalSpy, QTest
     from PySide6.QtWidgets import QApplication, QDialog, QStyle, QStyleOptionSlider, QToolButton
     import photo_export
+    from print_layout_ui import AdvertisingDialog
     from ui_appearance import SHORTCUT_GROUPS, THEMES, ShortcutsDialog
 
 
@@ -345,6 +346,110 @@ class InterfaceAppearanceTests(unittest.TestCase):
             self.assertEqual(dialog.ppi_spin.value(), 450)
             self.assertTrue(dialog.recalculate_check.isChecked())
         dialog.close()
+
+    def test_real_text_lists_and_dropdowns_follow_live_theme_changes(self):
+        w = self.window
+        w.format_search.setText("Тестовый")
+        w.format_recent_list.setCurrentRow(0)
+        self.app.processEvents()
+        self.assertEqual(w.format_recent_list.count(), 1)
+        selected_format = w.get_format_identity(w.format_combo.currentData())
+        self.assertEqual(selected_format, "custom:export-test-format")
+
+        settings = fixtures.studio.FormatSettingsDialog(w.formats, parent=w)
+        advertising = AdvertisingDialog(w.print_panel._ad, parent=w)
+        try:
+            settings.show()
+            settings.search_edit.setText("Тестовый")
+            advertising.show()
+            advertising.text_edit.setPlainText("Проверка рекламы")
+            advertising.text_edit.selectAll()
+            self.app.processEvents()
+            self.assertIsNotNone(settings.format_list.currentItem())
+            catalog_row = settings.format_list.currentRow()
+            name = settings.name_edit.text()
+            self.assertEqual(name, self.fixture.target_format["name"])
+
+            for theme in ("dark", "light", "dark"):
+                w.set_theme(theme)
+                self.app.processEvents()
+                for widget in (w.format_search, w.format_combo, w.format_recent_list,
+                               w.folder_tree, w.files_list, settings.search_edit,
+                               settings.name_edit, settings.country_combo, settings.format_list,
+                               advertising.text_edit):
+                    with self.subTest(theme=theme, widget=type(widget).__name__):
+                        palette = widget.palette()
+                        self.assertEqual(palette.color(QPalette.ColorRole.Base).name(), THEMES[theme]["surface"])
+                        self.assertEqual(palette.color(QPalette.ColorRole.Text).name(), THEMES[theme]["text"])
+                        area = widget.viewport() if hasattr(widget, "viewport") else widget
+                        image = area.grab().toImage()
+                        scale = image.devicePixelRatio()
+                        # Sample the lower-right interior, away from text and arrows.
+                        x, y = area.width() - 40, area.height() - 8
+                        self.assertGreaterEqual(x, 0)
+                        self.assertGreaterEqual(y, 0)
+                        self.assertEqual(image.pixelColor(int((x + .5) * scale),
+                                                          int((y + .5) * scale)).name(), THEMES[theme]["surface"])
+                self.assertEqual(w.format_search.text(), "Тестовый")
+                self.assertEqual(w.get_format_identity(w.format_combo.currentData()), selected_format)
+                self.assertEqual(w.format_recent_list.currentRow(), 0)
+                self.assertEqual(settings.search_edit.text(), "Тестовый")
+                self.assertEqual(settings.name_edit.text(), name)
+                self.assertEqual(settings.format_list.currentRow(), catalog_row)
+                self.assertEqual(advertising.text_edit.toPlainText(), "Проверка рекламы")
+                self.assertEqual(advertising.text_edit.textCursor().selectedText(), "Проверка рекламы")
+
+                # The real format dropdown contains a disabled section heading.
+                w.format_combo.showPopup()
+                self.app.processEvents()
+                view = w.format_combo.view()
+                self.assertTrue(view.isVisible())
+                self.assertFalse(view.model().flags(view.model().index(0, 0)) & Qt.ItemFlag.ItemIsEnabled)
+                self.assertTrue(view.selectionModel().isSelected(view.currentIndex()))
+                w.format_combo.hidePopup()
+
+                settings.search_edit.setEnabled(False)
+                self.app.processEvents()
+                self.assertEqual(settings.search_edit.palette().color(QPalette.ColorGroup.Disabled,
+                                                                      QPalette.ColorRole.Text).name(),
+                                 THEMES[theme]["muted"])
+                self.assertEqual(settings.search_edit.palette().color(QPalette.ColorGroup.Disabled,
+                                                                      QPalette.ColorRole.Base).name(),
+                                 THEMES[theme]["window"])
+                settings.search_edit.setEnabled(True)
+        finally:
+            w.format_combo.hidePopup()
+            advertising.close()
+            settings.close()
+
+    def test_print_numeric_fields_follow_the_theme_without_changing_values(self):
+        w = self.window
+        self.fixture.lock_synthetic_photo()
+        w.mode_actions["print"].trigger()
+        panel = w.print_panel
+        fields = {name: getattr(panel, f"{name}_spin") for name in (
+            "top", "bottom", "left", "right", "gap_x", "gap_y", "columns", "rows", "count",
+        )}
+        values = {name: field.value() for name, field in fields.items()}
+        self.assertTrue(panel.top_spin.isEnabled())
+        self.assertFalse(panel.columns_spin.isEnabled())  # automatic layout
+
+        for theme in ("dark", "light", "dark"):
+            w.set_theme(theme)
+            self.app.processEvents()
+            for name, field in fields.items():
+                with self.subTest(theme=theme, field=name):
+                    image = field.grab().toImage()
+                    scale = image.devicePixelRatio()
+                    background = image.pixelColor(int((field.width() // 2 + .5) * scale),
+                                                  int((field.height() // 2 + .5) * scale))
+                    role = "surface" if field.isEnabled() else "window"
+                    self.assertEqual(background.name(), THEMES[theme][role])
+                    group = (QPalette.ColorGroup.Active if field.isEnabled()
+                             else QPalette.ColorGroup.Disabled)
+                    text = field.lineEdit().palette().color(group, QPalette.ColorRole.Text)
+                    self.assertEqual(text.name(), THEMES[theme]["text" if field.isEnabled() else "muted"])
+                    self.assertEqual(field.value(), values[name])
 
     def test_modes_and_themes_preserve_unlocked_photo_crop_and_marks(self):
         w = self.window

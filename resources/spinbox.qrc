@@ -1,0 +1,12 @@
+<RCC>
+  <qresource prefix="/photostudio/spinbox">
+    <file alias="light/up.svg">spinbox/light/up.svg</file>
+    <file alias="light/up-disabled.svg">spinbox/light/up-disabled.svg</file>
+    <file alias="light/down.svg">spinbox/light/down.svg</file>
+    <file alias="light/down-disabled.svg">spinbox/light/down-disabled.svg</file>
+    <file alias="dark/up.svg">spinbox/dark/up.svg</file>
+    <file alias="dark/up-disabled.svg">spinbox/dark/up-disabled.svg</file>
+    <file alias="dark/down.svg">spinbox/dark/down.svg</file>
+    <file alias="dark/down-disabled.svg">spinbox/dark/down-disabled.svg</file>
+  </qresource>
+</RCC>
