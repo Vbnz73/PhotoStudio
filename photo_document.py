@@ -8,6 +8,8 @@ import numpy as np
 from PySide6.QtCore import QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QImage, QPainter
 
+from layer_recipe import RECIPE_KEY, apply_recipe, recipe_fingerprint
+
 
 class PhotoLayer:
     """A same-canvas image layer with independent pixels and grayscale mask."""
@@ -351,6 +353,29 @@ class PhotoDocument:
         self._layers.insert(new_index, layer)
         self._revision += 1
 
+    def update_layer_metadata(self, layer_id: str, patch: Dict[str, Any]) -> None:
+        """Отслеживаемое обновление metadata слоя (рецепты обработки, этап Э1).
+
+        patch сливается с существующей metadata на верхнем уровне: ключи
+        заменяются целиком, вложенные структуры копируются (deepcopy).
+        Ревизия растёт только при фактическом изменении содержимого
+        (content-guard сравнением до/после). Базовое изображение и маска
+        слоя не затрагиваются. metadata сохраняется при copy() и входит в
+        состояние документа, пригодное для будущей сериализации .psphoto.
+
+        Это единственный контролируемый путь изменения metadata; прямая
+        мутация слоя через get_layer() по-прежнему не допускается.
+        """
+        layer = self.get_layer(layer_id)
+        if not isinstance(patch, dict):
+            raise TypeError("patch must be a dict")
+        previous = layer._metadata
+        merged = deepcopy(previous)
+        merged.update(deepcopy(patch))
+        if merged != previous:
+            layer._metadata = merged
+            self._revision += 1
+
     def copy(self) -> "PhotoDocument":
         # Атомарность обеспечивается однопоточной дисциплиной: все мутации
         # и copy() выполняются в GUI-потоке. Проверка ниже — дополнительный
@@ -416,7 +441,36 @@ class PhotoDocument:
 
 
 class CompositeRenderer:
-    """Alpha-composite visible layers and masks into a new QImage."""
+    """Alpha-composite visible layers and masks into a new QImage.
+
+    Этап Э1: единое применение рецептов обработки (геометрия, пластика,
+    ретушь, проявка) к слоям при рендеринге. Рецепт принадлежит документу
+    (metadata слоя) и применяется одинаково для предпросмотра, экспорта,
+    печати и flatten. Слой без рецепта рендерится точно как раньше.
+
+    Кэш хранит по одному обработанному (recipe + маска) изображению на слой;
+    изменение рецепта одного слоя не пересчитывает остальные слои.
+    """
+
+    def __init__(self):
+        # layer_id -> (key, masked_rgba_image); key выявляет изменения базы,
+        # рецепта и маски. Одна запись на слой ограничивает память.
+        self._layer_cache = {}
+
+    def _processed_layer(self, layer: PhotoLayer) -> QImage:
+        recipe = layer._metadata.get(RECIPE_KEY)
+        key = (
+            layer._image.cacheKey(),
+            recipe_fingerprint(recipe),
+            layer._mask.cacheKey(),
+        )
+        entry = self._layer_cache.get(layer.layer_id)
+        if entry is not None and entry[0] == key:
+            return entry[1]
+        processed = apply_recipe(layer._image, recipe) if recipe else layer._image
+        masked = self._masked_image(processed, layer._mask)
+        self._layer_cache[layer.layer_id] = (key, masked)
+        return masked
 
     @staticmethod
     def _masked_image(image: QImage, mask: QImage) -> QImage:
@@ -454,7 +508,7 @@ class CompositeRenderer:
             for layer in document.layers:
                 if not layer.visible or layer.opacity <= 0:
                     continue
-                image = self._masked_image(layer._image.copy(rect), layer._mask.copy(rect))
+                image = self._processed_layer(layer).copy(rect)
                 image = image.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
                 painter.setOpacity(layer.opacity)
                 painter.drawImage(0, 0, image)
@@ -479,7 +533,7 @@ class CompositeRenderer:
             for layer in document.layers:
                 if not layer.visible or layer.opacity <= 0:
                     continue
-                image = self._masked_image(layer._image, layer._mask)
+                image = self._processed_layer(layer)
                 image = image.convertToFormat(
                     QImage.Format.Format_ARGB32_Premultiplied
                 )
