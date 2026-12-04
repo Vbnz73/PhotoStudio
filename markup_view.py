@@ -21,6 +21,7 @@ from PySide6.QtGui import (
 
 from PySide6.QtCore import (
     Qt,
+    QEvent,
     QPointF,
     QRectF,
     QSize,
@@ -88,6 +89,9 @@ class MarkupView(QWidget):
         self.markup_enabled = False
         self.composition_locked = False
         self.active_tool = "move"
+        # Э5: обработчик штрихов пластики/ретуши из главного окна (или None).
+        self.processing_stroke_handler = None
+        self._processing_stroke_active_flag = False
         self.crop_rect = QRectF()
         self.image_rect = QRectF()
         self.format_width_mm = 35.0
@@ -322,6 +326,33 @@ class MarkupView(QWidget):
         self.pixmap = pixmap
         self._update_image_geometry()
         self.update()
+
+    def eventFilter(self, obj, event):
+        """Э5: перехват штрихов пластики/ретуши до штатной обработки мыши.
+
+        Главное окно назначает processing_stroke_handler(active, event, phase);
+        он возвращает True, если событие обработано как штрих обработки.
+        Вне активного инструмента пластики/ретуши события проходят штатно
+        (zoom/pan/разметка/кисть фона не затрагиваются).
+        """
+        handler = self.processing_stroke_handler
+        if handler is not None and obj is self:
+            etype = event.type()
+            if etype == QEvent.Type.MouseButtonPress and \
+                    event.button() == Qt.MouseButton.LeftButton:
+                if handler(True, event, "start"):
+                    self._processing_stroke_active_flag = True
+                    return True
+            elif etype == QEvent.Type.MouseMove and self._processing_stroke_active_flag:
+                if handler(True, event, "move"):
+                    return True
+            elif etype == QEvent.Type.MouseButtonRelease and \
+                    self._processing_stroke_active_flag and \
+                    event.button() == Qt.MouseButton.LeftButton:
+                self._processing_stroke_active_flag = False
+                handler(True, event, "end")
+                return True
+        return super().eventFilter(obj, event)
 
     def fit_photo(self):
         """Fit and center the whole photo, without changing the crop or pixels."""

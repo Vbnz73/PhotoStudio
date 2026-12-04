@@ -17,7 +17,7 @@ import os
 from typing import Optional
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtGui import QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -82,11 +82,11 @@ class ProcessingSection(QWidget):
 
         # Вкладки разделов.
         self.tabs = QTabWidget()
-        self._build_develop_tab()
-        self._build_background_tab()
-        self._build_retouch_tab()
-        self._build_warp_tab()
-        self._build_clothing_tab()
+        self.develop_page = self._build_develop_tab()
+        self.background_page = self._build_background_tab()
+        self.retouch_page = self._build_retouch_tab()
+        self.warp_page = self._build_warp_tab()
+        self.clothing_page = self._build_clothing_tab()
         root.addWidget(self.tabs, 1)
 
         # Закреплённая панель действий.
@@ -105,6 +105,16 @@ class ProcessingSection(QWidget):
         actions.addWidget(self.accept_button)
         actions.addWidget(self.reset_button)
         root.addLayout(actions)
+
+        # Отдельное явное действие: возврат фото к подготовленному состоянию.
+        # Не подменяет отмену предпросмотра; кадрирование/выравнивание глаз
+        # сохраняются (сбрасывается только рецепт обработки working-image).
+        self.reset_photo_button = QPushButton("Вернуть исходное фото…")
+        self.reset_photo_button.setToolTip(
+            "Сбросить проявку/пластику/ретушь фотографии. "
+            "Кадрирование и выравнивание глаз сохраняются.")
+        self.reset_photo_button.clicked.connect(self._on_reset_photo)
+        root.addWidget(self.reset_photo_button)
 
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self.controller.preview_changed.connect(self._on_preview_changed)
@@ -149,7 +159,9 @@ class ProcessingSection(QWidget):
             layout.addLayout(row)
             self._develop_controls[key] = (slider, spin)
         layout.addStretch(1)
-        self.tabs.addTab(self._scroll(inner), "Проявка")
+        page = self._scroll(inner)
+        self.tabs.addTab(page, "Проявка")
+        return page
 
     def _build_background_tab(self):
         self.background_container = QWidget()
@@ -161,7 +173,9 @@ class ProcessingSection(QWidget):
         self.background_placeholder.setWordWrap(True)
         self.background_layout.addWidget(self.background_placeholder)
         self.background_layout.addStretch(1)
-        self.tabs.addTab(self._scroll(self.background_container), "Фон")
+        page = self._scroll(self.background_container)
+        self.tabs.addTab(page, "Фон")
+        return page
 
     def _build_retouch_tab(self):
         inner = QWidget()
@@ -171,7 +185,9 @@ class ProcessingSection(QWidget):
         self.retouch_radius = self._make_spin(layout, "Размер кисти", 3, 120, 20)
         self.retouch_strength = self._make_spin(layout, "Сила", 0, 100, 50)
         layout.addStretch(1)
-        self.tabs.addTab(self._scroll(inner), "Ретушь")
+        page = self._scroll(inner)
+        self.tabs.addTab(page, "Ретушь")
+        return page
 
     def _build_warp_tab(self):
         inner = QWidget()
@@ -183,7 +199,9 @@ class ProcessingSection(QWidget):
         self.warp_protect = QCheckBox("Защищать область (режим защиты)")
         layout.addWidget(self.warp_protect)
         layout.addStretch(1)
-        self.tabs.addTab(self._scroll(inner), "Пластика")
+        page = self._scroll(inner)
+        self.tabs.addTab(page, "Пластика")
+        return page
 
     def _build_clothing_tab(self):
         inner = QWidget()
@@ -230,8 +248,10 @@ class ProcessingSection(QWidget):
         layer_buttons.addWidget(self.delete_button)
         layout.addLayout(layer_buttons)
 
-        self.tabs.addTab(self._scroll(inner), "Одежда")
+        page = self._scroll(inner)
+        self.tabs.addTab(page, "Одежда")
         self._refresh_catalog()
+        return page
 
     def _make_spin(self, layout, label, minimum, maximum, default):
         row = QHBoxLayout()
@@ -313,7 +333,26 @@ class ProcessingSection(QWidget):
         section = self.controller.active_section()
         self.dispatcher.reset_section(section)
 
+    def _on_reset_photo(self):
+        if self.controller.document() is None:
+            return
+        answer = QMessageBox.warning(
+            self, "Вернуть исходное фото",
+            "Проявка, пластика и ретушь фотографии будут сброшены к "
+            "подготовленному состоянию.\n\n"
+            "Кадрирование и выравнивание глаз сохранятся. Это действие не "
+            "является обычной отменой предпросмотра.\n\nПродолжить?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer == QMessageBox.StandardButton.Yes:
+            self.dispatcher.reset_photo()
+
     # ---- каталог одежды ---------------------------------------------------
+    def set_catalog(self, catalog: ClothingCatalog) -> None:
+        """Подключает общий каталог одежды (используется главным окном)."""
+        self.catalog = catalog
+        self._refresh_catalog()
+
     def _refresh_catalog(self):
         self.catalog_list.clear()
         for item in self.catalog.list_items():
@@ -321,9 +360,9 @@ class ProcessingSection(QWidget):
             entry.setData(Qt.ItemDataRole.UserRole, item["id"])
             thumb = self.catalog.thumbnail_path(item["id"])
             if os.path.isfile(thumb):
-                entry.setIcon(QPixmap(thumb).scaled(
+                entry.setIcon(QIcon(QPixmap(thumb).scaled(
                     96, 96, Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation))
+                    Qt.TransformationMode.SmoothTransformation)))
             self.catalog_list.addItem(entry)
 
     def _selected_catalog_id(self):

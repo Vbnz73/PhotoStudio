@@ -48,6 +48,9 @@ from thumbnail_provider import get_thumbnail
 from photo_grid import PhotoGrid, THUMBNAIL_SIZE
 from markup_view import MarkupView
 from photo_document import CompositeRenderer, PhotoDocument, PhotoLayer
+from processing_controller import ProcessingController
+from processing_section import ProcessingSection
+from clothing_catalog import ClothingCatalog
 from photo_export import (
     MIN_DPI, MAX_DPI, calculate_export_size, estimate_print_size_mm,
     prepare_export_image, set_image_dpi,
@@ -3619,6 +3622,7 @@ class PhotoStudio(QMainWindow):
             "document": document, "format": image_format,
             "signature": signature, "image": image,
         }
+        self._last_export_succeeded = True
         self.statusBar().showMessage(
             f"Сохранено: {path} ({size.width_px} × {size.height_px} px, {size.dpi} PPI)"
         )
@@ -4028,6 +4032,8 @@ class PhotoStudio(QMainWindow):
         self.refresh_format_list()
 
     def create_interface(self):
+        # Минимум окна прототипа: фото в центре, панель справа, файлы слева.
+        self.setMinimumSize(960, 600)
         central = QWidget()
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
@@ -4726,8 +4732,27 @@ class PhotoStudio(QMainWindow):
 
         background_layout.addWidget(brush_group)        
 
-        processing_layout.addWidget(background_group)
-        processing_layout.addStretch()
+        # Э5: разделы обработки. Фон сохраняет все существующие контролы,
+        # перенесённые во вкладку «Фон»; остальные разделы — проявка, ретушь,
+        # пластика, одежда. Подтверждённые рецепты принадлежат документу.
+        self.processing_controller = ProcessingController()
+        self.clothing_catalog = ClothingCatalog()
+        self.processing_section = ProcessingSection(
+            self.processing_controller, catalog=self.clothing_catalog)
+        processing_layout.addWidget(self.processing_section, 1)
+        background_group.setParent(self.processing_section.background_container)
+        self.processing_section.background_layout.addWidget(background_group)
+        self.processing_section.background_placeholder.hide()
+        self.processing_section.preview_ready.connect(self._show_processing_preview)
+        self.processing_section.clothing_changed.connect(self._on_clothing_changed)
+        self.processing_controller.committed.connect(self._on_processing_committed)
+        # Смена раздела корректно завершает незавершённый мазок фон-кисти.
+        self.processing_section.tabs.currentChanged.connect(
+            lambda _index: self.finish_background_brush())
+        self._processing_preview_active = False
+        # Штрихи пластики/ретуши перехватываются в центральном представлении.
+        self.photo_view.processing_stroke_handler = self._processing_stroke_event
+        self.photo_view.installEventFilter(self.photo_view)
 
         self.processing_dock = QDockWidget("Обработка", self)
         self.processing_dock.setObjectName("processing_dock")
@@ -4738,13 +4763,10 @@ class PhotoStudio(QMainWindow):
         # Устанавливаем начальные настройки предпросмотра кисти.
         self.update_background_brush_settings()
 
-        # Keep all processing controls reachable on smaller windows without
-        # forcing the entire main window taller than the screen.
-        self.processing_scroll = QScrollArea()
-        self.processing_scroll.setWidgetResizable(True)
-        self.processing_scroll.setMinimumWidth(320)
-        self.processing_scroll.setWidget(self.processing_panel)
-        self.processing_dock.setWidget(self.processing_scroll)
+        # Панель изменяемой ширины (360–400 px по умолчанию); содержимое
+        # прокручивается внутри секции, панель действий закреплена снизу.
+        self.processing_dock.setWidget(self.processing_panel)
+        self.processing_dock.setMinimumWidth(360)
 
         self.addDockWidget(
             Qt.DockWidgetArea.RightDockWidgetArea,
@@ -6463,6 +6485,9 @@ class PhotoStudio(QMainWindow):
             # Сохраняем формат рамки в момент фиксации, а не выбранный позже.
             metadata={"export_format": self.format_combo.currentData()},
         )
+        # Э5: подключаем контроллер обработки к документу (цель — working-image).
+        self.processing_controller.set_document(self.photo_document)
+        self._processing_preview_active = False
         self._export_size = None
         self._export_cache = None
         working_pixmap = QPixmap.fromImage(
@@ -6528,9 +6553,127 @@ class PhotoStudio(QMainWindow):
             "Рабочая копия создана. Исходная фотография не изменена."
         )
 
+    # ------------------------------------------------------------------
+    # Э5: интеграция разделов обработки с центральным представлением.
+    # ------------------------------------------------------------------
+    def _show_processing_preview(self, image):
+        """Показывает предпросмотр обработки в центре (документ не изменён)."""
+        self._processing_preview_active = True
+        self.photo_view.update_photo_pixels(QPixmap.fromImage(image))
+
+    def _refresh_processing_view(self):
+        """Перерисовывает центр из документа (без предпросмотра)."""
+        if self.photo_document is None:
+            return
+        self._processing_preview_active = False
+        self.photo_view.update_photo_pixels(
+            QPixmap.fromImage(self.composite_renderer.render(self.photo_document))
+        )
+
+    def _on_clothing_changed(self):
+        self._refresh_processing_view()
+
+    def _on_processing_committed(self):
+        """Рецепт принят в документ: сбрасываем кэш экспорта/печати."""
+        self._export_cache = None
+        self._forget_print_photo()
+
+    def _confirm_discard_processing(self, title, text):
+        """Защита от потери подтверждённой обработки.
+
+        Возвращает True, если можно продолжить (результат сохранён или
+        пользователь явно отказался), False — если действие нужно отменить.
+        """
+        if self.photo_document is None:
+            return True
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(title)
+        box.setText(text)
+        save_btn = box.addButton("Сохранить результат", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Отменить", QMessageBox.ButtonRole.RejectRole)
+        discard_btn = box.addButton(
+            "Продолжить без сохранения", QMessageBox.ButtonRole.DestructiveRole
+        )
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is save_btn:
+            self._last_export_succeeded = False
+            self.export_composition()
+            return bool(getattr(self, "_last_export_succeeded", False))
+        if clicked is discard_btn:
+            return True
+        return False
+
+    def _processing_stroke_event(self, active, event, phase):
+        """Роутер от MarkupView: штрих обработки или штатная обработка мыши."""
+        if not self._processing_stroke_active():
+            return False
+        return self._handle_processing_stroke(event, phase)
+
+    def _processing_stroke_active(self):
+        controller = getattr(self, "processing_controller", None)
+        section = getattr(self, "processing_section", None)
+        if controller is None or section is None or controller.document() is None:
+            return False
+        if not self.photo_view.composition_locked:
+            return False
+        if controller.active_section() not in ("warp", "retouch"):
+            return False
+        layer_id = controller.active_layer()
+        if layer_id is None:
+            return False
+        layer = controller.document().get_layer(layer_id)
+        return layer.role in ("working-image", "clothing")
+
+    def _processing_source_point(self, position):
+        """Переводит точку вида в координаты изображения документа."""
+        view = self.photo_view
+        if view.image_rect.isEmpty() or view.pixmap.isNull():
+            return None
+        scale = view.image_rect.width() / view.pixmap.width()
+        if scale <= 0:
+            return None
+        x = (position.x() - view.image_rect.x()) / scale
+        y = (position.y() - view.image_rect.y()) / scale
+        return (x, y)
+
+    def _handle_processing_stroke(self, event, phase):
+        """Штрих пластики/ретуши: start/move/end → координаты → диспетчер."""
+        point = self._processing_source_point(event.position())
+        if point is None:
+            return True
+        section = self.processing_section
+        controller = self.processing_controller
+        if phase == "start":
+            self._processing_last_point = point
+            return True
+        last = getattr(self, "_processing_last_point", point)
+        if controller.active_section() == "warp":
+            radius = section.warp_radius.value()
+            strength = section.warp_strength.value()
+            protect = section.warp_protect.isChecked()
+            section.dispatcher.brush_stroke(
+                "warp", last[0], last[1], point[0], point[1],
+                radius, strength, protect=protect)
+        else:
+            radius = section.retouch_radius.value()
+            strength = section.retouch_strength.value()
+            section.dispatcher.brush_stroke(
+                "retouch", last[0], last[1], point[0], point[1],
+                radius, strength)
+        self._processing_last_point = point
+        return True
+
     def unlock_composition(self):
         self.finish_background_brush()
         if self._defer_until_brush_finished("unlock-composition", self.unlock_composition):
+            return
+        if not self._confirm_discard_processing(
+            "Вернуться к исходной фотографии",
+            "Подтверждённая обработка рабочей копии будет потеряна. "
+            "Сохранить результат перед возвратом?",
+        ):
             return
         format_changed = (
             self.photo_document is not None
@@ -7641,6 +7784,14 @@ class PhotoStudio(QMainWindow):
         self.load_folder_images(self.current_folder)
 
     def load_photo(self, path):
+        # Э5: защита подтверждённой обработки при открытии другого фото.
+        if self.photo_document is not None and self.photo_view.composition_locked:
+            if not self._confirm_discard_processing(
+                "Открыть другую фотографию",
+                "Текущая рабочая копия с обработкой будет закрыта. "
+                "Сохранить результат перед открытием другой фотографии?",
+            ):
+                return
         with self.diagnostics.trace(
             "photo.open", path, thumbnails_active=self.thread_pool.activeThreadCount(),
             thumbnails_pending=len(self.loading_paths),
@@ -7670,6 +7821,11 @@ class PhotoStudio(QMainWindow):
             self.photo_document = None
             self._export_size = None
             self._export_cache = None
+            self._processing_preview_active = False
+            if getattr(self, "processing_controller", None) is not None:
+                self.processing_controller.set_document(None)
+            if getattr(self, "processing_section", None) is not None:
+                self.processing_section.before_after_button.setChecked(False)
             self.current_photo_path = path
             self.current_pixmap = pixmap
             # Для новой фотографии рабочая копия ещё не создана.
