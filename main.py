@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QColorDialog,    
     QSlider,
+    QScrollArea,
     QAbstractItemView, QMenu,
     QStatusBar,
     QSizePolicy,
@@ -45,6 +46,10 @@ from photo_grid import PhotoGrid, THUMBNAIL_SIZE
 from markup_view import MarkupView
 from photo_document import CompositeRenderer, PhotoDocument, PhotoLayer
 from mask_feather import MaskFeather
+from processing_engine import LiquifyStroke, RetouchStroke
+from processing_panel import ProcessingPanel
+from processing_session import ProcessingSession
+from processing_history import BackgroundState
 
 
 BASE_FORMATS = [
@@ -2557,6 +2562,25 @@ class PhotoStudio(QMainWindow):
         self.background_mask_feather = MaskFeather()
         self.background_protected_mask = None
 
+        # Неразрушающая сессия обработки (создаётся после фиксации композиции).
+        self.processing_session = None
+        self.processing_panel = None
+        self._processing_overlays_cache = None
+        self._compare_original = False
+        self._processing_stroke = None
+        self._processing_stroke_type = None
+        self._processing_stroke_size = 30
+        self._processing_stroke_strength = 0.5
+        self._clone_source_just_set = False
+        self._background_stroke_dirty = False
+        self._background_sync_pending = None
+        self._background_sync_timer = QTimer(self)
+        self._background_sync_timer.setSingleShot(True)
+        self._background_sync_timer.setInterval(60)
+        self._background_sync_timer.timeout.connect(
+            self._flush_background_sync
+        )
+
         # Сохранённый масштаб и положение оригинала в режиме разметки.
         self.markup_state_before_lock = None
         self.markup_saved_zoom = 1.0
@@ -3114,6 +3138,14 @@ class PhotoStudio(QMainWindow):
             self.apply_background_brush
         )
 
+        # Подключаем кисти обработки (ретушь/пластика).
+        self.photo_view.processing_brush_callback = (
+            self.apply_processing_brush
+        )
+        self.photo_view.processing_brush_end_callback = (
+            self.finish_processing_stroke
+        )
+
         self.detect_button = QPushButton("Найти лицо и глаза")
         self.detect_button.clicked.connect(self.auto_detect_face)
 
@@ -3401,8 +3433,11 @@ class PhotoStudio(QMainWindow):
         # ПАНЕЛЬ ОБРАБОТКИ ФОТОГРАФИИ
         # -------------------------------------------------
 
-        self.processing_panel = QWidget()
-        processing_layout = QVBoxLayout(self.processing_panel)
+        self.processing_scroll = QScrollArea()
+        self.processing_scroll.setWidgetResizable(True)
+        self.processing_container = QWidget()
+        processing_layout = QVBoxLayout(self.processing_container)
+        self.processing_scroll.setWidget(self.processing_container)
 
         processing_title = QLabel("Инструменты обработки")
         processing_layout.addWidget(processing_title)
@@ -3629,6 +3664,12 @@ class PhotoStudio(QMainWindow):
         background_layout.addWidget(brush_group)        
 
         processing_layout.addWidget(background_group)
+
+        # Панель неразрушающей обработки: коррекция, ретушь, пластика,
+        # история и сохранение. Фон остаётся в группе выше (существующий
+        # механизм), остальные инструменты работают поверх него.
+        self.processing_panel = ProcessingPanel(self)
+        processing_layout.addWidget(self.processing_panel)
         processing_layout.addStretch()
 
         self.processing_dock = QDockWidget("Обработка", self)
@@ -3640,7 +3681,7 @@ class PhotoStudio(QMainWindow):
         # Устанавливаем начальные настройки предпросмотра кисти.
         self.update_background_brush_settings()
 
-        self.processing_dock.setWidget(self.processing_panel)
+        self.processing_dock.setWidget(self.processing_scroll)
 
         self.addDockWidget(
             Qt.DockWidgetArea.RightDockWidgetArea,
@@ -3707,6 +3748,21 @@ class PhotoStudio(QMainWindow):
             self.rename_selected_photo
         )
 
+        # Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y — отмена/повтор в режиме обработки.
+        self.shortcut_undo = QShortcut(QKeySequence("Ctrl+Z"), self)
+        self.shortcut_undo.activated.connect(self.undo_processing)
+
+        self.shortcut_redo = QShortcut(QKeySequence("Ctrl+Shift+Z"), self)
+        self.shortcut_redo.activated.connect(self.redo_processing)
+
+        self.shortcut_redo_alt = QShortcut(QKeySequence("Ctrl+Y"), self)
+        self.shortcut_redo_alt.activated.connect(self.redo_processing)
+
+        for shortcut in (
+            self.shortcut_undo, self.shortcut_redo, self.shortcut_redo_alt
+        ):
+            shortcut.setEnabled(False)
+
     def on_mode_combo_changed(self, text):
         if text == "Разметка":
             self.change_mode("markup")
@@ -3759,6 +3815,523 @@ class PhotoStudio(QMainWindow):
             self.mode_combo.blockSignals(True)
             self.mode_combo.setCurrentText(target_text)
             self.mode_combo.blockSignals(False)
+
+        # Кисти и горячие клавиши истории работают только в режиме обработки.
+        for shortcut_name in (
+            "shortcut_undo", "shortcut_redo", "shortcut_redo_alt"
+        ):
+            shortcut = getattr(self, shortcut_name, None)
+            if shortcut is not None:
+                shortcut.setEnabled(mode == "processing")
+        if mode != "processing":
+            self.photo_view.set_processing_brush(False)
+            if self.processing_panel is not None:
+                self.processing_panel.refresh_brush_buttons(None)
+        self.refresh_processing_availability()
+
+    # -------------------------------------------------
+    # НЕРАЗРУШАЮЩАЯ ОБРАБОТКА: СЕССИЯ, КИСТИ, СОХРАНЕНИЕ
+    # -------------------------------------------------
+
+    def refresh_processing_availability(self):
+        """Включает панель обработки, только если есть зафиксированная копия."""
+        if self.processing_panel is None:
+            return
+        available = (
+            self.processing_session is not None
+            and self.photo_view.composition_locked
+        )
+        if available:
+            self.processing_panel.set_available(True)
+        else:
+            self.processing_panel.set_available(
+                False,
+                "Сначала выполните разметку и нажмите «Всё, успокойся…».",
+            )
+
+    def _get_processing_overlays(self):
+        """Технические слои документа (белый холст, уголок) для композита.
+
+        Эти слои неизменны в течение сессии, поэтому кэшируются: их
+        полноразмерные QImage не копируются на каждый рендер.
+        """
+        if self.photo_document is None:
+            return []
+        if self._processing_overlays_cache is not None:
+            return self._processing_overlays_cache
+        overlays = []
+        for layer_id in ("white-canvas", "protected-stamp-corner"):
+            try:
+                layer = self.photo_document.get_layer(layer_id)
+            except KeyError:
+                continue
+            if not layer.visible or layer.opacity <= 0:
+                continue
+            overlays.append((layer.image, layer.mask, layer.opacity))
+        self._processing_overlays_cache = overlays
+        return overlays
+
+    def _on_processing_rendered(self, rendered_image):
+        """Показывает результат обработки и синхронизирует документ."""
+        if self._compare_original and self.processing_session is not None:
+            self.photo_view.update_photo_pixels(
+                QPixmap.fromImage(self.processing_session.base_image)
+            )
+            return
+        rendered_pixmap = QPixmap.fromImage(rendered_image)
+        session = self.processing_session
+        is_full_resolution = (
+            session is None
+            or rendered_image.size() == session.base_image.size()
+        )
+        if is_full_resolution:
+            self.current_pixmap = rendered_pixmap
+            self.working_pixmap = rendered_pixmap.copy()
+            self._sync_processed_layer(rendered_image)
+            display_pixmap = rendered_pixmap
+        else:
+            # Предпросмотр при перетаскивании слайдера имеет уменьшенный
+            # размер. Показываем его в масштабе полного кадра, но не
+            # подменяем полноразмерный результат и слой документа.
+            display_pixmap = rendered_pixmap.scaled(
+                session.base_image.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        self.photo_view.update_photo_pixels(display_pixmap)
+        self.update_file_preview(display_pixmap)
+        if self.processing_panel is not None:
+            self.processing_panel.refresh_history()
+
+    def _sync_processed_layer(self, rendered_image):
+        """Держит верхний слой документа равным результату обработки.
+
+        Нижние слои (фон, исходное изображение, холст, уголок) не трогаются,
+        поэтому экспорт/печать, читающие документ, получают обработанный кадр,
+        а оригинал и база сессии остаются нетронутыми.
+        """
+        if self.photo_document is None:
+            return
+        layer_ids = {
+            layer.layer_id for layer in self.photo_document.layers
+        }
+        if "processed-result" in layer_ids:
+            self.photo_document.replace_layer_image(
+                "processed-result", rendered_image
+            )
+        else:
+            self.photo_document.add_layer(
+                PhotoLayer(
+                    rendered_image,
+                    name="Результат обработки",
+                    layer_id="processed-result",
+                    metadata={"role": "processing-result"},
+                )
+            )
+
+    def _clear_processed_layer(self):
+        if self.photo_document is None:
+            return
+        layer_ids = {
+            layer.layer_id for layer in self.photo_document.layers
+        }
+        if "processed-result" in layer_ids:
+            self.photo_document.remove_layer("processed-result")
+
+    def _create_processing_session(self):
+        """Создаёт сессию из сырого кадра рабочей копии (без оверлеев)."""
+        if self.photo_document is None:
+            return
+        try:
+            base_image = self.photo_document.get_layer("working-image").image
+        except KeyError:
+            return
+        self._processing_overlays_cache = None
+        self.processing_session = ProcessingSession(
+            base_image,
+            on_rendered=self._on_processing_rendered,
+            get_overlays=self._get_processing_overlays,
+        )
+        # Фон обрабатывает ту же базу, что и сессия (без двойного запекания).
+        self.background_source_pixmap = QPixmap.fromImage(base_image)
+        self._compare_original = False
+        if self.processing_panel is not None:
+            self.processing_panel.sync_from_session()
+            self.processing_panel.compare_button.setChecked(False)
+        # Синхронизируем элементы фона с чистым состоянием новой сессии.
+        self.sync_processing_background_ui()
+
+    def _clear_processing_session(self):
+        self._clear_processed_layer()
+        self.processing_session = None
+        self._processing_overlays_cache = None
+        self._compare_original = False
+        self._processing_stroke = None
+        self._clone_source_just_set = False
+        self._background_stroke_dirty = False
+        self.photo_view.set_processing_brush(False)
+        self.photo_view.background_brush_enabled = False
+        self.photo_view.clone_source = None
+        for button_name in (
+            "background_paint_button", "background_erase_button"
+        ):
+            button = getattr(self, button_name, None)
+            if button is not None:
+                button.setChecked(False)
+        if self.processing_panel is not None:
+            self.processing_panel.refresh_brush_buttons(None)
+            self.processing_panel.compare_button.setChecked(False)
+            self.processing_panel.refresh_history()
+
+    def set_active_processing_brush(self, brush_type, size=30, strength=0.5):
+        """Выбирает кисть обработки; кисть фона при этом отключается."""
+        if brush_type is None:
+            self.photo_view.set_processing_brush(False)
+            if self.processing_panel is not None:
+                self.processing_panel.refresh_brush_buttons(None)
+            return
+        self.photo_view.background_brush_enabled = False
+        self.background_paint_button.setChecked(False)
+        self.background_erase_button.setChecked(False)
+        self.photo_view.set_processing_brush(
+            True, brush_type, size, strength
+        )
+        if self.processing_panel is not None:
+            self.processing_panel.refresh_brush_buttons(brush_type)
+
+    def update_active_processing_brush_settings(self, size, strength):
+        """Обновляет размер/силу уже выбранной кисти обработки."""
+        self.photo_view.processing_brush_size = max(1, int(size))
+        self.photo_view.processing_brush_strength = min(
+            1.0, max(0.0, float(strength))
+        )
+        self.photo_view.update()
+
+    def apply_processing_brush(
+        self, start_pos, end_pos, brush_type, brush_size, brush_strength
+    ):
+        """Собирает точки мазка ретуши/пластики; рендер — по отпусканию."""
+        session = self.processing_session
+        if session is None or end_pos is None:
+            return
+        point = (float(end_pos.x()), float(end_pos.y()))
+
+        # Клонирование: первый щелчок задаёт источник. До следующего
+        # нажатия мазок не рисуем, чтобы не получить нулевой сдвиг.
+        if self._clone_source_just_set:
+            return
+        if brush_type == "retouch_clone" and self.photo_view.clone_source is None:
+            self.photo_view.clone_source = QPointF(point[0], point[1])
+            self._clone_source_just_set = True
+            self.photo_view.update()
+            self.statusBar().showMessage(
+                "Источник клонирования задан. Теперь рисуйте по дефекту."
+            )
+            return
+
+        if self._processing_stroke is None:
+            self._processing_stroke = []
+            self._processing_stroke_type = brush_type
+            self._processing_stroke_size = brush_size
+            self._processing_stroke_strength = brush_strength
+        if start_pos is not None:
+            start = (float(start_pos.x()), float(start_pos.y()))
+            if not self._processing_stroke or self._processing_stroke[-1] != start:
+                self._processing_stroke.append(start)
+        if not self._processing_stroke or self._processing_stroke[-1] != point:
+            self._processing_stroke.append(point)
+
+    def finish_processing_stroke(self):
+        """Фиксирует мазок в истории (или мазок кисти фона)."""
+        # Мазок кисти фона: фиксируем состояние фона одним шагом.
+        if self._background_stroke_dirty:
+            self._background_stroke_dirty = False
+            self._notify_processing_background_changed("Коррекция фона кистью")
+        session = self.processing_session
+        if self._clone_source_just_set:
+            self._clone_source_just_set = False
+            self._processing_stroke = None
+            return
+        if session is None or not self._processing_stroke:
+            self._processing_stroke = None
+            return
+        points = list(self._processing_stroke)
+        brush_type = self._processing_stroke_type
+        size = self._processing_stroke_size
+        strength = self._processing_stroke_strength
+        self._processing_stroke = None
+        if brush_type is None or not points:
+            return
+        if brush_type.startswith("retouch"):
+            tool = brush_type[len("retouch_"):]
+            offset = (0.0, 0.0)
+            if tool == "clone" and self.photo_view.clone_source is not None:
+                source = self.photo_view.clone_source
+                offset = (
+                    float(source.x() - points[0][0]),
+                    float(source.y() - points[0][1]),
+                )
+            if tool == "clone" and abs(offset[0]) < 0.5 and abs(offset[1]) < 0.5:
+                return
+            session.add_retouch_stroke(
+                RetouchStroke(
+                    tool=tool, points=points, radius=float(size),
+                    strength=float(strength), source_offset=offset,
+                )
+            )
+        elif brush_type.startswith("liquify"):
+            tool = brush_type[len("liquify_"):]
+            if tool in ("push", "pull"):
+                moved = any(
+                    abs(x1 - x0) >= 0.5 or abs(y1 - y0) >= 0.5
+                    for (x0, y0), (x1, y1) in zip(points, points[1:])
+                )
+                if not moved:
+                    return
+            session.add_liquify_stroke(
+                LiquifyStroke(
+                    tool=tool, points=points, radius=float(size),
+                    strength=float(strength),
+                )
+            )
+        if self.processing_panel is not None:
+            self.processing_panel.refresh_history()
+
+    def reset_clone_source(self):
+        self.photo_view.clone_source = None
+        self._clone_source_just_set = False
+        self.photo_view.update()
+
+    def set_compare_original(self, enabled):
+        """Показывает базу (оригинал кадра) вместо результата обработки."""
+        self._compare_original = bool(enabled)
+        session = self.processing_session
+        if session is None:
+            return
+        if self._compare_original:
+            self.photo_view.update_photo_pixels(
+                QPixmap.fromImage(session.base_image)
+            )
+        else:
+            session.refresh()
+
+    def undo_processing(self):
+        session = self.processing_session
+        if session is None:
+            return
+        if session.undo():
+            self.sync_processing_background_ui()
+            if self.processing_panel is not None:
+                self.processing_panel.sync_from_session()
+                self.processing_panel.refresh_history()
+
+    def redo_processing(self):
+        session = self.processing_session
+        if session is None:
+            return
+        if session.redo():
+            self.sync_processing_background_ui()
+            if self.processing_panel is not None:
+                self.processing_panel.sync_from_session()
+                self.processing_panel.refresh_history()
+
+    def save_processed_image(self, image_format="JPG", quality=95):
+        """Сохраняет итоговое изображение; исходный файл не изменяется."""
+        session = self.processing_session
+        if session is None:
+            QMessageBox.warning(
+                self, "Сохранение",
+                "Сначала выполните разметку и нажмите «Всё, успокойся…».",
+            )
+            return
+        fmt = str(image_format).upper()
+        extensions = {
+            "JPG": "JPEG (*.jpg *.jpeg)",
+            "PNG": "PNG (*.png)",
+            "BMP": "BMP (*.bmp)",
+            "TIFF": "TIFF (*.tif *.tiff)",
+            "WEBP": "WEBP (*.webp)",
+        }
+        default_name = "processed"
+        if self.current_photo_path:
+            stem = os.path.splitext(os.path.basename(self.current_photo_path))[0]
+            default_name = f"{stem}_processed"
+        start_dir = (
+            os.path.dirname(self.current_photo_path)
+            if self.current_photo_path
+            else ""
+        )
+        path, _selected = QFileDialog.getSaveFileName(
+            self, "Сохранить результат обработки",
+            os.path.join(start_dir, default_name) if start_dir else default_name,
+            extensions.get(fmt, "JPEG (*.jpg *.jpeg)"),
+        )
+        if not path:
+            return
+
+        # Оригинал перезаписать нельзя: обрабатываемый файл защищён,
+        # результат сохраняется отдельным файлом.
+        if self.current_photo_path:
+            try:
+                same_file = os.path.samefile(path, self.current_photo_path)
+            except (OSError, ValueError):
+                same_file = (
+                    os.path.abspath(path) == os.path.abspath(self.current_photo_path)
+                )
+            if same_file:
+                QMessageBox.warning(
+                    self, "Сохранение",
+                    "Исходный файл перезаписывать нельзя. "
+                    "Выберите другое имя для результата.",
+                )
+                return
+
+        if not os.path.splitext(path)[1]:
+            path += {
+                "JPG": ".jpg", "PNG": ".png", "BMP": ".bmp",
+                "TIFF": ".tif", "WEBP": ".webp",
+            }.get(fmt, ".jpg")
+
+        if session.save(path, fmt, int(quality)):
+            self.statusBar().showMessage(
+                f"Сохранено: {os.path.basename(path)}. Исходный файл не изменён."
+            )
+        else:
+            QMessageBox.warning(
+                self, "Сохранение",
+                "Не удалось сохранить изображение.",
+            )
+
+    def _background_sync_arguments(self):
+        """Текущие параметры фона для синхронизации с сессией."""
+        feathered = self._get_background_feathered_mask()
+        color = getattr(
+            self, "background_replacement_color", QColor("#FFFFFF")
+        )
+        threshold = (
+            self.background_threshold.value()
+            if hasattr(self, "background_threshold")
+            else 30
+        )
+        hue_threshold = (
+            self.background_hue_threshold.value()
+            if hasattr(self, "background_hue_threshold")
+            else 100
+        )
+        border = (
+            self.background_border_slider.value()
+            if hasattr(self, "background_border_slider")
+            else 0
+        )
+        return feathered, color, threshold, hue_threshold, border
+
+    def _flush_background_sync(self):
+        """Отложенный предпросмотр при движении кисти фона."""
+        pending = self._background_sync_pending
+        self._background_sync_pending = None
+        session = self.processing_session
+        if session is None or pending is None:
+            return
+        feathered, color, threshold, hue_threshold, border = pending
+        session.sync_background(
+            feathered, (color.red(), color.green(), color.blue()),
+            threshold, hue_threshold, border, label=None, preview=True,
+            edit_mask=self.background_mask_edit,
+        )
+
+    def _notify_processing_background_changed(self, label):
+        """Синхронизирует состояние фона с сессией обработки.
+
+        label=None — тихая синхронизация без записи в историю (для мазков
+        кисти при движении мыши); текст — дискретное действие с историей.
+        """
+        session = self.processing_session
+        if session is None:
+            return
+        feathered, color, threshold, hue_threshold, border = (
+            self._background_sync_arguments()
+        )
+        if label is None:
+            # Мазок кисти: объединяем частые обновления в один рендер.
+            self._background_sync_pending = (
+                feathered, color, threshold, hue_threshold, border
+            )
+            self._background_sync_timer.start()
+            return
+        self._background_sync_timer.stop()
+        self._background_sync_pending = None
+        session.sync_background(
+            feathered, (color.red(), color.green(), color.blue()),
+            threshold, hue_threshold, border, label=label,
+            edit_mask=self.background_mask_edit,
+        )
+        if self.processing_panel is not None:
+            self.processing_panel.refresh_history()
+
+    def sync_processing_background_ui(self):
+        """Восстанавливает элементы управления фоном после отмены/повтора."""
+        session = self.processing_session
+        if session is None:
+            return
+        state = session.state.background
+        self._background_sync_timer.stop()
+        self._background_sync_pending = None
+        self._background_stroke_dirty = False
+
+        self.background_replacement_color = QColor(*state.color_rgb)
+        self._update_background_replacement_color_controls()
+
+        for name, value in (
+            ("background_threshold", state.threshold),
+            ("background_hue_threshold", state.hue_threshold),
+            ("background_border_slider", state.border),
+        ):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.blockSignals(True)
+                widget.setValue(int(value))
+                widget.blockSignals(False)
+        if hasattr(self, "background_threshold_label"):
+            self.background_threshold_label.setText(
+                f"Порог по цвету: {int(state.threshold)}"
+            )
+        if hasattr(self, "background_hue_threshold_label"):
+            self.background_hue_threshold_label.setText(
+                f"Порог оттенка: {int(state.hue_threshold)}%"
+            )
+        if hasattr(self, "background_border_label"):
+            self.background_border_label.setText(
+                f"Граница: {int(state.border)}%"
+            )
+
+        if state.edit_mask is None and state.mask is None:
+            self._set_background_mask_edit(None)
+            self.photo_view.background_mask = None
+        else:
+            source_mask = (
+                state.edit_mask if state.edit_mask is not None else state.mask
+            )
+            self._set_background_mask_edit(source_mask)
+            self.photo_view.background_mask = (
+                None if state.mask is None else state.mask.copy()
+            )
+        self.photo_view.update()
+
+    def reset_processing_background(self):
+        """Сбрасывает фон в сессии и в элементах управления."""
+        self._background_sync_timer.stop()
+        self._background_sync_pending = None
+        self._background_stroke_dirty = False
+        session = self.processing_session
+        if session is not None:
+            session.state.background = BackgroundState()
+            session._adjust_before = None
+            self.sync_processing_background_ui()
+        else:
+            self._set_background_mask_edit(None)
+            self.photo_view.background_mask = None
+            self.photo_view.update()
+
     def choose_background_color(self):
         # Запускаем глобальную пипетку, которая позволяет выбрать
         # цвет не только в PhotoStudio, но и в любом месте экрана.
@@ -3802,6 +4375,20 @@ class PhotoStudio(QMainWindow):
             self.background_mask_edit is not None
             and self.background_source_pixmap is not None
         ):
+            if self.processing_session is not None:
+                self._notify_processing_background_changed("Цвет фона")
+                self.photo_view.background_mask = (
+                    self.background_feathered_mask.copy()
+                    if self.background_feathered_mask is not None
+                    else None
+                )
+                self.photo_view.update()
+                self.statusBar().showMessage(
+                    f"Цвет замены фона: "
+                    f"{self.background_replacement_color.name()}"
+                )
+                return
+
             result_pixmap = self.create_background_replacement_pixmap()
 
             if result_pixmap is not None:
@@ -3976,6 +4563,10 @@ class PhotoStudio(QMainWindow):
         self.photo_view.background_brush_enabled = enabled
 
         if enabled:
+            # Одновременно активна только одна кисть: фона или обработки.
+            self.photo_view.set_processing_brush(False)
+            if self.processing_panel is not None:
+                self.processing_panel.refresh_brush_buttons(None)
             self.photo_view.background_brush_type = brush_type
 
         # Одновременно активной может быть только одна кисть.
@@ -4269,6 +4860,13 @@ class PhotoStudio(QMainWindow):
         self.photo_view.background_mask = feathered_mask.copy()
         self.photo_view.update()
 
+        # В сессии обработки фон — отдельный слой конвейера: обновляем
+        # его состояние (история фиксируется при отпускании кнопки мыши).
+        if self.processing_session is not None:
+            self._background_stroke_dirty = True
+            self._notify_processing_background_changed(None)
+            return
+
         # Создаём результат с выбранным цветом нового фона.
         result_pixmap = self.create_background_replacement_pixmap()
 
@@ -4454,6 +5052,17 @@ class PhotoStudio(QMainWindow):
         # Передаём начальную маску в область фотографии.
         feathered_mask = self._get_background_feathered_mask()
         self.photo_view.background_mask = feathered_mask.copy()
+
+        # Сессия обработки применяет маску как слой фона, не изменяя
+        # исходный кадр; дополнительные коррекции накладываются поверх.
+        if self.processing_session is not None:
+            self._notify_processing_background_changed("Замена фона")
+            self.photo_view.update()
+            self.update_file_preview(self.current_pixmap)
+            self.statusBar().showMessage(
+                "Фон заменён. При необходимости уточните маску кистью."
+            )
+            return
 
         # Создаём фотографию с выбранным цветом нового фона.
         result_pixmap = self.create_background_replacement_pixmap()
@@ -5090,6 +5699,11 @@ class PhotoStudio(QMainWindow):
         view.composition_locked = True
         view.update()
 
+        # Создаём неразрушающую сессию обработки для зафиксированного кадра.
+        # Оригинал и база сессии остаются неизменными; все инструменты
+        # (фон, цвет, ретушь, пластика) работают поверх них.
+        self._create_processing_session()
+
         self.left_eye_button.setEnabled(False)
         self.right_eye_button.setEnabled(False)
         self.head_top_button.setEnabled(False)
@@ -5134,6 +5748,7 @@ class PhotoStudio(QMainWindow):
             self.update_file_preview(restored_pixmap)
 
         self.markup_state_before_lock = None
+        self._clear_processing_session()
         self.photo_document = None
         self.working_pixmap = None
         self.background_source_pixmap = None
@@ -6175,6 +6790,7 @@ class PhotoStudio(QMainWindow):
                 "Не удалось открыть выбранную фотографию."
             )
             return
+        self._clear_processing_session()
         self.photo_document = None
         self.current_photo_path = path
         self.current_pixmap = pixmap

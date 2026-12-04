@@ -96,6 +96,40 @@ class MarkupView(QWidget):
         # Связь с обработчиком маски в главном окне.
         self.background_brush_callback = None
 
+        # Кисти режима «Обработка»: ретушь и пластика.
+        # Типы: retouch_heal, retouch_clone, retouch_blur,
+        # liquify_push, liquify_pull, liquify_bloat, liquify_pinch,
+        # liquify_restore. Координаты колбэка — в пикселях изображения.
+        self.processing_brush_enabled = False
+        self.processing_brush_type = "retouch_heal"
+        self.processing_brush_size = 30
+        self.processing_brush_strength = 0.5
+        self.processing_brush_dragging = False
+        self.processing_brush_last_pos = None
+        self.processing_brush_callback = None
+        self.processing_brush_end_callback = None
+        # Источник клонирования (точка в пикселях изображения).
+        self.clone_source = None
+
+    def set_processing_brush(self, enabled, brush_type=None, size=None, strength=None):
+        """Включает/выключает кисть обработки и обновляет курсор."""
+        self.processing_brush_enabled = bool(enabled)
+        if brush_type is not None:
+            self.processing_brush_type = str(brush_type)
+        if size is not None:
+            self.processing_brush_size = max(1, int(size))
+        if strength is not None:
+            self.processing_brush_strength = min(1.0, max(0.0, float(strength)))
+        if not self.processing_brush_enabled:
+            self.processing_brush_dragging = False
+            self.processing_brush_last_pos = None
+        self.setCursor(
+            Qt.CursorShape.CrossCursor
+            if self.processing_brush_enabled
+            else Qt.CursorShape.ArrowCursor
+        )
+        self.update()
+
     def set_corner(
         self,
         enabled,
@@ -146,6 +180,10 @@ class MarkupView(QWidget):
         self.background_brush_dragging = False
         self.background_brush_last_pos = None
         self.background_mask = None
+        self.processing_brush_enabled = False
+        self.processing_brush_dragging = False
+        self.processing_brush_last_pos = None
+        self.clone_source = None
 
         # Сбрасываем метки предыдущей фотографии.
         self.left_eye = None
@@ -648,6 +686,44 @@ class MarkupView(QWidget):
                 brush_diameter / 2
             )
 
+        # Отображаем контур кисти обработки (ретушь/пластика).
+        if self.processing_brush_enabled:
+            scale_x = target.width() / self.pixmap.width()
+            scale_y = target.height() / self.pixmap.height()
+
+            brush_diameter = (
+                self.processing_brush_size
+                * (scale_x + scale_y)
+                / 2
+            )
+
+            cursor_pos = self.mapFromGlobal(
+                self.cursor().pos()
+            )
+
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(120, 220, 255), 1))
+            painter.drawEllipse(
+                cursor_pos,
+                brush_diameter / 2,
+                brush_diameter / 2
+            )
+
+            # Маркер источника клонирования.
+            if self.clone_source is not None:
+                source_x = target.x() + self.clone_source.x() * scale_x
+                source_y = target.y() + self.clone_source.y() * scale_y
+                painter.setPen(QPen(QColor(255, 220, 0), 2))
+                painter.drawEllipse(QPointF(source_x, source_y), 7, 7)
+                painter.drawLine(
+                    QPointF(source_x - 11, source_y),
+                    QPointF(source_x + 11, source_y),
+                )
+                painter.drawLine(
+                    QPointF(source_x, source_y - 11),
+                    QPointF(source_x, source_y + 11),
+                )
+
         if not self.markup_enabled or self.crop_rect.isEmpty():
             return
 
@@ -966,6 +1042,38 @@ class MarkupView(QWidget):
             self.update()
             return
 
+        # Кисти обработки (ретушь/пластика) левой кнопкой мыши.
+        # Проверяем до ограничений режима разметки: в режиме обработки
+        # композиция зафиксирована, но кисти должны работать.
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self.processing_brush_enabled
+            and not self.pixmap.isNull()
+            and self.image_rect.contains(event.position())
+        ):
+            pos = event.position()
+
+            scale_x = self.image_rect.width() / self.pixmap.width()
+            scale_y = self.image_rect.height() / self.pixmap.height()
+
+            image_x = (pos.x() - self.image_rect.x()) / scale_x
+            image_y = (pos.y() - self.image_rect.y()) / scale_y
+
+            self.processing_brush_dragging = True
+            self.processing_brush_last_pos = QPointF(image_x, image_y)
+
+            if self.processing_brush_callback is not None:
+                self.processing_brush_callback(
+                    None,
+                    self.processing_brush_last_pos,
+                    self.processing_brush_type,
+                    self.processing_brush_size,
+                    self.processing_brush_strength,
+                )
+
+            self.update()
+            return
+
         if (
             not self.markup_enabled
             or self.composition_locked
@@ -1173,6 +1281,42 @@ class MarkupView(QWidget):
                 )
 
             self.background_brush_last_pos = current_pos
+            self.update()
+            return
+
+        # Непрерывное рисование кистью обработки при движении мыши.
+        if (
+            self.processing_brush_enabled
+            and self.processing_brush_dragging
+            and not self.pixmap.isNull()
+        ):
+            brush_x = max(
+                self.image_rect.left(),
+                min(pos.x(), self.image_rect.right())
+            )
+            brush_y = max(
+                self.image_rect.top(),
+                min(pos.y(), self.image_rect.bottom())
+            )
+
+            scale_x = self.image_rect.width() / self.pixmap.width()
+            scale_y = self.image_rect.height() / self.pixmap.height()
+
+            image_x = (brush_x - self.image_rect.x()) / scale_x
+            image_y = (brush_y - self.image_rect.y()) / scale_y
+
+            current_pos = QPointF(image_x, image_y)
+
+            if self.processing_brush_callback is not None:
+                self.processing_brush_callback(
+                    self.processing_brush_last_pos,
+                    current_pos,
+                    self.processing_brush_type,
+                    self.processing_brush_size,
+                    self.processing_brush_strength,
+                )
+
+            self.processing_brush_last_pos = current_pos
             self.update()
             return
 
@@ -1443,9 +1587,22 @@ class MarkupView(QWidget):
         # Завершение всех действий, выполняемых левой кнопкой мыши.
         if event.button() == Qt.MouseButton.LeftButton:
             self.dragging = False
+            stroke_finished = (
+                self.background_brush_dragging
+                or self.processing_brush_dragging
+            )
             # Завершаем ручную коррекцию маски.
             self.background_brush_dragging = False
             self.background_brush_last_pos = None
+            # Завершаем мазок кисти обработки (главное окно фиксирует
+            # операцию в истории и перерисовывает в полном разрешении).
+            if self.processing_brush_dragging:
+                self.processing_brush_dragging = False
+                self.processing_brush_last_pos = None
+            # Единая точка завершения мазка: кисть фона тоже фиксируется
+            # в истории обработки одним шагом.
+            if stroke_finished and self.processing_brush_end_callback is not None:
+                self.processing_brush_end_callback()
             self.dragging_eye = None
             self.dragging_magnifier = False
 
