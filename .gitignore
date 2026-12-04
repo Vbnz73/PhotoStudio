@@ -39,5 +39,12 @@ Output/
 exports/
 Exports/
 
+# Каталог одежды — runtime-данные пользователя (исходные PNG/миниатюры/index).
+# В песочнице default-путь ~/PhotoStudio/clothing совпадает с корнем репозитория.
+clothing/
+
 # Исходные архивы старых форматов, не требуемые текущей версии
 FormatsRU2.data
+
+# Бинарный модуль OpenCV для Python 3.12
+!build_tools/*.pyd

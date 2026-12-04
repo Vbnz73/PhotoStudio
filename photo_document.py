@@ -5,8 +5,10 @@ from typing import Any, Dict, Iterable, Optional
 import uuid
 
 import numpy as np
-from PySide6.QtCore import QRectF, QSize, Qt
+from PySide6.QtCore import QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QImage, QPainter
+
+from layer_recipe import RECIPE_KEY, apply_recipe, recipe_fingerprint
 
 
 class PhotoLayer:
@@ -91,6 +93,19 @@ class PhotoLayer:
     def set_mask(self, mask: QImage) -> None:
         self._mask = self._make_mask(mask)
 
+    def set_mask_region(self, rect: QRect, pixels: np.ndarray) -> None:
+        """Replace a grayscale patch without copying the full-resolution mask."""
+        rect = QRect(rect)
+        bounds = QRect(0, 0, self._mask.width(), self._mask.height())
+        values = np.asarray(pixels)
+        if (rect.isEmpty() or not bounds.contains(rect) or values.dtype != np.uint8
+                or values.shape != (rect.height(), rect.width())):
+            raise ValueError("Mask patch must be uint8 and fully inside the layer")
+        rows = np.frombuffer(self._mask.bits(), dtype=np.uint8,
+                             count=self._mask.sizeInBytes()).reshape(
+                                 self._mask.height(), self._mask.bytesPerLine())
+        rows[rect.y():rect.y() + rect.height(), rect.x():rect.x() + rect.width()] = values
+
     def copy(self, layer_id: Optional[str] = None) -> "PhotoLayer":
         return PhotoLayer(
             image=self._image.copy(), name=self._name,
@@ -101,7 +116,29 @@ class PhotoLayer:
 
 
 class PhotoDocument:
-    """One photo's immutable source, canvas geometry and ordered layer stack."""
+    """One photo's immutable source, canvas geometry and ordered layer stack.
+
+    Идентичность и ревизия (шаг 2.2):
+      * document_id уникален для каждого экземпляра и неизменяем;
+      * revision начинается с 0 и монотонно растёт на 1 при каждом успешном
+        изменении содержимого через методы документа (add_layer, remove_layer,
+        replace_layer_image, replace_layer_mask, replace_layer_mask_region,
+        set_layer_visible, set_layer_opacity, set_layer_name, move_layer);
+      * чтения, рендеринг, copy() и flatten() ревизию не увеличивают;
+      * copy() создаёт новый экземпляр с собственным document_id и revision = 0
+        и фиксирует происхождение по значениям на момент копирования:
+        source_document_id/source_revision — непосредственный родитель,
+        origin_document_id — первоначальный корень цепочки.
+
+    Ограничение этапа: все изменения содержимого должны выполняться через
+    методы PhotoDocument. Прямая мутация слоя, полученного через get_layer(),
+    не допускается, поскольку обходит механизм ревизий и не отслеживается.
+
+    Атомарность copy() опирается на однопоточную дисциплину (все мутации и
+    копирование — в GUI-потоке, фоновые задачи не меняют живой документ).
+    Проверка ревизии до/после копирования — лишь дополнительный контроль
+    реентерабельности, а не универсальная защита от конкурентных изменений.
+    """
 
     def __init__(self, original_image: QImage, canvas_size: Optional[QSize] = None,
                  layers: Optional[Iterable[PhotoLayer]] = None,
@@ -122,10 +159,18 @@ class PhotoDocument:
         self._composition_rect = QRectF(composition_rect or QRectF())
         self._source_path = str(source_path) if source_path is not None else None
         self._metadata = deepcopy(metadata or {})
+        self._document_id = str(uuid.uuid4())
+        self._source_document_id = None
+        self._source_revision = None
+        self._origin_document_id = None
+        self._revision = 0
         self._layers = []
         self._layer_by_id = {}
         for layer in input_layers:
             self.add_layer(layer)
+        # Конструирование — создание документа, а не редактирование:
+        # начальные слои не считаются изменениями содержимого.
+        self._revision = 0
 
     @classmethod
     def from_working_copy(cls, original_image: QImage, working_image: QImage,
@@ -166,10 +211,36 @@ class PhotoDocument:
         return deepcopy(self._metadata)
 
     @property
+    def document_id(self) -> str:
+        return self._document_id
+
+    @property
+    def revision(self) -> int:
+        return self._revision
+
+    @property
+    def source_document_id(self) -> Optional[str]:
+        return self._source_document_id
+
+    @property
+    def source_revision(self) -> Optional[int]:
+        return self._source_revision
+
+    @property
+    def origin_document_id(self) -> Optional[str]:
+        return self._origin_document_id
+
+    @property
     def layers(self):
         return tuple(self._layers)
 
     def get_layer(self, layer_id: str) -> PhotoLayer:
+        """Return the stored layer for reading.
+
+        Прямая мутация возвращённого слоя обходит ревизию документа и на
+        шаге 2.2 не допускается; изменения содержимого выполняются только
+        через методы PhotoDocument.
+        """
         try:
             return self._layer_by_id[str(layer_id)]
         except KeyError as error:
@@ -185,22 +256,134 @@ class PhotoDocument:
         stored = layer.copy()
         self._layers.append(stored)
         self._layer_by_id[stored.layer_id] = stored
+        self._revision += 1
         return stored
 
     def remove_layer(self, layer_id: str) -> PhotoLayer:
         layer = self.get_layer(layer_id)
         self._layers.remove(layer)
         del self._layer_by_id[layer.layer_id]
+        self._revision += 1
         return layer
 
     def replace_layer_image(self, layer_id: str, image: QImage) -> None:
-        self.get_layer(layer_id).set_image(image)
+        layer = self.get_layer(layer_id)
+        previous = layer._image
+        layer.set_image(image)
+        # Content-guard: ревизия растёт только при реальной смене содержимого.
+        if layer._image != previous:
+            self._revision += 1
 
     def replace_layer_mask(self, layer_id: str, mask: QImage) -> None:
-        self.get_layer(layer_id).set_mask(mask)
+        layer = self.get_layer(layer_id)
+        previous = layer._mask
+        layer.set_mask(mask)
+        # Сравнение после делегирования учитывает конвертацию в Grayscale8.
+        if layer._mask != previous:
+            self._revision += 1
+
+    def replace_layer_mask_region(self, layer_id: str, rect: QRect, pixels: np.ndarray) -> None:
+        layer = self.get_layer(layer_id)
+        # Патч пишется на месте, поэтому до записи снимается малая копия
+        # области (O(патча)); при отказе валидации инкремент не выполняется.
+        previous = layer._mask.copy(rect)
+        layer.set_mask_region(rect, pixels)
+        if layer._mask.copy(rect) != previous:
+            self._revision += 1
+
+    def set_layer_visible(self, layer_id: str, visible: bool) -> None:
+        """Отслеживаемое переключение видимости слоя (шаг 2.3).
+
+        Делегирует существующему сеттеру PhotoLayer.visible; ревизия растёт
+        только при фактическом изменении значения.
+        """
+        layer = self.get_layer(layer_id)
+        previous = layer.visible
+        layer.visible = visible
+        if layer.visible != previous:
+            self._revision += 1
+
+    def set_layer_opacity(self, layer_id: str, opacity: float) -> None:
+        """Отслеживаемая установка непрозрачности слоя (шаг 2.3).
+
+        Делегирует существующему сеттеру PhotoLayer.opacity (клэмпинг [0,1]);
+        ревизия растёт только при фактическом изменении клэмпнутого значения.
+        """
+        layer = self.get_layer(layer_id)
+        previous = layer.opacity
+        layer.opacity = opacity
+        if layer.opacity != previous:
+            self._revision += 1
+
+    def set_layer_name(self, layer_id: str, name: str) -> None:
+        """Отслеживаемое переименование слоя (шаг 2.4).
+
+        Делегирует существующему сеттеру PhotoLayer.name (str(value));
+        ревизия растёт только при фактическом изменении имени. Имя не
+        влияет на результат CompositeRenderer, но входит в состояние
+        документа, сохраняемое copy().
+        """
+        layer = self.get_layer(layer_id)
+        previous = layer.name
+        layer.name = name
+        if layer.name != previous:
+            self._revision += 1
+
+    def move_layer(self, layer_id: str, new_index: int) -> None:
+        """Отслеживаемое изменение позиции слоя в стеке (шаг 2.4).
+
+        new_index — абсолютная целевая позиция в итоговом стеке.
+        Валидация выполняется до мутации: неизвестный layer_id даёт
+        KeyError, нецелый индекс — TypeError, индекс вне диапазона —
+        IndexError; при ошибке порядок и ревизия не меняются.
+        Перемещение на текущую позицию ревизию не увеличивает.
+        """
+        layer = self.get_layer(layer_id)
+        if not isinstance(new_index, int):
+            raise TypeError("new_index must be an integer")
+        if not 0 <= new_index < len(self._layers):
+            raise IndexError(f"Layer index out of range: {new_index}")
+        old_index = next(
+            position for position, item in enumerate(self._layers)
+            if item.layer_id == layer.layer_id
+        )
+        if new_index == old_index:
+            return
+        self._layers.pop(old_index)
+        self._layers.insert(new_index, layer)
+        self._revision += 1
+
+    def update_layer_metadata(self, layer_id: str, patch: Dict[str, Any]) -> None:
+        """Отслеживаемое обновление metadata слоя (рецепты обработки, этап Э1).
+
+        patch сливается с существующей metadata на верхнем уровне: ключи
+        заменяются целиком, вложенные структуры копируются (deepcopy).
+        Ревизия растёт только при фактическом изменении содержимого
+        (content-guard сравнением до/после). Базовое изображение и маска
+        слоя не затрагиваются. metadata сохраняется при copy() и входит в
+        состояние документа, пригодное для будущей сериализации .psphoto.
+
+        Это единственный контролируемый путь изменения metadata; прямая
+        мутация слоя через get_layer() по-прежнему не допускается.
+        """
+        layer = self.get_layer(layer_id)
+        if not isinstance(patch, dict):
+            raise TypeError("patch must be a dict")
+        previous = layer._metadata
+        merged = deepcopy(previous)
+        merged.update(deepcopy(patch))
+        if merged != previous:
+            layer._metadata = merged
+            self._revision += 1
 
     def copy(self) -> "PhotoDocument":
-        return PhotoDocument(
+        # Атомарность обеспечивается однопоточной дисциплиной: все мутации
+        # и copy() выполняются в GUI-потоке. Проверка ниже — дополнительный
+        # контроль реентерабельности (например, пользовательский __deepcopy__
+        # в метаданных), а не защита от конкурентных изменений и не блокировка.
+        # Прямую мутацию слоя через get_layer() она не обнаруживает.
+        revision = self._revision
+        clone = PhotoDocument(
             original_image=self._original_image.copy(),
             canvas_size=self._canvas_size,
             layers=[layer.copy() for layer in self._layers],
@@ -208,10 +391,86 @@ class PhotoDocument:
             source_path=self._source_path,
             metadata=self._metadata,
         )
+        if self._revision != revision:
+            raise RuntimeError("Документ изменён во время копирования")
+        clone._source_document_id = self._document_id
+        clone._source_revision = revision
+        clone._origin_document_id = (
+            self._origin_document_id if self._origin_document_id is not None
+            else self._document_id
+        )
+        return clone
+
+    def flatten(self) -> "PhotoDocument":
+        """Неизменяющее сведение слоёв в производный документ (шаг 2.5).
+
+        Возвращает новый независимый однослойный документ, содержащий
+        сведённое изображение исходной композиции. Исходный документ не
+        изменяется, его слои и ревизия сохраняются; исходную композицию
+        можно продолжать редактировать штатными методами.
+
+        Происхождение фиксируется как в copy(): source_document_id/
+        source_revision — непосредственный родитель и его ревизия на
+        момент начала сведения, origin_document_id — корень цепочки.
+
+        Контроль реентерабельности — как в copy(): снимок ревизии до
+        операции и проверка перед возвратом. Это не универсальная
+        потокобезопасность; однопоточная дисциплина проекта сохраняется.
+        """
+        revision = self._revision
+        if not self._layers:
+            raise ValueError("Cannot flatten a document without layers")
+        composite = CompositeRenderer().render(self)
+        clone = PhotoDocument(
+            original_image=composite,
+            canvas_size=self._canvas_size,
+            layers=[PhotoLayer(composite, name="Сведённое изображение")],
+            composition_rect=self._composition_rect,
+            source_path=self._source_path,
+            metadata=self._metadata,
+        )
+        if self._revision != revision:
+            raise RuntimeError("Документ изменён во время сведения")
+        clone._source_document_id = self._document_id
+        clone._source_revision = revision
+        clone._origin_document_id = (
+            self._origin_document_id if self._origin_document_id is not None
+            else self._document_id
+        )
+        return clone
 
 
 class CompositeRenderer:
-    """Alpha-composite visible layers and masks into a new QImage."""
+    """Alpha-composite visible layers and masks into a new QImage.
+
+    Этап Э1: единое применение рецептов обработки (геометрия, пластика,
+    ретушь, проявка) к слоям при рендеринге. Рецепт принадлежит документу
+    (metadata слоя) и применяется одинаково для предпросмотра, экспорта,
+    печати и flatten. Слой без рецепта рендерится точно как раньше.
+
+    Кэш хранит по одному обработанному (recipe + маска) изображению на слой;
+    изменение рецепта одного слоя не пересчитывает остальные слои.
+    """
+
+    def __init__(self):
+        # layer_id -> (key, masked_rgba_image); key выявляет изменения базы,
+        # рецепта и маски. Одна запись на слой ограничивает память.
+        self._layer_cache = {}
+
+    def _processed_layer(self, layer: PhotoLayer) -> QImage:
+        recipe = layer._metadata.get(RECIPE_KEY)
+        key = (
+            layer._image.cacheKey(),
+            recipe_fingerprint(recipe),
+            layer._mask.cacheKey(),
+        )
+        entry = self._layer_cache.get(layer.layer_id)
+        if entry is not None and entry[0] == key:
+            return entry[1]
+        processed = apply_recipe(layer._image, recipe) if recipe else layer._image
+        masked = self._masked_image(processed, layer._mask)
+        self._layer_cache[layer.layer_id] = (key, masked)
+        return masked
 
     @staticmethod
     def _masked_image(image: QImage, mask: QImage) -> QImage:
@@ -233,6 +492,30 @@ class CompositeRenderer:
             QImage.Format.Format_RGBA8888,
         ).copy()
 
+    def render_region(self, document: PhotoDocument, rect: QRect) -> QImage:
+        """Render an unscaled canvas rectangle using exactly the normal layer path."""
+        if not isinstance(document, PhotoDocument):
+            raise TypeError("document must be a PhotoDocument")
+        bounds = QRect(0, 0, document.canvas_size.width(), document.canvas_size.height())
+        rect = QRect(rect).intersected(bounds)
+        if rect.isEmpty():
+            return QImage()
+        result = QImage(rect.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        result.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(result)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        try:
+            for layer in document.layers:
+                if not layer.visible or layer.opacity <= 0:
+                    continue
+                image = self._processed_layer(layer).copy(rect)
+                image = image.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+                painter.setOpacity(layer.opacity)
+                painter.drawImage(0, 0, image)
+        finally:
+            painter.end()
+        return result.copy()
+
     def render(self, document: PhotoDocument,
                output_size: Optional[QSize] = None) -> QImage:
         if not isinstance(document, PhotoDocument):
@@ -250,7 +533,7 @@ class CompositeRenderer:
             for layer in document.layers:
                 if not layer.visible or layer.opacity <= 0:
                     continue
-                image = self._masked_image(layer._image, layer._mask)
+                image = self._processed_layer(layer)
                 image = image.convertToFormat(
                     QImage.Format.Format_ARGB32_Premultiplied
                 )

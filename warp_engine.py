@@ -1,0 +1,128 @@
+"""Движок пластики слоя (cv2-free, numpy bilinear interpolation).
+
+Этап Э1/Э4. Локальная деформация изображения переносом пикселей вдоль
+направления движения кисти с плавным затуханием по радиусу. Рецепт хранит
+последовательность штрихов и области защиты; результат всегда пересчитывается
+от базового изображения повторным воспроизведением всех штрихов (не накопление
+поверх уже деформированного).
+
+Свойства:
+  * identity (нет штрихов) -> точное совпадение с исходником;
+  * локальность: вне радиуса воздействия пиксели не меняются;
+  * защита: области защиты обнуляют смещение;
+  * альфа-канал переносится вместе с цветом (прозрачность сохраняется).
+"""
+
+from typing import Dict, List, Optional
+
+import numpy as np
+from PySide6.QtGui import QImage
+
+from develop_engine import qimage_to_rgba, rgba_to_qimage
+
+
+def empty_warp() -> Dict[str, List]:
+    return {"strokes": [], "protection": []}
+
+
+def is_neutral_warp(recipe: Optional[Dict]) -> bool:
+    if not recipe:
+        return True
+    return not recipe.get("strokes")
+
+
+def _segment_distance(xx, yy, x0, y0, x1, y1):
+    """Расстояние от точек сетки до отрезка (x0,y0)-(x1,y1)."""
+    vx, vy = x1 - x0, y1 - y0
+    length_sq = vx * vx + vy * vy
+    if length_sq <= 1e-9:
+        return np.sqrt((xx - x0) ** 2 + (yy - y0) ** 2), 0.0, 0.0
+    t = ((xx - x0) * vx + (yy - y0) * vy) / length_sq
+    t = np.clip(t, 0.0, 1.0)
+    proj_x = x0 + t * vx
+    proj_y = y0 + t * vy
+    dist = np.sqrt((xx - proj_x) ** 2 + (yy - proj_y) ** 2)
+    norm = np.sqrt(length_sq)
+    return dist, vx / norm, vy / norm
+
+
+def _bilinear_sample(src, mx, my):
+    """Bilinear-выборка из src (H×W×4) по координатам mx,my с краевым clamp."""
+    height, width = src.shape[:2]
+    x0 = np.floor(mx).astype(np.int64)
+    y0 = np.floor(my).astype(np.int64)
+    x1 = np.clip(x0 + 1, 0, width - 1)
+    y1 = np.clip(y0 + 1, 0, height - 1)
+    x0 = np.clip(x0, 0, width - 1)
+    y0 = np.clip(y0, 0, height - 1)
+    fx = (mx - x0)[..., None]
+    fy = (my - y0)[..., None]
+    top = src[y0, x0] * (1.0 - fx) + src[y0, x1] * fx
+    bottom = src[y1, x0] * (1.0 - fx) + src[y1, x1] * fx
+    return top * (1.0 - fy) + bottom * fy
+
+
+class WarpEngine:
+    """Локальная деформация слоя воспроизведением рецепта от базового изображения."""
+
+    @staticmethod
+    def apply(image: QImage, recipe: Optional[Dict]) -> QImage:
+        if is_neutral_warp(recipe):
+            return image
+        strokes = recipe.get("strokes", [])
+        protection = recipe.get("protection", [])
+        pixels = qimage_to_rgba(image)
+        height, width = pixels.shape[:2]
+        yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+        disp_x = np.zeros((height, width), dtype=np.float32)
+        disp_y = np.zeros((height, width), dtype=np.float32)
+
+        for stroke in strokes:
+            x0 = float(stroke["x0"])
+            y0 = float(stroke["y0"])
+            x1 = float(stroke["x1"])
+            y1 = float(stroke["y1"])
+            radius = max(1.0, float(stroke.get("radius", 40.0)))
+            strength = float(stroke.get("strength", 20.0))
+            # Ограничиваем работу bounding box'ом штриха (локальность + скорость).
+            min_x = max(0, int(np.floor(min(x0, x1) - radius)))
+            max_x = min(width, int(np.ceil(max(x0, x1) + radius)) + 1)
+            min_y = max(0, int(np.floor(min(y0, y1) - radius)))
+            max_y = min(height, int(np.ceil(max(y0, y1) + radius)) + 1)
+            if max_x <= min_x or max_y <= min_y:
+                continue
+            sub_xx = xx[min_y:max_y, min_x:max_x]
+            sub_yy = yy[min_y:max_y, min_x:max_x]
+            dist, ux, uy = _segment_distance(sub_xx, sub_yy, x0, y0, x1, y1)
+            falloff = np.clip(1.0 - dist / radius, 0.0, 1.0) ** 2
+            amount = strength * falloff
+            disp_x[min_y:max_y, min_x:max_x] += ux * amount
+            disp_y[min_y:max_y, min_x:max_x] += uy * amount
+
+        # Области защиты: смещение обнуляется внутри защищённых кругов.
+        for area in protection:
+            cx = float(area["x"])
+            cy = float(area["y"])
+            radius = max(1.0, float(area.get("radius", 40.0)))
+            min_x = max(0, int(np.floor(cx - radius)))
+            max_x = min(width, int(np.ceil(cx + radius)) + 1)
+            min_y = max(0, int(np.floor(cy - radius)))
+            max_y = min(height, int(np.ceil(cy + radius)) + 1)
+            if max_x <= min_x or max_y <= min_y:
+                continue
+            sub_xx = xx[min_y:max_y, min_x:max_x]
+            sub_yy = yy[min_y:max_y, min_x:max_x]
+            inside = (sub_xx - cx) ** 2 + (sub_yy - cy) ** 2 <= radius * radius
+            disp_x[min_y:max_y, min_x:max_x][inside] = 0.0
+            disp_y[min_y:max_y, min_x:max_x][inside] = 0.0
+
+        # Инверсная выборка: чтобы сдвинуть содержимое в направлении (ux,uy),
+        # берём пиксели из (x - disp_x, y - disp_y).
+        mx = xx - disp_x
+        my = yy - disp_y
+        sampled = _bilinear_sample(pixels.astype(np.float32), mx, my)
+        out = np.clip(np.rint(sampled), 0, 255).astype(np.uint8)
+        # Пиксели с нулевым смещением остаются точно исходными.
+        zero = (disp_x == 0.0) & (disp_y == 0.0)
+        out[zero] = pixels[zero]
+        return rgba_to_qimage(out)
