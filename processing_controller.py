@@ -1,19 +1,19 @@
-"""Контроллер обработки: сессии проявки, пластики, ретуши, геометрии (Э3/Э4).
+"""Контроллер обработки: слои, геометрия, сессии проявки, пластики и ретуши.
 
-ProcessingController хранит ВРЕМЕННЫЕ значения предпросмотра, активный
-раздел/инструмент/целевой слой и состояние интерфейса. Подтверждённые рецепты
-принадлежат документу: после «Принять» рецепт записывается в metadata слоя
-через PhotoDocument.update_layer_metadata. Контроллер не является единственным
-хранилищем данных восстановления — всё необходимое для рендеринга и будущего
-.psphto находится в документе (база + рецепт).
+Положение, масштаб, поворот (geometry), видимость и непрозрачность каждого слоя
+хранятся непосредственно в состоянии PhotoDocument (не только во временном
+отображении), поэтому они сохраняются независимо от:
+  - переключения между пятью разделами;
+  - скрытия и повторного показа слоя;
+  - изменения параметров проявки, пластики, ретуши;
+  - принятия или отмены предварительного просмотра проявки;
+  - изменения цвета или параметров фона и пересборки композиции.
 
-Предпросмотр неразрушающий: работает над копией документа (preview), живой
-документ не мутирует до «Принять». «Отменить» отбрасывает незавершённые
-правки. Повторное изменение пересчитывается от базового изображения слоя.
-
-Совместимость: проявка/пластика/ретушь доступны для фотографии и одежды;
-защищённые служебные слои недоступны; фон — только для фон-инструментов.
-Авто-переключение цели и молчаливая смена инструмента не выполняются.
+Сессия предварительного просмотра (_pending) хранит только неподтверждённые
+параметры обработки (develop, warp, retouch). «Принять» фиксирует их в
+metadata слоёв документа (базовое изображение неизменно); «Отменить»
+отбрасывает только неподтверждённый предпросмотр обработки, не затрагивая
+геометрию слоёв, видимость, маски и настройки фона.
 
 Модуль cv2-free (PySide6 + numpy через движки), тестируется headless.
 """
@@ -24,9 +24,10 @@ from typing import Dict, List, Optional
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QImage
 
-from photo_document import CompositeRenderer, PhotoDocument
-from layer_recipe import RECIPE_KEY, default_recipe, neutral_geometry
 from develop_engine import neutral_develop
+from layer_interaction import hit_test_layer
+from layer_recipe import RECIPE_KEY, default_recipe, neutral_geometry
+from photo_document import CompositeRenderer, PhotoDocument, PhotoLayer
 from warp_engine import empty_warp
 
 SECTIONS = ("develop", "background", "retouch", "warp", "clothing")
@@ -44,7 +45,7 @@ def is_protected(layer) -> bool:
 
 
 class ProcessingController(QObject):
-    """Управляет сессиями обработки и неразрушающим предпросмотром."""
+    """Управляет единым выбором слоя, его геометрией и сессиями обработки."""
 
     preview_changed = Signal(QImage)
     state_changed = Signal()
@@ -55,6 +56,7 @@ class ProcessingController(QObject):
         self._document: Optional[PhotoDocument] = None
         self._renderer = CompositeRenderer()
         self._preview: Optional[PhotoDocument] = None
+        self._preview_doc_key = None
         self._pending: Dict[str, Dict] = {}
         self._active_layer: Optional[str] = None
         self._active_section: str = "develop"
@@ -65,7 +67,9 @@ class ProcessingController(QObject):
     def set_document(self, document: Optional[PhotoDocument]) -> None:
         self._document = document
         self._pending = {}
+        self._preview_doc_key = None
         self._before_after = False
+        self._active_tool = None
         self._active_layer = self._default_layer()
         self._rebuild_preview()
         self.state_changed.emit()
@@ -74,26 +78,61 @@ class ProcessingController(QObject):
     def document(self) -> Optional[PhotoDocument]:
         return self._document
 
-    def refresh(self) -> None:
-        """Пересобрать предпросмотр после внешних изменений документа."""
+    def renderer(self) -> CompositeRenderer:
+        return self._renderer
+
+    def current_source_document(self) -> Optional[PhotoDocument]:
+        if self._document is None:
+            return None
+        if self._before_after or not self._pending:
+            return self._document
+        if self._preview is None:
+            self._rebuild_preview()
+        return self._preview
+
+    def current_render(self) -> QImage:
+        source = self.current_source_document()
+        if source is None:
+            return QImage()
+        return self._renderer.render(source)
+
+    def sync_from_document(self, *, emit_preview: bool = True) -> None:
+        """Синхронизировать контроллер после внешних изменений PhotoDocument
+        (удаление фона, цвет фона, маска кисти, импорт/удаление слоёв)
+        без сброса выбранного слоя, геометрии и активного предпросмотра."""
         if self._document is None:
             return
-        if self._active_layer is not None:
-            ids = [layer.layer_id for layer in self._document.layers]
-            if self._active_layer not in ids:
-                self._active_layer = self._default_layer()
+        valid_ids = {layer.layer_id for layer in self._document.layers}
+        for lid in list(self._pending.keys()):
+            if lid not in valid_ids:
+                del self._pending[lid]
+            else:
+                self._pending[lid]["geometry"] = self._committed_geometry(lid)
+        if self._active_layer is not None and self._active_layer not in valid_ids:
+            self._active_layer = self._default_layer()
+        elif self._active_layer is None:
+            self._active_layer = self._default_layer()
+        self._preview_doc_key = None
         self._rebuild_preview()
         self.state_changed.emit()
-        self._emit_preview()
+        if emit_preview:
+            self._emit_preview()
+
+    def refresh(self) -> None:
+        """Пересобрать предпросмотр после внешних изменений документа."""
+        self.sync_from_document(emit_preview=True)
 
     def _default_layer(self) -> Optional[str]:
         if self._document is None:
             return None
         for layer in self._document.layers:
-            if layer.layer_id == "working-image":
+            if layer.layer_id == "working-image" and not is_protected(layer):
                 return layer.layer_id
         for layer in self._document.layers:
             if not is_protected(layer) and layer_role(layer) != BACKGROUND_ROLE:
+                return layer.layer_id
+        for layer in self._document.layers:
+            if not is_protected(layer):
                 return layer.layer_id
         return None
 
@@ -116,6 +155,8 @@ class ProcessingController(QObject):
     def set_active_section(self, section: str) -> None:
         if section not in SECTIONS:
             raise ValueError(f"Неизвестный раздел: {section}")
+        if self._active_section != section:
+            self._active_tool = None
         self._active_section = section
         self.state_changed.emit()
 
@@ -126,7 +167,14 @@ class ProcessingController(QObject):
         self._active_tool = tool
         self.state_changed.emit()
 
-    def compatible_layers(self, section: Optional[str] = None) -> List:
+    def selectable_layers(self) -> List[PhotoLayer]:
+        """Единый список пользовательских слоёв документа для всех 5 разделов."""
+        if self._document is None:
+            return []
+        return [layer for layer in self._document.layers if not is_protected(layer)]
+
+    def compatible_layers(self, section: Optional[str] = None) -> List[PhotoLayer]:
+        """Слои, совместимые со специализированными операциями указанного раздела."""
         section = section or self._active_section
         if self._document is None:
             return []
@@ -146,19 +194,112 @@ class ProcessingController(QObject):
                     result.append(layer)
         return result
 
-    # ---- рецепты ---------------------------------------------------------
+    # ---- автоматический выбор слоя мышью (hit-test) ---------------------
+    def hit_test(
+        self, doc_x: float, doc_y: float, alpha_threshold: int = 5
+    ) -> Optional[str]:
+        """Определить самый верхний видимый слой с непрозрачным пикселем в точке."""
+        source = self.current_source_document()
+        if source is None:
+            return None
+        return hit_test_layer(
+            source, doc_x, doc_y,
+            renderer=self._renderer,
+            alpha_threshold=alpha_threshold,
+        )
+
+    def select_layer_at(
+        self, doc_x: float, doc_y: float, alpha_threshold: int = 5
+    ) -> Optional[str]:
+        """Выбрать слой по координатам щелчка на холсте."""
+        hit_id = self.hit_test(doc_x, doc_y, alpha_threshold=alpha_threshold)
+        if hit_id is not None and hit_id != self._active_layer:
+            self.set_active_layer(hit_id)
+        return hit_id
+
+    # ---- видимость и непрозрачность слоёв -------------------------------
+    def set_layer_visible(self, layer_id: str, visible: bool) -> None:
+        if self._document is None:
+            return
+        layer = self._document.get_layer(layer_id)
+        if is_protected(layer):
+            raise ValueError("Защищённый слой нельзя редактировать")
+        self._document.set_layer_visible(layer_id, bool(visible))
+        if self._preview is not None and self._preview is not self._document:
+            self._preview.set_layer_visible(layer_id, bool(visible))
+            self._preview_doc_key = (self._document.document_id, self._document.revision)
+        else:
+            self._rebuild_preview()
+        self._emit_preview()
+        self.committed.emit()
+        self.state_changed.emit()
+
+    def set_layer_opacity(self, layer_id: str, opacity: float) -> None:
+        if self._document is None:
+            return
+        layer = self._document.get_layer(layer_id)
+        if is_protected(layer):
+            raise ValueError("Защищённый слой нельзя редактировать")
+        self._document.set_layer_opacity(layer_id, float(opacity))
+        if self._preview is not None and self._preview is not self._document:
+            self._preview.set_layer_opacity(layer_id, float(opacity))
+            self._preview_doc_key = (self._document.document_id, self._document.revision)
+        else:
+            self._rebuild_preview()
+        self._emit_preview()
+        self.committed.emit()
+        self.state_changed.emit()
+
+    # ---- рецепты и предпросмотр -----------------------------------------
+    def _committed_recipe_or_default(self, layer_id: str) -> Dict:
+        current = self._document.get_layer(layer_id).metadata.get(RECIPE_KEY)
+        if current:
+            recipe = deepcopy(current)
+            recipe.setdefault("geometry", neutral_geometry())
+            recipe.setdefault("develop", neutral_develop())
+            recipe.setdefault("warp", empty_warp())
+            recipe.setdefault("retouch", {"strokes": []})
+            return recipe
+        return default_recipe()
+
+    def _committed_geometry(self, layer_id: str) -> Dict[str, float]:
+        current = self._document.get_layer(layer_id).metadata.get(RECIPE_KEY)
+        geom = neutral_geometry()
+        if current and isinstance(current.get("geometry"), dict):
+            for k in ("dx", "dy", "scale", "rotation"):
+                if k in current["geometry"]:
+                    geom[k] = float(current["geometry"][k])
+        return geom
+
+    def layer_geometry(self, layer_id: Optional[str] = None) -> Dict[str, float]:
+        target = layer_id or self._active_layer
+        if self._document is None or target is None:
+            return neutral_geometry()
+        return self._committed_geometry(target)
+
+    def _can_apply_image_processing(self, layer_id: Optional[str]) -> bool:
+        if self._document is None or layer_id is None:
+            return False
+        layer = self._document.get_layer(layer_id)
+        if is_protected(layer):
+            return False
+        return layer_role(layer) != BACKGROUND_ROLE
+
     def _ensure_pending(self, layer_id: str) -> Dict:
         if layer_id not in self._pending:
-            current = self._document.get_layer(layer_id).metadata.get(RECIPE_KEY)
-            self._pending[layer_id] = deepcopy(current) if current else default_recipe()
+            self._pending[layer_id] = self._committed_recipe_or_default(layer_id)
+        else:
+            self._pending[layer_id]["geometry"] = self._committed_geometry(layer_id)
         return self._pending[layer_id]
 
     def pending_recipe(self, layer_id: Optional[str] = None) -> Optional[Dict]:
         layer_id = layer_id or self._active_layer
-        if layer_id is None:
+        if self._document is None or layer_id is None:
             return None
         if layer_id in self._pending:
-            return deepcopy(self._pending[layer_id])
+            result = deepcopy(self._pending[layer_id])
+            result["geometry"] = self._committed_geometry(layer_id)
+            return result
         current = self._document.get_layer(layer_id).metadata.get(RECIPE_KEY)
         return deepcopy(current) if current else default_recipe()
 
@@ -170,15 +311,29 @@ class ProcessingController(QObject):
     def _rebuild_preview(self) -> None:
         if self._document is None:
             self._preview = None
+            self._preview_doc_key = None
             return
-        self._preview = self._document.copy()
+        if not self._pending:
+            self._preview = self._document
+            self._preview_doc_key = None
+            return
+        doc_key = (self._document.document_id, self._document.revision)
+        if (
+            self._preview is None
+            or self._preview is self._document
+            or self._preview_doc_key != doc_key
+        ):
+            self._preview = self._document.copy()
+            self._preview_doc_key = doc_key
         for layer_id, recipe in self._pending.items():
-            self._preview.update_layer_metadata(layer_id, {RECIPE_KEY: recipe})
+            effective = deepcopy(recipe)
+            effective["geometry"] = self._committed_geometry(layer_id)
+            self._preview.update_layer_metadata(layer_id, {RECIPE_KEY: effective})
 
     def _emit_preview(self) -> None:
         if self._document is None:
             return
-        source = self._document if self._before_after else self._preview
+        source = self.current_source_document()
         if source is None:
             return
         self.preview_changed.emit(self._renderer.render(source))
@@ -190,7 +345,7 @@ class ProcessingController(QObject):
 
     # ---- проявка (Э3) ----------------------------------------------------
     def set_develop_param(self, name: str, value: int) -> None:
-        if self._active_layer is None:
+        if not self._can_apply_image_processing(self._active_layer):
             return
         recipe = self._ensure_pending(self._active_layer)
         develop = recipe.setdefault("develop", neutral_develop())
@@ -198,7 +353,7 @@ class ProcessingController(QObject):
         self._touch()
 
     def reset_develop(self) -> None:
-        if self._active_layer is None:
+        if not self._can_apply_image_processing(self._active_layer):
             return
         recipe = self._ensure_pending(self._active_layer)
         recipe["develop"] = neutral_develop()
@@ -206,7 +361,7 @@ class ProcessingController(QObject):
 
     # ---- пластика (Э4) ---------------------------------------------------
     def add_warp_stroke(self, x0, y0, x1, y1, radius, strength) -> None:
-        if self._active_layer is None:
+        if not self._can_apply_image_processing(self._active_layer):
             return
         recipe = self._ensure_pending(self._active_layer)
         warp = recipe.setdefault("warp", empty_warp())
@@ -217,69 +372,122 @@ class ProcessingController(QObject):
         self._touch()
 
     def add_warp_protection(self, x, y, radius) -> None:
-        if self._active_layer is None:
+        if not self._can_apply_image_processing(self._active_layer):
             return
         recipe = self._ensure_pending(self._active_layer)
         warp = recipe.setdefault("warp", empty_warp())
         warp.setdefault("protection", []).append(
-            {"x": float(x), "y": float(y), "radius": float(radius)})
+            {"x": float(x), "y": float(y), "radius": float(radius)}
+        )
         self._touch()
 
     def reset_warp(self) -> None:
-        if self._active_layer is None:
+        if not self._can_apply_image_processing(self._active_layer):
             return
         recipe = self._ensure_pending(self._active_layer)
         recipe["warp"] = empty_warp()
         self._touch()
 
-    # ---- геометрия одежды ------------------------------------------------
-    def set_geometry(self, dx=None, dy=None, scale=None, rotation=None) -> None:
-        if self._active_layer is None:
+    # ---- геометрия слоя (хранится непосредственно в документе) -----------
+    def set_geometry(
+        self,
+        dx=None,
+        dy=None,
+        scale=None,
+        rotation=None,
+        *,
+        layer_id: Optional[str] = None,
+    ) -> None:
+        target = layer_id or self._active_layer
+        if self._document is None or target is None:
             return
-        recipe = self._ensure_pending(self._active_layer)
-        geometry = recipe.setdefault("geometry", neutral_geometry())
+        layer = self._document.get_layer(target)
+        if is_protected(layer):
+            raise ValueError("Защищённый слой нельзя редактировать")
+
+        committed = self._committed_recipe_or_default(target)
+        geometry = committed.setdefault("geometry", neutral_geometry())
         if dx is not None:
             geometry["dx"] = float(dx)
         if dy is not None:
             geometry["dy"] = float(dy)
         if scale is not None:
-            geometry["scale"] = float(scale)
+            geometry["scale"] = max(0.05, float(scale))
         if rotation is not None:
             geometry["rotation"] = float(rotation)
-        self._touch()
 
-    def reset_geometry(self) -> None:
-        if self._active_layer is None:
+        self._document.update_layer_metadata(target, {RECIPE_KEY: committed})
+        if target in self._pending:
+            self._pending[target]["geometry"] = deepcopy(geometry)
+        if self._preview is not None and self._preview is not self._document:
+            effective = deepcopy(self._pending.get(target, committed))
+            effective["geometry"] = deepcopy(geometry)
+            self._preview.update_layer_metadata(target, {RECIPE_KEY: effective})
+            self._preview_doc_key = (self._document.document_id, self._document.revision)
+        else:
+            self._rebuild_preview()
+
+        self._emit_preview()
+        self.committed.emit()
+        self.state_changed.emit()
+
+    def move_layer_by(
+        self, ddx: float, ddy: float, *, layer_id: Optional[str] = None
+    ) -> None:
+        target = layer_id or self._active_layer
+        if self._document is None or target is None:
             return
-        recipe = self._ensure_pending(self._active_layer)
-        recipe["geometry"] = neutral_geometry()
-        self._touch()
+        geom = self.layer_geometry(target)
+        self.set_geometry(
+            dx=geom["dx"] + float(ddx),
+            dy=geom["dy"] + float(ddy),
+            layer_id=target,
+        )
+
+    def reset_geometry(self, layer_id: Optional[str] = None) -> None:
+        target = layer_id or self._active_layer
+        if self._document is None or target is None:
+            return
+        geom = neutral_geometry()
+        self.set_geometry(
+            dx=geom["dx"],
+            dy=geom["dy"],
+            scale=geom["scale"],
+            rotation=geom["rotation"],
+            layer_id=target,
+        )
 
     # ---- ретушь ----------------------------------------------------------
     def add_retouch_stroke(self, x, y, radius, strength) -> None:
-        if self._active_layer is None:
+        if not self._can_apply_image_processing(self._active_layer):
             return
         recipe = self._ensure_pending(self._active_layer)
         retouch = recipe.setdefault("retouch", {"strokes": []})
-        retouch.setdefault("strokes", []).append(
-            {"x": float(x), "y": float(y), "radius": float(radius),
-             "strength": float(strength)})
+        retouch.setdefault("strokes", []).append({
+            "x": float(x), "y": float(y),
+            "radius": float(radius), "strength": float(strength),
+        })
         self._touch()
 
     def reset_retouch(self) -> None:
-        if self._active_layer is None:
+        if not self._can_apply_image_processing(self._active_layer):
             return
         recipe = self._ensure_pending(self._active_layer)
         recipe["retouch"] = {"strokes": []}
         self._touch()
 
-    # ---- сессия ----------------------------------------------------------
+    # ---- сессия предпросмотра обработки ---------------------------------
     def accept(self) -> None:
-        """Зафиксировать все незавершённые рецепты в документе (база цела)."""
+        """Зафиксировать незавершённую проявку/пластику/ретушь в документе.
+
+        Актуальная геометрия каждого слоя сохраняется неизменной.
+        """
         if self._document is None:
             return
         for layer_id, recipe in list(self._pending.items()):
-            self._document.update_layer_metadata(layer_id, {RECIPE_KEY: recipe})
+            to_commit = deepcopy(recipe)
+            to_commit["geometry"] = self._committed_geometry(layer_id)
+            self._document.update_layer_metadata(layer_id, {RECIPE_KEY: to_commit})
         self._pending = {}
         self._rebuild_preview()
         self._emit_preview()
@@ -287,7 +495,7 @@ class ProcessingController(QObject):
         self.state_changed.emit()
 
     def cancel(self) -> None:
-        """Отбросить незавершённые правки; подтверждённое состояние не меняется."""
+        """Отбросить незавершённую проявку/пластику/ретушь без сброса геометрии слоёв."""
         self._pending = {}
         self._rebuild_preview()
         self._emit_preview()
@@ -298,18 +506,21 @@ class ProcessingController(QObject):
         self._emit_preview()
 
     def reset_photo_processing(self) -> None:
-        """Вернуть фотографию к подготовленному состоянию (сброс всего рецепта).
+        """Вернуть фотографию к подготовленному состоянию (сброс проявки/пластики/ретуши).
 
-        Сбрасывает проявку/пластику/геометрию/ретушь working-image, но НЕ
-        трогает базовое изображение (кадрирование/выравнивание глаз сохраняются).
-        Это отдельное явное действие, не подменяющее обычную отмену предпросмотра.
+        Позиция/масштаб/поворот слоёв, базовое изображение фотографии,
+        её маска фона и все остальные слои документа сохраняются.
         """
         if self._document is None:
             return
         if "working-image" not in [l.layer_id for l in self._document.layers]:
             return
         self._pending.pop("working-image", None)
-        self._document.update_layer_metadata("working-image", {RECIPE_KEY: default_recipe()})
+        preserved_geom = self._committed_geometry("working-image")
+        reset_recipe = default_recipe()
+        reset_recipe["geometry"] = preserved_geom
+        self._document.update_layer_metadata("working-image", {RECIPE_KEY: reset_recipe})
+        self._preview_doc_key = None
         self._rebuild_preview()
         self._emit_preview()
         self.committed.emit()

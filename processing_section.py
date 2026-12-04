@@ -1,14 +1,15 @@
-"""Правая панель редактора: пять разделов обработки (этап Э5).
+"""Правая панель редактора: единая панель слоёв и пять разделов обработки.
 
-ProcessingSection размещает вкладки Проявка/Фон/Ретушь/Пластика/Одежда,
-выбор целевого слоя, параметры с ползунками/числами/сбросом и закреплённую
-панель действий (До/После, Отменить, Принять, Сброс). Подключается к
-ProcessingController и ToolDispatcher; предпросмотр транслируется сигналом
-preview_ready в центральное представление фотографии.
-
-Раздел «Фон» предоставляет контейнер, куда существующие элементы удаления
-фона перепомещаются без изменения их алгоритмов/сигналов. Каталог одежды
-управляет исходными PNG и импортом рабочих слоёв.
+ProcessingSection отображает:
+  1. Единую панель слоёв (одинаковый список слоёв документа во всех пяти
+     разделах: Фотография, Фон, Одежда и другие пользовательские слои),
+     переключатель видимости, непрозрачность и геометрию выбранного слоя
+     (сдвиг X/Y, масштаб, поворот).
+  2. Пять вкладок разделов: Проявка, Фон, Ретушь, Пластика, Одежда.
+     Переключение раздела меняет доступные инструменты, но никогда не меняет
+     выбранный слой, его геометрию, видимость или настройки обработки.
+  3. Закреплённую панель действий предпросмотра обработки (До/После,
+     Отменить, Принять, Сброс).
 
 Модуль cv2-free (PySide6), тестируется headless (offscreen).
 """
@@ -21,6 +22,7 @@ from PySide6.QtGui import QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QGridLayout,
     QGroupBox,
@@ -33,21 +35,20 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSlider,
     QSpinBox,
-    QDoubleSpinBox,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from clothing_catalog import ClothingCatalog
-from clothing_import import import_clothing, remove_clothing, replace_clothing
+from clothing_import import import_clothing, is_clothing_layer, remove_clothing, replace_clothing
 from processing_controller import ProcessingController
 from tool_dispatcher import ToolDispatcher
-from tool_registry import ToolRegistry, DEVELOP_PARAMS
+from tool_registry import DEVELOP_PARAMS, ToolRegistry
 
 
 class ProcessingSection(QWidget):
-    """Панель обработки с пятью разделами и общей панелью действий."""
+    """Панель обработки с единым управлением слоями и пятью разделами."""
 
     preview_ready = Signal(QImage)
     clothing_changed = Signal()
@@ -63,24 +64,82 @@ class ProcessingSection(QWidget):
         self.catalog = catalog if catalog is not None else ClothingCatalog()
         self._updating = False
         self._develop_controls = {}
+        self._develop_reset_buttons = {}
         self._geometry_controls = {}
 
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(6)
 
-        # Выбор целевого слоя.
+        # ---- Единая панель слоёв (общая для всех 5 разделов) -------------
+        self.layers_group = QGroupBox("Слой и положение")
+        layers_layout = QVBoxLayout(self.layers_group)
+        layers_layout.setContentsMargins(6, 6, 6, 6)
+        layers_layout.setSpacing(4)
+
         layer_row = QHBoxLayout()
         layer_row.addWidget(QLabel("Слой:"))
         self.layer_selector = QComboBox()
+        self.layer_selector.setToolTip(
+            "Единый выбор активного слоя для всех разделов "
+            "(также можно выбрать слой щелчком мыши по изображению)"
+        )
         self.layer_selector.currentIndexChanged.connect(self._on_layer_selected)
         layer_row.addWidget(self.layer_selector, 1)
-        root.addLayout(layer_row)
+
+        self.layer_visible_checkbox = QCheckBox("Виден")
+        self.layer_visible_checkbox.setChecked(True)
+        self.layer_visible_checkbox.setToolTip("Показать или скрыть выбранный слой")
+        self.layer_visible_checkbox.toggled.connect(self._on_visible_checkbox_toggled)
+        layer_row.addWidget(self.layer_visible_checkbox)
+        layers_layout.addLayout(layer_row)
+
+        opacity_row = QHBoxLayout()
+        opacity_row.addWidget(QLabel("Непрозрачность:"))
+        self.layer_opacity_spin = QSpinBox()
+        self.layer_opacity_spin.setRange(0, 100)
+        self.layer_opacity_spin.setValue(100)
+        self.layer_opacity_spin.setSuffix("%")
+        self.layer_opacity_spin.valueChanged.connect(self._on_opacity_changed)
+        opacity_row.addWidget(self.layer_opacity_spin)
+
+        self.reset_geometry_button = QPushButton("Сбросить положение")
+        self.reset_geometry_button.setToolTip(
+            "Вернуть нулевой сдвиг, масштаб 1.0 и поворот 0° выбранного слоя"
+        )
+        self.reset_geometry_button.clicked.connect(self._on_reset_geometry)
+        opacity_row.addWidget(self.reset_geometry_button)
+        layers_layout.addLayout(opacity_row)
+
+        geom_grid = QGridLayout()
+        geom_grid.setHorizontalSpacing(6)
+        geom_grid.setVerticalSpacing(4)
+        self._geometry_controls["dx"] = self._make_compact_double(
+            geom_grid, "X:", -4000, 4000, 0.0, 0, 0, step=1.0
+        )
+        self._geometry_controls["dy"] = self._make_compact_double(
+            geom_grid, "Y:", -4000, 4000, 0.0, 0, 2, step=1.0
+        )
+        self._geometry_controls["scale"] = self._make_compact_double(
+            geom_grid, "Масштаб:", 0.05, 5.0, 1.0, 1, 0, step=0.05
+        )
+        self._geometry_controls["rotation"] = self._make_compact_double(
+            geom_grid, "Поворот°:", -180.0, 180.0, 0.0, 1, 2, step=1.0
+        )
+        for key, spin in self._geometry_controls.items():
+            spin.setProperty("geometry_key", key)
+            spin.valueChanged.connect(self._on_geometry_sender)
+        layers_layout.addLayout(geom_grid)
+
         self.layer_hint = QLabel("")
         self.layer_hint.setWordWrap(True)
-        self.layer_hint.setStyleSheet("color: #888;")
-        root.addWidget(self.layer_hint)
+        self.layer_hint.setStyleSheet("color: #c97a00;")
+        self.layer_hint.hide()
+        layers_layout.addWidget(self.layer_hint)
 
-        # Вкладки разделов.
+        root.addWidget(self.layers_group)
+
+        # ---- Вкладки пяти разделов ---------------------------------------
         self.tabs = QTabWidget()
         self.develop_page = self._build_develop_tab()
         self.background_page = self._build_background_tab()
@@ -89,14 +148,21 @@ class ProcessingSection(QWidget):
         self.clothing_page = self._build_clothing_tab()
         root.addWidget(self.tabs, 1)
 
-        # Закреплённая панель действий.
+        # ---- Закреплённая панель действий предпросмотра ------------------
         actions = QHBoxLayout()
         self.before_after_button = QPushButton("До/После")
         self.before_after_button.setCheckable(True)
         self.before_after_button.toggled.connect(self.controller.set_before_after)
         self.cancel_button = QPushButton("Отменить")
+        self.cancel_button.setToolTip(
+            "Отменить неподтверждённый предпросмотр проявки/пластики/ретуши "
+            "(положение слоёв и фон сохраняются)"
+        )
         self.cancel_button.clicked.connect(self.controller.cancel)
         self.accept_button = QPushButton("Принять")
+        self.accept_button.setToolTip(
+            "Применить текущие изменения проявки/пластики/ретуши к документу"
+        )
         self.accept_button.clicked.connect(self.controller.accept)
         self.reset_button = QPushButton("Сброс")
         self.reset_button.clicked.connect(self._on_reset)
@@ -106,13 +172,11 @@ class ProcessingSection(QWidget):
         actions.addWidget(self.reset_button)
         root.addLayout(actions)
 
-        # Отдельное явное действие: возврат фото к подготовленному состоянию.
-        # Не подменяет отмену предпросмотра; кадрирование/выравнивание глаз
-        # сохраняются (сбрасывается только рецепт обработки working-image).
         self.reset_photo_button = QPushButton("Вернуть исходное фото…")
         self.reset_photo_button.setToolTip(
             "Сбросить проявку/пластику/ретушь фотографии. "
-            "Кадрирование и выравнивание глаз сохраняются.")
+            "Кадрирование, выравнивание глаз и положение слоёв сохраняются."
+        )
         self.reset_photo_button.clicked.connect(self._on_reset_photo)
         root.addWidget(self.reset_photo_button)
 
@@ -158,6 +222,7 @@ class ProcessingSection(QWidget):
             row.addWidget(reset, 0, 3)
             layout.addLayout(row)
             self._develop_controls[key] = (slider, spin)
+            self._develop_reset_buttons[key] = reset
         layout.addStretch(1)
         page = self._scroll(inner)
         self.tabs.addTab(page, "Проявка")
@@ -181,7 +246,16 @@ class ProcessingSection(QWidget):
         inner = QWidget()
         layout = QVBoxLayout(inner)
         layout.addWidget(QLabel("Ретушь: сглаживание кожи (локальная коррекция)"))
-        layout.addWidget(QLabel("Рисуйте кистью по фотографии в центральной области."))
+        desc = QLabel(
+            "По умолчанию мышь выбирает и перемещает слои. "
+            "Включите кисть ниже для нанесения штрихов ретуши."
+        )
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+        self.retouch_brush_button = QPushButton("Рисовать кистью ретуши")
+        self.retouch_brush_button.setCheckable(True)
+        self.retouch_brush_button.toggled.connect(self._on_retouch_brush_toggled)
+        layout.addWidget(self.retouch_brush_button)
         self.retouch_radius = self._make_spin(layout, "Размер кисти", 3, 120, 20)
         self.retouch_strength = self._make_spin(layout, "Сила", 0, 100, 50)
         layout.addStretch(1)
@@ -193,7 +267,16 @@ class ProcessingSection(QWidget):
         inner = QWidget()
         layout = QVBoxLayout(inner)
         layout.addWidget(QLabel("Пластика: локальная деформация кистью"))
-        layout.addWidget(QLabel("Рисуйте по фото; одежда и фото деформируются независимо."))
+        desc = QLabel(
+            "По умолчанию мышь выбирает и перемещает слои. "
+            "Включите кисть пластики для локальной деформации выбранного слоя."
+        )
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+        self.warp_brush_button = QPushButton("Рисовать кистью пластики")
+        self.warp_brush_button.setCheckable(True)
+        self.warp_brush_button.toggled.connect(self._on_warp_brush_toggled)
+        layout.addWidget(self.warp_brush_button)
         self.warp_radius = self._make_spin(layout, "Размер кисти", 5, 200, 50)
         self.warp_strength = self._make_spin(layout, "Сила", 1, 60, 20)
         self.warp_protect = QCheckBox("Защищать область (режим защиты)")
@@ -225,17 +308,6 @@ class ProcessingSection(QWidget):
         self.place_button.clicked.connect(self._on_place_clothing)
         layout.addWidget(self.place_button)
 
-        geometry = QGroupBox("Положение и масштаб слоя одежды")
-        grid = QGridLayout(geometry)
-        self._geometry_controls["dx"] = self._make_double(grid, "Сдвиг X", -2000, 2000, 0, 0)
-        self._geometry_controls["dy"] = self._make_double(grid, "Сдвиг Y", -2000, 2000, 0, 1)
-        self._geometry_controls["scale"] = self._make_double(grid, "Масштаб", 0.1, 5.0, 1.0, 2, 0.05)
-        self._geometry_controls["rotation"] = self._make_double(grid, "Поворот°", -180, 180, 0, 3)
-        for key, spin in self._geometry_controls.items():
-            spin.setProperty("geometry_key", key)
-            spin.valueChanged.connect(self._on_geometry_sender)
-        layout.addWidget(geometry)
-
         layer_buttons = QHBoxLayout()
         self.visibility_button = QPushButton("Скрыть/Показать")
         self.visibility_button.clicked.connect(self._on_toggle_visibility)
@@ -247,6 +319,13 @@ class ProcessingSection(QWidget):
         layer_buttons.addWidget(self.replace_button)
         layer_buttons.addWidget(self.delete_button)
         layout.addLayout(layer_buttons)
+
+        mouse_hint = QLabel(
+            "Мышь: щелчок по одежде/фото/фону выбирает слой; перетаскивание "
+            "перемещает выбранный слой; углы рамки — масштаб, верхний маркер — поворот."
+        )
+        mouse_hint.setWordWrap(True)
+        layout.addWidget(mouse_hint)
 
         page = self._scroll(inner)
         self.tabs.addTab(page, "Одежда")
@@ -263,16 +342,17 @@ class ProcessingSection(QWidget):
         layout.addLayout(row)
         return spin
 
-    def _make_double(self, grid, label, minimum, maximum, default, row, step=1.0):
-        grid.addWidget(QLabel(label), row, 0)
+    def _make_compact_double(self, grid, label, minimum, maximum, default, row, col, step=1.0):
+        grid.addWidget(QLabel(label), row, col)
         spin = QDoubleSpinBox()
+        spin.setDecimals(2)
         spin.setRange(minimum, maximum)
         spin.setSingleStep(step)
         spin.setValue(default)
-        grid.addWidget(spin, row, 1)
+        grid.addWidget(spin, row, col + 1)
         return spin
 
-    # ---- обработчики проявки ---------------------------------------------
+    # ---- обработчики проявки и кистей ------------------------------------
     def _on_develop_slider_sender(self, value):
         self._on_develop_slider(self.sender().property("develop_key"), value)
 
@@ -306,15 +386,46 @@ class ProcessingSection(QWidget):
     def _on_develop_reset(self, key):
         self.dispatcher.develop_param(key, 0)
 
-    # ---- геометрия --------------------------------------------------------
+    def _on_retouch_brush_toggled(self, checked: bool):
+        if self._updating:
+            return
+        self.controller.set_active_tool("smooth_brush" if checked else None)
+
+    def _on_warp_brush_toggled(self, checked: bool):
+        if self._updating:
+            return
+        self.controller.set_active_tool("warp_brush" if checked else None)
+
+    # ---- геометрия, видимость, непрозрачность ----------------------------
     def _on_geometry(self, key, value):
         if self._updating:
             return
         self.dispatcher.geometry(**{key: value})
 
+    def _on_reset_geometry(self):
+        if self._updating:
+            return
+        self.controller.reset_geometry()
+
+    def _on_visible_checkbox_toggled(self, checked: bool):
+        if self._updating:
+            return
+        layer_id = self.controller.active_layer()
+        if layer_id is not None:
+            self.controller.set_layer_visible(layer_id, checked)
+            self.clothing_changed.emit()
+
+    def _on_opacity_changed(self, value: int):
+        if self._updating:
+            return
+        layer_id = self.controller.active_layer()
+        if layer_id is not None:
+            self.controller.set_layer_opacity(layer_id, value / 100.0)
+            self.clothing_changed.emit()
+
     # ---- выбор слоя / вкладки --------------------------------------------
     def _on_layer_selected(self, index):
-        if self._updating:
+        if self._updating or index < 0:
             return
         layer_id = self.layer_selector.itemData(index)
         if layer_id:
@@ -325,6 +436,8 @@ class ProcessingSection(QWidget):
                 self._sync_from_controller()
 
     def _on_tab_changed(self, index):
+        if self._updating or index < 0:
+            return
         section = self.registry.sections()[index][0]
         self.controller.set_active_section(section)
         self._sync_from_controller()
@@ -340,8 +453,8 @@ class ProcessingSection(QWidget):
             self, "Вернуть исходное фото",
             "Проявка, пластика и ретушь фотографии будут сброшены к "
             "подготовленному состоянию.\n\n"
-            "Кадрирование и выравнивание глаз сохранятся. Это действие не "
-            "является обычной отменой предпросмотра.\n\nПродолжить?",
+            "Кадрирование, выравнивание глаз и положение слоёв сохранятся. "
+            "Это действие не является обычной отменой предпросмотра.\n\nПродолжить?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No)
         if answer == QMessageBox.StandardButton.Yes:
@@ -402,10 +515,14 @@ class ProcessingSection(QWidget):
 
     def place_clothing(self, item_id):
         document = self.controller.document()
+        if document is None:
+            return None
         image = self.catalog.load_original(item_id)
         item = self.catalog.item(item_id)
-        layer_id = import_clothing(document, image, name=item["name"] if item else "Одежда")
-        self.controller.refresh()
+        layer_id = import_clothing(
+            document, image, name=item["name"] if item else "Одежда"
+        )
+        self.controller.sync_from_document(emit_preview=False)
         self.controller.set_active_layer(layer_id)
         self.clothing_changed.emit()
         return layer_id
@@ -415,7 +532,7 @@ class ProcessingSection(QWidget):
         if document is None:
             return None
         layer_id = import_clothing(document, path, name=name)
-        self.controller.refresh()
+        self.controller.sync_from_document(emit_preview=False)
         self.controller.set_active_layer(layer_id)
         self.clothing_changed.emit()
         return layer_id
@@ -426,14 +543,20 @@ class ProcessingSection(QWidget):
         if document is None or layer_id is None:
             return
         layer = document.get_layer(layer_id)
-        document.set_layer_visible(layer_id, not layer.visible)
-        self.controller.refresh()
+        self.controller.set_layer_visible(layer_id, not layer.visible)
         self.clothing_changed.emit()
 
     def _on_replace_clothing(self):
         document = self.controller.document()
         layer_id = self.controller.active_layer()
         if document is None or layer_id is None:
+            return
+        layer = document.get_layer(layer_id)
+        if not is_clothing_layer(layer):
+            QMessageBox.warning(
+                self, "Замена одежды",
+                "Выберите слой одежды для замены PNG."
+            )
             return
         path, _ = QFileDialog.getOpenFileName(
             self, "Заменить одежду PNG", "", "PNG (*.png)")
@@ -461,25 +584,100 @@ class ProcessingSection(QWidget):
         try:
             document = self.controller.document()
             section = self.controller.active_section()
-            # Вкладка.
+
+            # 1. Активная вкладка.
             section_ids = [s[0] for s in self.registry.sections()]
             if section in section_ids:
-                self.tabs.setCurrentIndex(section_ids.index(section))
-            # Селектор слоя.
-            self.layer_selector.clear()
+                target_tab = section_ids.index(section)
+                if self.tabs.currentIndex() != target_tab:
+                    self.tabs.setCurrentIndex(target_tab)
+
+            # 2. Единый список слоёв во всех пяти разделах.
             active = self.controller.active_layer()
-            for layer in self.controller.compatible_layers(section):
-                self.layer_selector.addItem(layer.name, layer.layer_id)
+            entries = [
+                (
+                    layer.layer_id,
+                    layer.name if layer.visible else f"{layer.name} (скрыт)",
+                )
+                for layer in self.controller.selectable_layers()
+            ]
+            self.layer_selector.blockSignals(True)
+            if getattr(self, "_selector_entries", None) != entries:
+                self._selector_entries = entries
+                self.layer_selector.clear()
+                for layer_id, label in entries:
+                    self.layer_selector.addItem(label, layer_id)
             if active is not None:
                 idx = self.layer_selector.findData(active)
-                if idx >= 0:
+                if self.layer_selector.currentIndex() != idx:
                     self.layer_selector.setCurrentIndex(idx)
-            compatible = self.registry.is_compatible(
-                section, document.get_layer(active) if document and active else None)
-            self.layer_hint.setText(
-                "" if compatible else self.registry.incompatibility_reason(
-                    section, document.get_layer(active) if document and active else None))
-            # Ползунки проявки.
+            elif self.layer_selector.currentIndex() != -1:
+                self.layer_selector.setCurrentIndex(-1)
+            self.layer_selector.blockSignals(False)
+
+            active_layer_obj = (
+                document.get_layer(active)
+                if document is not None and active is not None
+                else None
+            )
+            has_layer = active_layer_obj is not None
+
+            # 3. Видимость и непрозрачность активного слоя.
+            self.layer_visible_checkbox.setEnabled(has_layer)
+            self.layer_opacity_spin.setEnabled(has_layer)
+            self.reset_geometry_button.setEnabled(has_layer)
+            if has_layer:
+                self.layer_visible_checkbox.blockSignals(True)
+                self.layer_visible_checkbox.setChecked(active_layer_obj.visible)
+                self.layer_visible_checkbox.blockSignals(False)
+                self.layer_opacity_spin.blockSignals(True)
+                self.layer_opacity_spin.setValue(int(round(active_layer_obj.opacity * 100)))
+                self.layer_opacity_spin.blockSignals(False)
+
+            # 4. Совместимость выбранного слоя с текущим разделом.
+            compatible = self.registry.is_compatible(section, active_layer_obj)
+            reason = (
+                "" if compatible
+                else self.registry.incompatibility_reason(section, active_layer_obj)
+            )
+            self.layer_hint.setText(reason)
+            self.layer_hint.setVisible(bool(reason) and document is not None)
+
+            # Доступность элементов управления разделов по выбранному слою.
+            develop_ok = self.registry.is_compatible("develop", active_layer_obj)
+            for key, (slider, spin) in self._develop_controls.items():
+                slider.setEnabled(develop_ok)
+                spin.setEnabled(develop_ok)
+                self._develop_reset_buttons[key].setEnabled(develop_ok)
+
+            retouch_ok = self.registry.is_compatible("retouch", active_layer_obj)
+            self.retouch_brush_button.setEnabled(retouch_ok)
+            self.retouch_radius.setEnabled(retouch_ok)
+            self.retouch_strength.setEnabled(retouch_ok)
+            self.retouch_brush_button.blockSignals(True)
+            self.retouch_brush_button.setChecked(
+                retouch_ok and self.controller.active_tool() == "smooth_brush"
+            )
+            self.retouch_brush_button.blockSignals(False)
+
+            warp_ok = self.registry.is_compatible("warp", active_layer_obj)
+            self.warp_brush_button.setEnabled(warp_ok)
+            self.warp_radius.setEnabled(warp_ok)
+            self.warp_strength.setEnabled(warp_ok)
+            self.warp_protect.setEnabled(warp_ok)
+            self.warp_brush_button.blockSignals(True)
+            self.warp_brush_button.setChecked(
+                warp_ok and self.controller.active_tool() == "warp_brush"
+            )
+            self.warp_brush_button.blockSignals(False)
+
+            clothing_ok = self.registry.is_compatible("clothing", active_layer_obj)
+            self.place_button.setEnabled(document is not None)
+            self.visibility_button.setEnabled(has_layer)
+            self.replace_button.setEnabled(clothing_ok)
+            self.delete_button.setEnabled(clothing_ok)
+
+            # 5. Ползунки проявки.
             recipe = self.controller.pending_recipe() or {}
             develop = recipe.get("develop", {})
             for key, (slider, spin) in self._develop_controls.items():
@@ -490,14 +688,23 @@ class ProcessingSection(QWidget):
                 spin.setValue(value)
                 slider.blockSignals(False)
                 spin.blockSignals(False)
-            # Геометрия.
-            geometry = recipe.get("geometry", {})
+
+            # 6. Геометрия активного слоя.
+            geometry = self.controller.layer_geometry()
             for key, spin in self._geometry_controls.items():
                 default = 1.0 if key == "scale" else 0.0
+                spin.setEnabled(has_layer)
                 spin.blockSignals(True)
                 spin.setValue(float(geometry.get(key, default)))
                 spin.blockSignals(False)
-            self.accept_button.setEnabled(self.controller.has_pending())
-            self.cancel_button.setEnabled(self.controller.has_pending())
+
+            # 7. Кнопки сессии предпросмотра.
+            has_pending = self.controller.has_pending()
+            self.accept_button.setEnabled(has_pending)
+            self.cancel_button.setEnabled(has_pending)
+            self.reset_button.setEnabled(
+                compatible if section != "clothing" else has_layer
+            )
+            self.reset_photo_button.setEnabled(document is not None)
         finally:
             self._updating = False

@@ -1,10 +1,20 @@
 """Full-resolution, sequential background-mask work away from the GUI thread."""
 
+from copy import deepcopy
 import cv2
 import numpy as np
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QImage, QPainter
 
+from layer_recipe import (
+    RECIPE_KEY,
+    apply_recipe,
+    is_neutral_geometry,
+    is_neutral_recipe,
+    is_neutral_retouch,
+    is_neutral_warp,
+    recipe_fingerprint,
+)
 from photo_document import CompositeRenderer
 
 
@@ -68,6 +78,7 @@ class BrushSession:
         self.renderer = CompositeRenderer()
         self.layers = ()
         self.layer_fingerprint = None
+        self._working_has_spatial_transform = False
         self._force_composite_refresh = False
         self.refresh_layers(document, initial=True)
         self._stroke_tiles = {}
@@ -79,18 +90,35 @@ class BrushSession:
         # its own mask. All other layer changes invalidate the snapshot.
         return tuple((id(layer), layer._image.cacheKey(),
                       None if layer.layer_id == "working-image" else layer._mask.cacheKey(),
-                      layer.visible, layer.opacity)
+                      layer.visible, layer.opacity,
+                      recipe_fingerprint(layer._metadata.get(RECIPE_KEY)))
                      for layer in document.layers)
 
     def refresh_layers(self, document, *, initial=False):
         """Replace immutable layer snapshots only while no task is running."""
         self.layer_fingerprint = self.fingerprint(document)
-        self.layers = tuple(
-            (layer.layer_id, QImage(layer._image),
-             None if layer.layer_id == "working-image" else QImage(layer._mask),
-             layer.visible, layer.opacity)
-            for layer in document.layers
-        )
+        self._working_has_spatial_transform = False
+        snapshots = []
+        for layer in document.layers:
+            recipe = deepcopy(layer._metadata.get(RECIPE_KEY))
+            if layer.layer_id == "working-image":
+                if recipe and (
+                    not is_neutral_geometry(recipe.get("geometry"))
+                    or not is_neutral_warp(recipe.get("warp"))
+                    or not is_neutral_retouch(recipe.get("retouch"))
+                ):
+                    self._working_has_spatial_transform = True
+                snapshots.append(
+                    (layer.layer_id, QImage(layer._image), None,
+                     layer.visible, layer.opacity, recipe)
+                )
+            else:
+                processed = self.renderer._processed_layer(layer)
+                snapshots.append(
+                    (layer.layer_id, QImage(processed), None,
+                     layer.visible, layer.opacity, None)
+                )
+        self.layers = tuple(snapshots)
         if not initial:
             self._force_composite_refresh = True
 
@@ -199,6 +227,8 @@ class BrushSession:
             self.feather.prepare(self.mask, self.protected)
             feather_dirty = (0, 0, self.mask.shape[1], self.mask.shape[0])
         dirty = feather_dirty if self.border else changed_rect
+        if self._working_has_spatial_transform:
+            dirty = (0, 0, self.mask.shape[1], self.mask.shape[0])
         x, y, width, height = dirty
         feathered = self.feather.apply_region(self.mask, self.border, dirty, self.protected)
         image = self._render_region(dirty, feathered)
@@ -221,11 +251,23 @@ class BrushSession:
         painter = QPainter(result)
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
         try:
-            for layer_id, image, layer_mask, visible, opacity in self.layers:
+            for layer_id, image, _layer_mask, visible, opacity, recipe in self.layers:
                 if not visible or opacity <= 0:
                     continue
-                local_mask = replacement_mask if layer_id == "working-image" else layer_mask.copy(bounds)
-                local = self.renderer._masked_image(image.copy(bounds), local_mask)
+                if layer_id == "working-image":
+                    if recipe and not is_neutral_recipe(recipe):
+                        if self._working_has_spatial_transform:
+                            masked_full = self.renderer._masked_image(image, replacement_mask)
+                            local = apply_recipe(masked_full, recipe).copy(bounds)
+                        else:
+                            masked_local = self.renderer._masked_image(
+                                image.copy(bounds), replacement_mask
+                            )
+                            local = apply_recipe(masked_local, recipe)
+                    else:
+                        local = self.renderer._masked_image(image.copy(bounds), replacement_mask)
+                else:
+                    local = image.copy(bounds)
                 local = local.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
                 painter.setOpacity(opacity)
                 painter.drawImage(0, 0, local)

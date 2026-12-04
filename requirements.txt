@@ -1,4 +1,4 @@
-PySide6-Essentials==6.12.0
+PySide6-Essentials==6.12.1
 numpy==2.5.4
 ai-edge-litert==2.4.1
 # OpenCV: build_tools/cv2.cp312-win_amd64.pyd (core+imgproc+imgcodecs)

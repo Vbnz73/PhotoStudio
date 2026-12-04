@@ -48,7 +48,22 @@ from thumbnail_provider import get_thumbnail
 from photo_grid import PhotoGrid, THUMBNAIL_SIZE
 from markup_view import MarkupView
 from photo_document import CompositeRenderer, PhotoDocument, PhotoLayer
-from processing_controller import ProcessingController
+from layer_recipe import (
+    RECIPE_KEY,
+    is_neutral_geometry,
+    is_neutral_recipe,
+    is_neutral_retouch,
+    is_neutral_warp,
+    recipe_fingerprint,
+)
+from layer_interaction import CanvasLayerManipulator
+from processing_controller import (
+    BACKGROUND_ROLE,
+    PROTECTED_ROLES,
+    ProcessingController,
+    is_protected,
+    layer_role,
+)
 from processing_section import ProcessingSection
 from clothing_catalog import ClothingCatalog
 from photo_export import (
@@ -2804,6 +2819,27 @@ def _write_export_image(path, image, image_format):
         raise
 
 
+class _ProcessingScrollArea(QScrollArea):
+    """Внешняя область прокрутки панели обработки, учитывающая вкладки разделов."""
+
+    def __init__(self, section=None, parent=None):
+        super().__init__(parent)
+        self._section = section
+
+    def ensureWidgetVisible(self, childWidget, xmargin=50, ymargin=50):
+        if self._section is not None and childWidget is not None:
+            tabs = self._section.tabs
+            for index in range(tabs.count()):
+                page = tabs.widget(index)
+                if page is childWidget or page.isAncestorOf(childWidget):
+                    if tabs.currentIndex() != index:
+                        tabs.setCurrentIndex(index)
+                    if isinstance(page, QScrollArea):
+                        page.ensureWidgetVisible(childWidget, xmargin, ymargin)
+                    break
+        super().ensureWidgetVisible(childWidget, xmargin, ymargin)
+
+
 class PhotoStudio(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -3623,6 +3659,7 @@ class PhotoStudio(QMainWindow):
             "signature": signature, "image": image,
         }
         self._last_export_succeeded = True
+        self._last_exported_doc_state = (document.document_id, document.revision)
         self.statusBar().showMessage(
             f"Сохранено: {path} ({size.width_px} × {size.height_px} px, {size.dpi} PPI)"
         )
@@ -4734,7 +4771,7 @@ class PhotoStudio(QMainWindow):
 
         # Э5: разделы обработки. Фон сохраняет все существующие контролы,
         # перенесённые во вкладку «Фон»; остальные разделы — проявка, ретушь,
-        # пластика, одежда. Подтверждённые рецепты принадлежат документу.
+        # пластика, одежда. Подтверждённые рецепты и геометрия принадлежат документу.
         self.processing_controller = ProcessingController()
         self.clothing_catalog = ClothingCatalog()
         self.processing_section = ProcessingSection(
@@ -4746,13 +4783,22 @@ class PhotoStudio(QMainWindow):
         self.processing_section.preview_ready.connect(self._show_processing_preview)
         self.processing_section.clothing_changed.connect(self._on_clothing_changed)
         self.processing_controller.committed.connect(self._on_processing_committed)
-        # Смена раздела корректно завершает незавершённый мазок фон-кисти.
+        # Смена раздела завершает незавершённый мазок фон-кисти и выключает её,
+        # чтобы в остальных разделах мышь выбирала и перемещала слои.
         self.processing_section.tabs.currentChanged.connect(
-            lambda _index: self.finish_background_brush())
+            self._on_processing_tab_changed
+        )
         self._processing_preview_active = False
-        # Штрихи пластики/ретуши перехватываются в центральном представлении.
-        self.photo_view.processing_stroke_handler = self._processing_stroke_event
-        self.photo_view.installEventFilter(self.photo_view)
+        # Полноценный выбор, перемещение, масштабирование и поворот слоёв мышью,
+        # а также маршрутизация активных кистей пластики/ретуши.
+        self.layer_manipulator = CanvasLayerManipulator(
+            self.photo_view,
+            self.processing_controller,
+            stroke_handler=self._processing_stroke_event,
+            on_layer_picked=self._on_canvas_layer_picked,
+        )
+        self.photo_view.layer_overlay_provider = self.layer_manipulator.paint_overlay
+        self.photo_view.installEventFilter(self.layer_manipulator)
 
         self.processing_dock = QDockWidget("Обработка", self)
         self.processing_dock.setObjectName("processing_dock")
@@ -4763,9 +4809,12 @@ class PhotoStudio(QMainWindow):
         # Устанавливаем начальные настройки предпросмотра кисти.
         self.update_background_brush_settings()
 
-        # Панель изменяемой ширины (360–400 px по умолчанию); содержимое
-        # прокручивается внутри секции, панель действий закреплена снизу.
-        self.processing_dock.setWidget(self.processing_panel)
+        # Внешняя прокрутка сохраняет доступность элементов и на небольшом окне.
+        self.processing_scroll = _ProcessingScrollArea(self.processing_section)
+        self.processing_scroll.setWidgetResizable(True)
+        self.processing_scroll.setMinimumWidth(360)
+        self.processing_scroll.setWidget(self.processing_panel)
+        self.processing_dock.setWidget(self.processing_scroll)
         self.processing_dock.setMinimumWidth(360)
 
         self.addDockWidget(
@@ -5035,6 +5084,9 @@ class PhotoStudio(QMainWindow):
             if result_pixmap is not None:
                 result_pixmap = self._refresh_document_from_processing_result(
                     result_pixmap, layers_already_rendered=True
+                )
+                result_pixmap = self._sync_controller_after_background_change(
+                    result_pixmap
                 )
                 self.current_pixmap = result_pixmap
                 self.working_pixmap = result_pixmap.copy()
@@ -5321,7 +5373,15 @@ class PhotoStudio(QMainWindow):
         # All three references intentionally share this private, mutable pixmap.
         # The immutable source and document layers remain separate.
         self.working_pixmap = self.current_pixmap
-        self.photo_view.update_photo_pixels(self.current_pixmap)
+        controller = getattr(self, "processing_controller", None)
+        if (
+            controller is not None
+            and controller.document() is self.photo_document
+            and controller.has_pending()
+        ):
+            controller._rebuild_preview(emit=True)
+        else:
+            self.photo_view.update_photo_pixels(self.current_pixmap)
         self._brush_preview_timer.start()
 
     def _refresh_brush_side_preview(self):
@@ -5441,6 +5501,9 @@ class PhotoStudio(QMainWindow):
         result_pixmap = self._refresh_document_from_processing_result(
             result_pixmap, layers_already_rendered=True
         )
+        result_pixmap = self._sync_controller_after_background_change(
+            result_pixmap
+        )
         self.current_pixmap = result_pixmap
         self.working_pixmap = result_pixmap.copy()
         self.photo_view.update_photo_pixels(result_pixmap)
@@ -5478,6 +5541,9 @@ class PhotoStudio(QMainWindow):
 
         if enabled:
             self.photo_view.background_brush_type = brush_type
+            controller = getattr(self, "processing_controller", None)
+            if controller is not None and controller.active_tool() is not None:
+                controller.set_active_tool(None)
 
         # Одновременно активной может быть только одна кисть.
         self.background_paint_button.setChecked(
@@ -5568,7 +5634,8 @@ class PhotoStudio(QMainWindow):
         """Cheaply detect any layer change that would invalidate the composite."""
         return tuple(
             (id(layer), layer._image.cacheKey(), layer._mask.cacheKey(),
-             layer.visible, layer.opacity)
+             layer.visible, layer.opacity,
+             recipe_fingerprint(layer._metadata.get(RECIPE_KEY)))
             for layer in document.layers
         )
 
@@ -5602,6 +5669,14 @@ class PhotoStudio(QMainWindow):
 
         if {"background-fill", "working-image"}.issubset(layer_ids):
             document = self.photo_document
+            working_recipe = document.get_layer("working-image")._metadata.get(RECIPE_KEY)
+            working_spatial = bool(
+                working_recipe and (
+                    not is_neutral_geometry(working_recipe.get("geometry"))
+                    or not is_neutral_warp(working_recipe.get("warp"))
+                    or not is_neutral_retouch(working_recipe.get("retouch"))
+                )
+            )
             cache = self._background_composite_cache
             cache_valid = (
                 cache is not None and cache["document"] is document
@@ -5621,8 +5696,12 @@ class PhotoStudio(QMainWindow):
             document.replace_layer_mask(
                 "working-image", self._grayscale_qimage_from_array(render_mask)
             )
-            canvas_area = render_mask.shape[0] * render_mask.shape[1]
-            if cache_valid and changed.width() * changed.height() < canvas_area // 2:
+            canvas_area = render_mask.shape[0] * render_mask.shape[0 if len(render_mask.shape) < 2 else 1]
+            if (
+                cache_valid
+                and not working_spatial
+                and changed.width() * changed.height() < canvas_area // 2
+            ):
                 # The full mask comparison above includes every feathered pixel.
                 # Recompose from transparent, in the same layer order and pixel
                 # formats; Source replaces rather than blends the old rectangle.
@@ -5778,6 +5857,9 @@ class PhotoStudio(QMainWindow):
 
         result_pixmap = self._refresh_document_from_processing_result(
             result_pixmap, layers_already_rendered=True
+        )
+        result_pixmap = self._sync_controller_after_background_change(
+            result_pixmap
         )
         self.current_pixmap = result_pixmap
         self.working_pixmap = result_pixmap.copy()
@@ -5965,6 +6047,9 @@ class PhotoStudio(QMainWindow):
         # Сохраняем результат обработки.
         result_pixmap = self._refresh_document_from_processing_result(
             result_pixmap, layers_already_rendered=True
+        )
+        result_pixmap = self._sync_controller_after_background_change(
+            result_pixmap
         )
         self.current_pixmap = result_pixmap
         self.working_pixmap = result_pixmap.copy()
@@ -6472,6 +6557,27 @@ class PhotoStudio(QMainWindow):
             return
 
         view = self.photo_view
+        view._update_image_geometry()
+        self.markup_state_before_lock = {
+            "pixmap": view.pixmap.copy(),
+            "crop_rect": QRectF(view.crop_rect),
+            "left_eye": QPointF(view.left_eye) if view.left_eye is not None else None,
+            "right_eye": QPointF(view.right_eye) if view.right_eye is not None else None,
+            "head_top": QPointF(view.head_top) if view.head_top is not None else None,
+            "chin": QPointF(view.chin) if view.chin is not None else None,
+            "face_rect": QRectF(view.face_rect) if view.face_rect is not None else None,
+            "rotation_angle": view.rotation_angle,
+            "zoom": view.zoom,
+            "fit_scale": view.fit_scale,
+            "pan_offset": QPointF(view.pan_offset),
+            "auto_fit": view._auto_fit,
+            "view_metrics": view._view_metrics,
+            "crop_ratio_locked": view.crop_ratio_locked,
+            "margin_fit_applied": view.margin_fit_applied,
+            "show_markup_points": view.show_markup_points,
+            "active_tool": view.active_tool,
+        }
+
         composition_rect = QRectF(view.crop_rect)
         self.photo_document = PhotoDocument(
             original_image=self.original_pixmap.toImage(),
@@ -6493,26 +6599,6 @@ class PhotoStudio(QMainWindow):
         working_pixmap = QPixmap.fromImage(
             self.composite_renderer.render(self.photo_document)
         )
-        view._update_image_geometry()
-        self.markup_state_before_lock = {
-            "pixmap": view.pixmap.copy(),
-            "crop_rect": QRectF(view.crop_rect),
-            "left_eye": QPointF(view.left_eye) if view.left_eye is not None else None,
-            "right_eye": QPointF(view.right_eye) if view.right_eye is not None else None,
-            "head_top": QPointF(view.head_top) if view.head_top is not None else None,
-            "chin": QPointF(view.chin) if view.chin is not None else None,
-            "face_rect": QRectF(view.face_rect) if view.face_rect is not None else None,
-            "rotation_angle": view.rotation_angle,
-            "zoom": view.zoom,
-            "fit_scale": view.fit_scale,
-            "pan_offset": QPointF(view.pan_offset),
-            "auto_fit": view._auto_fit,
-            "view_metrics": view._view_metrics,
-            "crop_ratio_locked": view.crop_ratio_locked,
-            "margin_fit_applied": view.margin_fit_applied,
-            "show_markup_points": view.show_markup_points,
-            "active_tool": view.active_tool,
-        }
 
         state = self.markup_state_before_lock
         self.markup_saved_zoom = view.zoom
@@ -6554,37 +6640,104 @@ class PhotoStudio(QMainWindow):
         )
 
     # ------------------------------------------------------------------
-    # Э5: интеграция разделов обработки с центральным представлением.
+    # Э5: интеграция разделов обработки и управления слоями с представлением.
     # ------------------------------------------------------------------
-    def _show_processing_preview(self, image):
-        """Показывает предпросмотр обработки в центре (документ не изменён)."""
-        self._processing_preview_active = True
-        self.photo_view.update_photo_pixels(QPixmap.fromImage(image))
+    def _on_processing_tab_changed(self, index):
+        self.finish_background_brush()
+        sections = self.processing_section.registry.sections()
+        if 0 <= index < len(sections):
+            section_id = sections[index][0]
+            if section_id != "background" and self.photo_view.background_brush_enabled:
+                self.set_background_brush_type(
+                    self.photo_view.background_brush_type, False
+                )
+        self.photo_view.update()
 
-    def _refresh_processing_view(self):
-        """Перерисовывает центр из документа (без предпросмотра)."""
+    def _on_canvas_layer_picked(self, layer_id):
         if self.photo_document is None:
             return
-        self._processing_preview_active = False
-        self.photo_view.update_photo_pixels(
-            QPixmap.fromImage(self.composite_renderer.render(self.photo_document))
+        try:
+            layer = self.photo_document.get_layer(layer_id)
+            self.statusBar().showMessage(f"Выбран слой: {layer.name}")
+        except KeyError:
+            pass
+
+    def _sync_controller_after_background_change(self, result_pixmap):
+        controller = getattr(self, "processing_controller", None)
+        if controller is not None and controller.document() is self.photo_document:
+            has_pending = controller.has_pending()
+            controller.sync_from_document(emit_preview=False)
+            if has_pending:
+                result_pixmap = QPixmap.fromImage(controller.current_render())
+        return result_pixmap
+
+    def _show_processing_preview(self, image):
+        """Показывает предпросмотр обработки или актуальное состояние слоёв в центре."""
+        pixmap = QPixmap.fromImage(image)
+        has_pending = (
+            getattr(self, "processing_controller", None) is not None
+            and self.processing_controller.has_pending()
         )
+        self._processing_preview_active = bool(has_pending)
+        if not has_pending and self.photo_document is not None:
+            self.current_pixmap = pixmap
+            self.working_pixmap = pixmap.copy()
+            self._background_composite_cache = None
+            self.update_file_preview(pixmap)
+        self.photo_view.update_photo_pixels(pixmap)
+
+    def _refresh_processing_view(self):
+        """Перерисовывает центр с учётом и документа, и активного предпросмотра."""
+        if self.photo_document is None:
+            return
+        controller = getattr(self, "processing_controller", None)
+        if controller is not None and controller.document() is self.photo_document:
+            image = controller.current_render()
+            self._show_processing_preview(image)
+            return
+        self._processing_preview_active = False
+        pixmap = QPixmap.fromImage(self.composite_renderer.render(self.photo_document))
+        self.current_pixmap = pixmap
+        self.working_pixmap = pixmap.copy()
+        self.photo_view.update_photo_pixels(pixmap)
 
     def _on_clothing_changed(self):
+        self._export_cache = None
+        self._background_composite_cache = None
+        self._forget_print_photo()
         self._refresh_processing_view()
 
     def _on_processing_committed(self):
-        """Рецепт принят в документ: сбрасываем кэш экспорта/печати."""
+        """Состояние слоёв/рецептов принято в документ: сбрасываем кэш экспорта/печати."""
         self._export_cache = None
+        self._background_composite_cache = None
         self._forget_print_photo()
 
-    def _confirm_discard_processing(self, title, text):
-        """Защита от потери подтверждённой обработки.
-
-        Возвращает True, если можно продолжить (результат сохранён или
-        пользователь явно отказался), False — если действие нужно отменить.
-        """
+    def _has_unsaved_processing(self):
         if self.photo_document is None:
+            return False
+        controller = getattr(self, "processing_controller", None)
+        if controller is not None and controller.has_pending():
+            return True
+        if getattr(self, "_last_exported_doc_state", None) == (
+            self.photo_document.document_id,
+            self.photo_document.revision,
+        ):
+            return False
+        for layer in self.photo_document.layers:
+            if layer.metadata.get("role") == "clothing":
+                return True
+            if not is_neutral_recipe(layer.metadata.get(RECIPE_KEY)):
+                return True
+        return False
+
+    def _confirm_discard_processing(self, title, text):
+        """Защита от потери несохранённой обработки.
+
+        Возвращает True, если можно продолжить (нет обработки, результат
+        сохранён или пользователь явно отказался), False — если отменить.
+        """
+        if not self._has_unsaved_processing():
             return True
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Question)
@@ -6606,7 +6759,7 @@ class PhotoStudio(QMainWindow):
         return False
 
     def _processing_stroke_event(self, active, event, phase):
-        """Роутер от MarkupView: штрих обработки или штатная обработка мыши."""
+        """Роутер от манипулятора холста: штрих активной кисти обработки."""
         if not self._processing_stroke_active():
             return False
         return self._handle_processing_stroke(event, phase)
@@ -6618,13 +6771,18 @@ class PhotoStudio(QMainWindow):
             return False
         if not self.photo_view.composition_locked:
             return False
-        if controller.active_section() not in ("warp", "retouch"):
+        sec_id = controller.active_section()
+        tool_id = controller.active_tool()
+        if not (
+            (sec_id == "warp" and tool_id == "warp_brush")
+            or (sec_id == "retouch" and tool_id == "smooth_brush")
+        ):
             return False
         layer_id = controller.active_layer()
         if layer_id is None:
             return False
         layer = controller.document().get_layer(layer_id)
-        return layer.role in ("working-image", "clothing")
+        return not is_protected(layer) and layer_role(layer) != BACKGROUND_ROLE
 
     def _processing_source_point(self, position):
         """Переводит точку вида в координаты изображения документа."""
@@ -6710,6 +6868,11 @@ class PhotoStudio(QMainWindow):
         self.photo_document = None
         self._export_size = None
         self._export_cache = None
+        self._processing_preview_active = False
+        if getattr(self, "processing_controller", None) is not None:
+            self.processing_controller.set_document(None)
+        if getattr(self, "processing_section", None) is not None:
+            self.processing_section.before_after_button.setChecked(False)
         self.working_pixmap = None
         self.background_source_pixmap = None
         self._set_background_mask_edit(None)

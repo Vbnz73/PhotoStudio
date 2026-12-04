@@ -94,13 +94,13 @@ class EndToEndScenarioTests(unittest.TestCase):
         self.assertEqual(self.controller.active_layer(), clothing_id)
         clothing_base = self.doc.get_layer(clothing_id).image.copy()
 
-        # 2. Расположение одежды (геометрия) — предпросмотр, затем принять.
+        # 2. Расположение одежды (геометрия хранится непосредственно в документе
+        # и не сбрасывается при отмене предпросмотра проявки).
         self.section._geometry_controls["dx"].setValue(12.0)
         self.section._geometry_controls["dy"].setValue(8.0)
-        self.assertTrue(self.controller.has_pending())
-        self.controller.accept()
         recipe = self.doc.get_layer(clothing_id).metadata[RECIPE_KEY]
         self.assertEqual(recipe["geometry"]["dx"], 12.0)
+        self.assertEqual(recipe["geometry"]["dy"], 8.0)
 
         # 3. Проявка фото.
         self.controller.set_active_layer("working-image")

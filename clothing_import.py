@@ -78,14 +78,25 @@ def import_clothing(document: PhotoDocument, source: Union[str, QImage],
     }
     layer = PhotoLayer(base, name=name, layer_id=layer_id, metadata=metadata)
     document.add_layer(layer)
-    # Позиционируем сразу над фотографией, если она есть.
-    layer_ids = [item.layer_id for item in document.layers]
+    # Позиционируем поверх фотографии и ранее добавленных пользовательских
+    # слоёв, но ниже защищённых служебных слоёв (белый холст, уголок штампа).
+    protected_roles = {"outside-original-white-canvas", "protected-stamp-corner"}
+    layers = list(document.layers)
+    layer_ids = [item.layer_id for item in layers]
+    current_index = layer_ids.index(layer_id)
+    target_index = current_index
+    for idx, item in enumerate(layers):
+        if item.layer_id == layer_id:
+            continue
+        if item.metadata.get("role") in protected_roles:
+            target_index = idx
+            break
     if "working-image" in layer_ids:
         photo_index = layer_ids.index("working-image")
-        current_index = layer_ids.index(layer_id)
-        target_index = photo_index + 1
-        if current_index != target_index:
-            document.move_layer(layer_id, target_index)
+        if target_index <= photo_index:
+            target_index = photo_index + 1
+    if current_index != target_index:
+        document.move_layer(layer_id, target_index)
     return layer_id
 
 

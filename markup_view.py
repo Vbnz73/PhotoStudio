@@ -89,9 +89,10 @@ class MarkupView(QWidget):
         self.markup_enabled = False
         self.composition_locked = False
         self.active_tool = "move"
-        # Э5: обработчик штрихов пластики/ретуши из главного окна (или None).
+        # Э5: обработчик штрихов пластики/ретуши и провайдер рамки выбранного слоя.
         self.processing_stroke_handler = None
         self._processing_stroke_active_flag = False
+        self.layer_overlay_provider = None
         self.crop_rect = QRectF()
         self.image_rect = QRectF()
         self.format_width_mm = 35.0
@@ -892,6 +893,9 @@ class MarkupView(QWidget):
             painter.restore()
         else:
             self._edge_outline_requested = None
+
+        if self.composition_locked and self.layer_overlay_provider is not None:
+            self.layer_overlay_provider(painter)
 
         if not self.markup_enabled or self.crop_rect.isEmpty():
             return

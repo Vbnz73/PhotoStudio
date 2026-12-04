@@ -467,10 +467,13 @@ class CompositeRenderer:
         entry = self._layer_cache.get(layer.layer_id)
         if entry is not None and entry[0] == key:
             return entry[1]
-        processed = apply_recipe(layer._image, recipe) if recipe else layer._image
-        masked = self._masked_image(processed, layer._mask)
-        self._layer_cache[layer.layer_id] = (key, masked)
-        return masked
+        # Сначала объединяем базовое изображение и маску прозрачности слоя,
+        # чтобы геометрические преобразования (перемещение, масштаб, поворот)
+        # и пластика переносили маску вместе с пикселями слоя.
+        masked = self._masked_image(layer._image, layer._mask)
+        processed = apply_recipe(masked, recipe) if recipe else masked
+        self._layer_cache[layer.layer_id] = (key, processed)
+        return processed
 
     @staticmethod
     def _masked_image(image: QImage, mask: QImage) -> QImage:

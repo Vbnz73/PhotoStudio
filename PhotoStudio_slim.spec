@@ -5,17 +5,34 @@ import os
 import re
 
 SYS32 = r"C:\windows\system32"
+_EXTRA_DLLS = [
+    (os.path.join(SYS32, name), ".")
+    for name in ("vcruntime140_threads.dll", "vcruntime140_1.dll", "msvcp140.dll")
+    if os.path.isfile(os.path.join(SYS32, name))
+]
 
 a = Analysis(
     ["main.py"],
     pathex=[],
-    binaries=[
-        (os.path.join(SYS32, "vcruntime140_threads.dll"), "."),
-        (os.path.join(SYS32, "vcruntime140_1.dll"), "."),
-        (os.path.join(SYS32, "msvcp140.dll"), "."),
-    ],
+    binaries=_EXTRA_DLLS,
     datas=[("face_landmarker.task", "."), ("formats_ru.json", ".")],
-    hiddenimports=[],
+    hiddenimports=[
+        "background_brush",
+        "background_editor",
+        "clothing_catalog",
+        "clothing_import",
+        "develop_engine",
+        "layer_interaction",
+        "layer_recipe",
+        "markup_view",
+        "photo_document",
+        "processing_controller",
+        "processing_section",
+        "tool_dispatcher",
+        "tool_registry",
+        "ui_appearance",
+        "warp_engine",
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=["rth_utf8.py"],

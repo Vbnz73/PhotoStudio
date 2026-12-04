@@ -66,7 +66,7 @@ class ToolRegistry:
         if section == "clothing":
             return role == CLOTHING_ROLE
         if section == "background":
-            return role == BACKGROUND_ROLE
+            return role == BACKGROUND_ROLE or layer.layer_id == "working-image"
         return False
 
     def incompatibility_reason(self, section: str, layer) -> str:
@@ -75,10 +75,14 @@ class ToolRegistry:
         role = layer_role(layer)
         if role in PROTECTED_ROLES:
             return "Защищённый служебный слой нельзя редактировать"
-        if section in ("develop", "warp", "retouch") and role == BACKGROUND_ROLE:
-            return "Проявка/пластика/ретушь не применяются к слою фона"
+        if section == "develop" and role == BACKGROUND_ROLE:
+            return "Проявка не применяется к слою «Фон». Выберите «Фотография» или «Одежда»."
+        if section == "retouch" and role == BACKGROUND_ROLE:
+            return "Ретушь не применяется к слою «Фон». Выберите «Фотография» или «Одежда»."
+        if section == "warp" and role == BACKGROUND_ROLE:
+            return "Пластика не применяется к слою «Фон». Выберите «Фотография» или «Одежда»."
         if section == "clothing" and role != CLOTHING_ROLE:
-            return "Раздел «Одежда» управляет только слоями одежды"
-        if section == "background" and role != BACKGROUND_ROLE:
-            return "Фон-инструменты работают со слоем фона"
+            return "Управление текущим PNG одежды недоступно: выбран не слой одежды (добавление нового PNG из каталога доступно)."
+        if section == "background" and role != BACKGROUND_ROLE and layer.layer_id != "working-image":
+            return "Инструменты раздела «Фон» работают с маской фотографии и слоем «Фон»."
         return ""

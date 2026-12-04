@@ -14,7 +14,7 @@
 Сборка (Windows, Python 3.12 x64):
 
     python -m venv venv
-    venv\Scripts\pip install PySide6-Essentials==6.12.0 numpy==2.5.4 ai-edge-litert==2.4.1 pyinstaller
+    venv\Scripts\pip install PySide6-Essentials==6.12.1 numpy==2.5.4 ai-edge-litert==2.4.1 pyinstaller
     copy build_tools\cv2.cp312-win_amd64.pyd venv\Lib\site-packages\
     venv\Scripts\pyinstaller --noconfirm --clean PhotoStudio_slim.spec
 
