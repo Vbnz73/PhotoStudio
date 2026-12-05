@@ -38,14 +38,17 @@ from PySide6.QtGui import (
     QIcon, QTransform, QImageReader, QImageWriter, QKeySequence, QDrag, QShortcut,
     QActionGroup,
 )
+from pathlib import Path
+
 from PySide6.QtCore import (
     QFile, QSaveFile, QIODevice, QEvent,
     Qt, QPointF, QRect, QRectF, QDir, QSize, QSettings, QTimer,
     QPoint, QObject, QRunnable, QThreadPool, Signal, QModelIndex,
-    QMimeData, QUrl, qVersion
+    QMimeData, QUrl, qVersion, QStandardPaths
 )
 from thumbnail_provider import get_thumbnail
 from photo_grid import PhotoGrid, THUMBNAIL_SIZE
+import recovery
 from markup_view import MarkupView
 from photo_document import CompositeRenderer, PhotoDocument, PhotoLayer
 from layer_recipe import (
@@ -2844,6 +2847,16 @@ class PhotoStudio(QMainWindow):
         # resizeEvent может прийти до открытия первой фотографии.
         self.current_pixmap = QPixmap()
         self.settings = QSettings("PhotoStudio", "PhotoStudio")
+        # Этап 7: восстановление несохранённой сессии. Снимок пишется не на
+        # каждое действие, а по троттлингу, и удаляется после сохранения.
+        self.recovery_dir = Path(
+            QStandardPaths.writableLocation(
+                QStandardPaths.StandardLocation.AppDataLocation)
+            or Path.home() / ".photostudio"
+        )
+        self._recovery_throttle = recovery.AutosaveThrottle(20.0)
+        self._recovery_restoring = False
+        self._recovery_pending = False
         self.setWindowTitle("Фото на документы — PhotoStudio")
 
         geometry = self.settings.value("window_geometry")
@@ -3181,6 +3194,11 @@ class PhotoStudio(QMainWindow):
             self.print_dock.hide()
             if self._format_dock_was_visible is not None:
                 self.format_dock.setVisible(self._format_dock_was_visible)
+        # Этап 7: перед закрытием пишем свежий снимок, чтобы следующий
+        # запуск мог продолжить обработку, даже если результат не сохранён.
+        if self._recovery_is_active():
+            self._recovery_throttle.reset()
+            self._schedule_recovery_snapshot(force=True)
         self.settings.setValue("window_geometry", self.saveGeometry())
         self.settings.setValue("dock_state", self.saveState())
         self.settings.setValue("current_mode", self.mode_combo.currentText())
@@ -3661,6 +3679,8 @@ class PhotoStudio(QMainWindow):
         }
         self._last_export_succeeded = True
         self._last_exported_doc_state = (document.document_id, document.revision)
+        # Результат сохранён пользователем: восстанавливать нечего.
+        self._clear_recovery_snapshot()
         self.statusBar().showMessage(
             f"Сохранено: {path} ({size.width_px} × {size.height_px} px, {size.dpi} PPI)"
         )
@@ -5029,6 +5049,167 @@ class PhotoStudio(QMainWindow):
             return
         self._apply_history_mask_entry(gray.copy(), reset_history=False)
 
+    # ---- этап 7: восстановление несохранённой сессии -------------------
+    def _recovery_is_active(self) -> bool:
+        """Снимок имеет смысл только при открытой обработке."""
+        if getattr(self, "_recovery_restoring", False):
+            return False
+        document = getattr(self, "photo_document", None)
+        if document is None or not self.view_stack or \
+                self.view_stack.currentWidget() is not self.photo_view:
+            return False
+        return bool(getattr(self.photo_view, "composition_locked", False))
+
+    def _schedule_recovery_snapshot(self, force: bool = False):
+        """Автoсохранение после значащего изменения (с троттлингом).
+
+        Не пишет на каждый штрих: снимок делается не чаще раза в 20 секунд,
+        а ``force`` используется при закрытии окна и экспорте.
+        """
+        if not self._recovery_is_active():
+            return
+        if not self._recovery_throttle.should_save(force=force):
+            return
+        self._write_recovery_snapshot()
+
+    def _write_recovery_snapshot(self):
+        document = getattr(self, "photo_document", None)
+        if document is None:
+            return
+        try:
+            payload = recovery.serialize_snapshot(
+                document,
+                source_path=getattr(self, "current_photo_path", None),
+                active_layer=self.processing_controller.active_layer(),
+                section=self.processing_controller.active_section(),
+            )
+            recovery.write_snapshot(self.recovery_dir, payload)
+        except (OSError, ValueError, RuntimeError):
+            # Сбой автoсохранения не должен мешать основной работе.
+            self.diagnostics.event("recovery.write_failed")
+            return
+        self.diagnostics.event("recovery.snapshot", bytes=len(payload["layers"]))
+
+    def _clear_recovery_snapshot(self):
+        recovery.remove_snapshot(self.recovery_dir)
+        self._recovery_throttle.reset()
+
+    def _maybe_offer_recovery(self):
+        """При старте предложить продолжить несохранённую сессию."""
+        payload = recovery.read_snapshot(self.recovery_dir)
+        if payload is None:
+            return
+        try:
+            description = recovery.describe_snapshot(payload)
+            answer = QMessageBox.question(
+                self,
+                "Восстановить сессию",
+                "После прошлого запуска осталась несохранённая обработка:\n"
+                f"{description}\n\nПродолжить с места остановки?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+        except RuntimeError:
+            return
+        if answer != QMessageBox.StandardButton.Yes:
+            self._clear_recovery_snapshot()
+            return
+        self._restore_recovery_snapshot(payload)
+
+    def _restore_recovery_snapshot(self, payload):
+        """Продолжить сессию из снимка.
+
+        Документ собирается целиком из снимка (базовый кадр и все слои с
+        масками и рецептами), поэтому не зависит от текущей разметки и
+        выбранного формата. История начинается заново: отменять действия
+        прошлого запуска нельзя, но вся обработка на месте.
+        """
+        try:
+            snapshot = recovery.decode_snapshot(payload)
+            source = snapshot.source_path
+            if source and not Path(source).is_file():
+                raise ValueError("Исходный файл больше недоступен")
+            canvas = QImage.fromData(snapshot.original_png, "PNG")
+            if canvas.isNull():
+                raise ValueError("Повреждён кадр снимка")
+            canvas = canvas.convertToFormat(QImage.Format.Format_RGBA8888)
+            if snapshot.composition_rect:
+                composition = QRectF(*snapshot.composition_rect)
+            else:
+                composition = QRectF(0, 0, canvas.width(), canvas.height())
+            layers = [
+                PhotoLayer(
+                    entry["image"],
+                    name=entry["name"],
+                    layer_id=entry["layer_id"],
+                    mask=entry["mask"],
+                    visible=entry["visible"],
+                    opacity=entry["opacity"],
+                    metadata=entry["metadata"],
+                )
+                for entry in snapshot.layers
+            ]
+            # Metadata композиции (формат экспорта и т.п.) берём из снимка.
+            metadata = dict(getattr(snapshot, "metadata", None) or {})
+            document = PhotoDocument(
+                original_image=canvas,
+                canvas_size=QSize(int(canvas.width()), int(canvas.height())),
+                layers=layers,
+                composition_rect=composition,
+                source_path=source,
+                metadata=metadata,
+            )
+        except (ValueError, KeyError, TypeError) as error:
+            self.diagnostics.event("recovery.decode_failed", error=str(error))
+            QMessageBox.warning(
+                self,
+                "Восстановление не удалось",
+                "Снимок повреждён или несовместим. Файл снимка оставлен на "
+                f"диске для разбора.\n\n{error}",
+            )
+            return
+
+        self._recovery_restoring = True
+        try:
+            pixmap = QPixmap.fromImage(canvas)
+            self.current_photo_path = source
+            self.current_pixmap = pixmap
+            self.original_pixmap = pixmap.copy()
+            self.working_pixmap = QPixmap.fromImage(canvas)
+            self.background_source_pixmap = None
+            self._export_size = None
+            self._export_cache = None
+            self.photo_view.set_photo(pixmap)
+            self.photo_view.crop_rect = QRectF(composition)
+            self.photo_view.composition_locked = True
+            self.photo_view.background_mask = None
+            self._set_background_mask_edit(None)
+            self.photo_document = document
+            self.processing_controller.load_recovered_document(
+                document,
+                active_layer=snapshot.active_layer,
+                section=snapshot.section,
+            )
+            self.photo_view.update_photo_pixels(
+                QPixmap.fromImage(self.composite_renderer.render(document)))
+            self.change_mode("processing")
+            self.update_file_preview(self.working_pixmap)
+            self._refresh_history_panel()
+        except (RuntimeError, ValueError) as error:
+            self.diagnostics.event("recovery.restore_failed", error=str(error))
+            QMessageBox.warning(
+                self,
+                "Восстановление не удалось",
+                "Не удалось продолжить сессию; открытых изменений не "
+                f"затронуто.\n\n{error}",
+            )
+            return
+        finally:
+            self._recovery_restoring = False
+        self._recovery_throttle.reset()
+        recovery.remove_snapshot(self.recovery_dir)
+        self.statusBar().showMessage("Сессия восстановлена", 4000)
+
     def _refresh_history_panel(self):
         """Безопасно обновить панель истории (она может быть уже удалена)."""
         panel = getattr(self, "history_panel", None)
@@ -5039,6 +5220,10 @@ class PhotoStudio(QMainWindow):
         except RuntimeError:
             # C++ объект панели уже удалён — обновлять нечего.
             pass
+        # Любой пункт истории — значащее изменение обработки.
+        schedule = getattr(self, "_schedule_recovery_snapshot", None)
+        if schedule is not None:
+            schedule()
 
     def undo_document_action(self):
         """Ctrl+Z: отменить последнее действие во всей истории документа."""
@@ -9109,4 +9294,6 @@ if __name__ == "__main__":
     app = QApplication(sys.argv)
     window = PhotoStudio()
     window.show()
+    # Этап 7: после появления окна предложить продолжить несохранённую сессию.
+    QTimer.singleShot(0, window._maybe_offer_recovery)
     sys.exit(app.exec())

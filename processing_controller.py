@@ -354,6 +354,30 @@ class ProcessingController(QObject):
         """Пересобрать предпросмотр после внешних изменений документа."""
         self.sync_from_document(emit_preview=True)
 
+    def load_recovered_document(self, document: PhotoDocument,
+                                active_layer: Optional[str] = None,
+                                section: Optional[str] = None) -> None:
+        """Подключить восстановленный из снимка документ без правок пикселей.
+
+        В отличие от ``set_document`` не сбрасывает раздел и активный слой:
+        пользователь продолжает с того же места. История начинается заново —
+        действия прошлого запуска отменить нельзя.
+        """
+        self._document = document
+        self._pending = {}
+        self._preview_doc_key = None
+        self._before_after = False
+        self._active_tool = None
+        self._history.clear()
+        valid_ids = {layer.layer_id for layer in document.layers}
+        self._active_layer = (active_layer if active_layer in valid_ids
+                              else self._default_layer())
+        if section:
+            self._active_section = section
+        self._rebuild_preview()
+        self.state_changed.emit()
+        self.history_changed.emit()
+
     def _default_layer(self) -> Optional[str]:
         return default_layer_id(self._document)
 
