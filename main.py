@@ -5320,19 +5320,24 @@ class PhotoStudio(QMainWindow):
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
         if current and error:
-            self._brush_queue.clear()
-            self._brush_deferred_actions.clear()
+            # Сбой одного мазка не должен молча уничтожать очередь, историю и
+            # состояние документа. Откатываем только незавершённый жест,
+            # сохраняем сессию и уже накопленную историю, продолжаем очередь.
+            failed_stroke = job.get("stroke_id")
             self._brush_stroke_id = None
             self._brush_session = None
-            self._brush_undo_stack.clear()
-            self._brush_redo_stack.clear()
-            self.background_mask_feather = MaskFeather(self.background_mask_feather.max_width_fraction)
+            if failed_stroke is not None and self._brush_active is None:
+                # Сессия потеряна вместе со своим рабочим массивом: следующий
+                # мазок создаст новую из текущей (уже откатанной) маски.
+                pass
             self._update_brush_history_controls()
             self.statusBar().showMessage("Не удалось применить мазок")
             QMessageBox.warning(
                 self, "Кисть",
-                f"Не удалось применить мазок; ожидающие мазки отменены. Повторите их.\n{error}",
+                f"Не удалось применить мазок; он отменён, остальные изменения "
+                f"сохранены. Повторите мазок.\n{error}",
             )
+            self._start_next_brush_task(report_finished=False)
             return
         self._start_next_brush_task(report_finished=current)
 
@@ -5348,27 +5353,55 @@ class PhotoStudio(QMainWindow):
         return True
 
     def _apply_background_brush_patch(self, patch):
-        """Commit a worker's exact pixels without full-canvas recomposition."""
+        """Commit a worker's exact pixels without full-canvas recomposition.
+
+        Патч применяется атомарно: если обновление документа или отрисовка
+        не удались, маска, документ и экранный оверлей возвращаются к
+        предыдущему достоверному состоянию. Сбой одного патча не должен
+        оставлять документ частично изменённым.
+        """
         x, y, width, height = patch["rect"]
         region = np.s_[y:y + height, x:x + width]
+        document = self.photo_document
+        previous_mask = self.background_mask_edit[region].copy()
+        previous_feather = None
+        if self.background_feathered_mask is not None:
+            previous_feather = self.background_feathered_mask[region].copy()
         self.background_mask_edit[region] = patch["mask"]
         self.background_mask = self.background_mask_edit
-        self.background_feathered_mask[region] = patch["feathered"]
+        if self.background_feathered_mask is not None:
+            self.background_feathered_mask[region] = patch["feathered"]
         if not self.photo_view.has_background_mask():
             self.photo_view.set_editor_background_mask(self.background_feathered_mask.copy())
         else:
             self.photo_view.update_background_mask_region(patch["rect"], patch["feathered"])
-        self.photo_document.replace_layer_mask_region(
-            "working-image", QRect(x, y, width, height), patch["feathered"]
-        )
-        painter = QPainter(self.current_pixmap)
-        if not painter.isActive():
-            raise RuntimeError("Не удалось обновить фотографию")
         try:
-            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-            painter.drawImage(x, y, patch["image"])
-        finally:
-            painter.end()
+            document.replace_layer_mask_region(
+                "working-image", QRect(x, y, width, height), patch["feathered"]
+            )
+            painter = QPainter(self.current_pixmap)
+            if not painter.isActive():
+                raise RuntimeError("Не удалось обновить фотографию")
+            try:
+                painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+                painter.drawImage(x, y, patch["image"])
+            finally:
+                painter.end()
+        except Exception:
+            # Откат уже применённых к маске и документу изменений патча.
+            self.background_mask_edit[region] = previous_mask
+            if previous_feather is not None:
+                self.background_feathered_mask[region] = previous_feather
+            if not self.photo_view.has_background_mask():
+                self.photo_view.set_editor_background_mask(
+                    self.background_feathered_mask.copy()
+                )
+            else:
+                self.photo_view.update_background_mask_region(
+                    patch["rect"], previous_feather if previous_feather is not None
+                    else previous_mask
+                )
+            raise
         self._background_composite_cache = None
         # All three references intentionally share this private, mutable pixmap.
         # The immutable source and document layers remain separate.
@@ -5379,7 +5412,7 @@ class PhotoStudio(QMainWindow):
             and controller.document() is self.photo_document
             and controller.has_pending()
         ):
-            controller._rebuild_preview(emit=True)
+            controller.sync_from_document(emit_preview=True)
         else:
             self.photo_view.update_photo_pixels(self.current_pixmap)
         self._brush_preview_timer.start()

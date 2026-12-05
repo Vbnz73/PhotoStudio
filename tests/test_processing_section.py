@@ -178,13 +178,23 @@ class RegistryDispatcherTests(unittest.TestCase):
                                 metadata={"role": "replaceable-background"})
         protected = PhotoLayer(gradient(8, 8), layer_id="corner",
                                metadata={"role": "protected-stamp-corner"})
+        # Проявка доступна и фону (требование доработки), и фото, и одежде.
         self.assertTrue(registry.is_compatible("develop", photo))
         self.assertTrue(registry.is_compatible("develop", clothing))
-        self.assertFalse(registry.is_compatible("develop", background))
+        self.assertTrue(registry.is_compatible("develop", background))
         self.assertFalse(registry.is_compatible("warp", protected))
+        self.assertFalse(registry.is_compatible("retouch", background))
+        self.assertFalse(registry.is_compatible("warp", background))
         self.assertTrue(registry.is_compatible("clothing", clothing))
         self.assertFalse(registry.is_compatible("clothing", photo))
-        self.assertTrue(registry.incompatibility_reason("develop", background))
+        self.assertTrue(registry.is_compatible("background", photo))
+        self.assertFalse(registry.is_compatible("background", background))
+        for section in ("develop", "background", "retouch", "warp",
+                        "clothing", "eraser"):
+            self.assertTrue(registry.is_compatible(section, photo)
+                            or section in ("clothing",))
+        self.assertTrue(registry.incompatibility_reason("retouch", background))
+        self.assertTrue(registry.incompatibility_reason("clothing", photo))
 
     def test_dispatcher_routes(self):
         photo = gradient(16, 16)

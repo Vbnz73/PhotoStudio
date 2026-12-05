@@ -8,20 +8,18 @@
 
 from typing import Dict, List
 
-from processing_controller import (
+from tool_compat import (
     BACKGROUND_ROLE,
     CLOTHING_ROLE,
     PROTECTED_ROLES,
+    SECTION_LABELS,
+    SECTIONS as SECTION_IDS,
+    incompatibility_reason as _reason,
     layer_role,
+    is_tool_compatible,
 )
 
-SECTIONS = (
-    ("develop", "Проявка"),
-    ("background", "Фон"),
-    ("retouch", "Ретушь"),
-    ("warp", "Пластика"),
-    ("clothing", "Одежда"),
-)
+SECTIONS = tuple((section, SECTION_LABELS[section]) for section in SECTION_IDS)
 
 # Параметры проявки первого прототипа: ключ, подпись, минимум, максимум, neutral.
 DEVELOP_PARAMS = (
@@ -56,33 +54,9 @@ class ToolRegistry:
         return dict(BRUSH_TOOLS.get(section, {}))
 
     def is_compatible(self, section: str, layer) -> bool:
-        if layer is None:
-            return False
-        role = layer_role(layer)
-        if role in PROTECTED_ROLES:
-            return False
-        if section in ("develop", "warp", "retouch"):
-            return role != BACKGROUND_ROLE
-        if section == "clothing":
-            return role == CLOTHING_ROLE
-        if section == "background":
-            return role == BACKGROUND_ROLE or layer.layer_id == "working-image"
-        return False
+        """Единое правило совместимости (см. ``tool_compat``)."""
+        return is_tool_compatible(section, layer)
 
     def incompatibility_reason(self, section: str, layer) -> str:
-        if layer is None:
-            return "Слой не выбран"
-        role = layer_role(layer)
-        if role in PROTECTED_ROLES:
-            return "Защищённый служебный слой нельзя редактировать"
-        if section == "develop" and role == BACKGROUND_ROLE:
-            return "Проявка не применяется к слою «Фон». Выберите «Фотография» или «Одежда»."
-        if section == "retouch" and role == BACKGROUND_ROLE:
-            return "Ретушь не применяется к слою «Фон». Выберите «Фотография» или «Одежда»."
-        if section == "warp" and role == BACKGROUND_ROLE:
-            return "Пластика не применяется к слою «Фон». Выберите «Фотография» или «Одежда»."
-        if section == "clothing" and role != CLOTHING_ROLE:
-            return "Управление текущим PNG одежды недоступно: выбран не слой одежды (добавление нового PNG из каталога доступно)."
-        if section == "background" and role != BACKGROUND_ROLE and layer.layer_id != "working-image":
-            return "Инструменты раздела «Фон» работают с маской фотографии и слоем «Фон»."
-        return ""
+        """Понятное объяснение недоступности инструмента."""
+        return _reason(section, layer)

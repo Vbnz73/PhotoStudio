@@ -28,20 +28,32 @@ from develop_engine import neutral_develop
 from layer_interaction import hit_test_layer
 from layer_recipe import RECIPE_KEY, default_recipe, neutral_geometry
 from photo_document import CompositeRenderer, PhotoDocument, PhotoLayer
+from tool_compat import (
+    BACKGROUND_ROLE,
+    CLOTHING_ROLE,
+    PROTECTED_ROLES,
+    SECTION_BACKGROUND,
+    SECTION_CLOTHING,
+    SECTION_DEVELOP,
+    SECTION_ERASER,
+    SECTION_RETOUCH,
+    SECTION_WARP,
+    SECTIONS,
+    SUBJECT_ROLE,
+    default_layer_id,
+    incompatibility_reason as _incompatibility_reason,
+    is_tool_compatible,
+    layer_kind,
+    layer_role,
+    sections_for_layer,
+)
+from tool_compat import is_protected as _is_protected
 from warp_engine import empty_warp
-
-SECTIONS = ("develop", "background", "retouch", "warp", "clothing")
-PROTECTED_ROLES = {"outside-original-white-canvas", "protected-stamp-corner"}
-BACKGROUND_ROLE = "replaceable-background"
-CLOTHING_ROLE = "clothing"
-
-
-def layer_role(layer) -> Optional[str]:
-    return layer.metadata.get("role")
 
 
 def is_protected(layer) -> bool:
-    return layer_role(layer) in PROTECTED_ROLES
+    """Служебный слой (защищён от редактирования)."""
+    return _is_protected(layer)
 
 
 class ProcessingController(QObject):
@@ -123,18 +135,7 @@ class ProcessingController(QObject):
         self.sync_from_document(emit_preview=True)
 
     def _default_layer(self) -> Optional[str]:
-        if self._document is None:
-            return None
-        for layer in self._document.layers:
-            if layer.layer_id == "working-image" and not is_protected(layer):
-                return layer.layer_id
-        for layer in self._document.layers:
-            if not is_protected(layer) and layer_role(layer) != BACKGROUND_ROLE:
-                return layer.layer_id
-        for layer in self._document.layers:
-            if not is_protected(layer):
-                return layer.layer_id
-        return None
+        return default_layer_id(self._document)
 
     def active_layer(self) -> Optional[str]:
         return self._active_layer
@@ -174,25 +175,61 @@ class ProcessingController(QObject):
         return [layer for layer in self._document.layers if not is_protected(layer)]
 
     def compatible_layers(self, section: Optional[str] = None) -> List[PhotoLayer]:
-        """Слои, совместимые со специализированными операциями указанного раздела."""
+        """Слои, совместимые с инструментом раздела (единая матрица)."""
         section = section or self._active_section
         if self._document is None:
             return []
-        result = []
-        for layer in self._document.layers:
-            if is_protected(layer):
-                continue
-            role = layer_role(layer)
-            if section in ("develop", "warp", "retouch"):
-                if role != BACKGROUND_ROLE:
-                    result.append(layer)
-            elif section == "clothing":
-                if role == CLOTHING_ROLE:
-                    result.append(layer)
-            elif section == "background":
-                if role == BACKGROUND_ROLE:
-                    result.append(layer)
-        return result
+        return [layer for layer in self._document.layers
+                if is_tool_compatible(section, layer)]
+
+    def incompatible_layers(self, section: Optional[str] = None) -> List[PhotoLayer]:
+        """Пользовательские слои, к которым инструмент раздела неприменим."""
+        section = section or self._active_section
+        if self._document is None:
+            return []
+        return [layer for layer in self._document.layers
+                if not is_protected(layer) and not is_tool_compatible(section, layer)]
+
+    def can_edit(self, layer_id: Optional[str] = None,
+                 section: Optional[str] = None) -> bool:
+        """Применим ли инструмент раздела к слою (для интерфейса)."""
+        if self._document is None:
+            return False
+        target = layer_id or self._active_layer
+        if target is None:
+            return False
+        try:
+            layer = self._document.get_layer(target)
+        except (KeyError, ValueError):
+            return False
+        return is_tool_compatible(section or self._active_section, layer)
+
+    def incompatibility_reason(self, layer_id: Optional[str] = None,
+                               section: Optional[str] = None) -> str:
+        """Понятное объяснение недоступности инструмента (пусто — доступен)."""
+        if self._document is None:
+            return "Документ не открыт"
+        target = layer_id or self._active_layer
+        if target is None:
+            return "Слой не выбран"
+        try:
+            layer = self._document.get_layer(target)
+        except (KeyError, ValueError):
+            return "Слой не найден"
+        return _incompatibility_reason(section or self._active_section, layer)
+
+    def sections_for_layer(self, layer_id: Optional[str] = None) -> tuple:
+        """Разделы, доступные для указанного слоя."""
+        if self._document is None:
+            return ()
+        target = layer_id or self._active_layer
+        if target is None:
+            return ()
+        try:
+            layer = self._document.get_layer(target)
+        except (KeyError, ValueError):
+            return ()
+        return sections_for_layer(layer)
 
     # ---- автоматический выбор слоя мышью (hit-test) ---------------------
     def hit_test(
@@ -278,12 +315,14 @@ class ProcessingController(QObject):
         return self._committed_geometry(target)
 
     def _can_apply_image_processing(self, layer_id: Optional[str]) -> bool:
+        """Проявка доступна фотографии, человеку и одежде — но не фону."""
         if self._document is None or layer_id is None:
             return False
-        layer = self._document.get_layer(layer_id)
-        if is_protected(layer):
+        try:
+            layer = self._document.get_layer(layer_id)
+        except (KeyError, ValueError):
             return False
-        return layer_role(layer) != BACKGROUND_ROLE
+        return is_tool_compatible(SECTION_DEVELOP, layer)
 
     def _ensure_pending(self, layer_id: str) -> Dict:
         if layer_id not in self._pending:
@@ -308,7 +347,13 @@ class ProcessingController(QObject):
             return layer_id in self._pending
         return bool(self._pending)
 
-    def _rebuild_preview(self) -> None:
+    def _rebuild_preview(self, *, emit: bool = False) -> None:
+        """Пересобрать документ предпросмотра из подтверждённого состояния.
+
+        ``emit=True`` — сразу отправить результат подписчикам ``preview_changed``.
+        Флаг нужен внешним вызовам (кисть фона), которые меняют документ
+        напрямую и обязаны обновить изображение, не дублируя логику показа.
+        """
         if self._document is None:
             self._preview = None
             self._preview_doc_key = None
@@ -316,19 +361,21 @@ class ProcessingController(QObject):
         if not self._pending:
             self._preview = self._document
             self._preview_doc_key = None
-            return
-        doc_key = (self._document.document_id, self._document.revision)
-        if (
-            self._preview is None
-            or self._preview is self._document
-            or self._preview_doc_key != doc_key
-        ):
-            self._preview = self._document.copy()
-            self._preview_doc_key = doc_key
-        for layer_id, recipe in self._pending.items():
-            effective = deepcopy(recipe)
-            effective["geometry"] = self._committed_geometry(layer_id)
-            self._preview.update_layer_metadata(layer_id, {RECIPE_KEY: effective})
+        else:
+            doc_key = (self._document.document_id, self._document.revision)
+            if (
+                self._preview is None
+                or self._preview is self._document
+                or self._preview_doc_key != doc_key
+            ):
+                self._preview = self._document.copy()
+                self._preview_doc_key = doc_key
+            for layer_id, recipe in self._pending.items():
+                effective = deepcopy(recipe)
+                effective["geometry"] = self._committed_geometry(layer_id)
+                self._preview.update_layer_metadata(layer_id, {RECIPE_KEY: effective})
+        if emit:
+            self._emit_preview()
 
     def _emit_preview(self) -> None:
         if self._document is None:

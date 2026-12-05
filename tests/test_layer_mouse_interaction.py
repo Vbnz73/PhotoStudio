@@ -548,21 +548,31 @@ class UnifiedPanelHandlesAndFullWindowWorkflowTests(unittest.TestCase):
         try:
             rig.controller.set_active_layer("background-fill")
             bg_layer = rig.doc.get_layer("background-fill")
+            # Проявка применима к фону; ретушь/пластика — нет.
             for sec in ("develop", "retouch", "warp"):
                 rig.controller.set_active_section(sec)
                 self.assertEqual(rig.controller.active_layer(), "background-fill")
-                self.assertFalse(rig.section.registry.is_compatible(sec, bg_layer))
-                self.assertIn("Фон", rig.section.layer_hint.text())
-                if sec == "develop":
-                    self.assertFalse(rig.section._develop_controls["exposure"][0].isEnabled())
-                elif sec == "retouch":
-                    self.assertFalse(rig.section.retouch_brush_button.isEnabled())
-                elif sec == "warp":
-                    self.assertFalse(rig.section.warp_brush_button.isEnabled())
+                applies = sec == "develop"
+                self.assertEqual(
+                    rig.section.registry.is_compatible(sec, bg_layer), applies)
+                if applies:
+                    self.assertTrue(rig.section._develop_controls["exposure"][0].isEnabled())
+                    self.assertFalse(rig.section.layer_hint.isVisible())
+                else:
+                    self.assertIn("Фон", rig.section.layer_hint.text())
+                    if sec == "retouch":
+                        self.assertFalse(rig.section.retouch_brush_button.isEnabled())
+                    else:
+                        self.assertFalse(rig.section.warp_brush_button.isEnabled())
 
+            # Раздел «Фон» правит маску фотографии, а не готовый слой фона.
             rig.controller.set_active_section("background")
-            self.assertTrue(rig.section.registry.is_compatible("background", bg_layer))
-            self.assertEqual(rig.controller.active_layer(), "background-fill")
+            self.assertFalse(rig.section.registry.is_compatible("background", bg_layer))
+            self.assertIn("фотографии", rig.section.layer_hint.text())
+            rig.controller.set_active_layer("working-image")
+            self.assertTrue(rig.section.registry.is_compatible(
+                "background", rig.doc.get_layer("working-image")))
+            rig.controller.set_active_layer("background-fill")
 
             rig.controller.set_active_section("clothing")
             rig.controller.set_active_layer("working-image")

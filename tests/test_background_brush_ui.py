@@ -262,23 +262,46 @@ class BackgroundBrushUiTests(unittest.TestCase):
         self.assertEqual(w.current_pixmap.toImage().convertToFormat(QImage.Format.Format_RGBA8888),
                          w.composite_renderer.render(w.photo_document).convertToFormat(QImage.Format.Format_RGBA8888))
 
-    def test_worker_failure_cancels_queued_strokes_and_deferred_actions(self):
+    def test_worker_failure_keeps_queue_history_and_deferred_actions(self):
+        """Сбой мазка не уничтожает очередь, историю и отложенные действия.
+
+        Контракт доработки: ошибка одного мазка откатывает только его,
+        очередь продолжает обрабатываться, история мазков сохраняется,
+        отложенный экспорт выполняется после слива очереди.
+        """
         w = self.window
         callbacks = []
         original = w.background_mask_edit.copy()
-        with patch.object(fixtures.studio, "brush_footprint", side_effect=RuntimeError("worker failed")) as worker, \
+        real = fixtures.studio.brush_footprint
+
+        def flaky(*args, **kwargs):
+            if flaky.remaining > 0:
+                flaky.remaining -= 1
+                raise RuntimeError("worker failed")
+            return real(*args, **kwargs)
+
+        flaky.remaining = 1
+        with patch.object(fixtures.studio, "brush_footprint", side_effect=flaky) as worker, \
              patch.object(fixtures.studio.QMessageBox, "warning") as warning:
+            # Мазок из двух сегментов: первый сегмент падает, второй должен
+            # обработаться — очередь НЕ отменяется.
             w.queue_background_brush(None, QPointF(185, 200), "paint", 30, 50)
-            w.queue_background_brush(QPointF(185, 200), QPointF(195, 210), "erase", 30, 50)
+            w.queue_background_brush(QPointF(185, 200), QPointF(195, 210), "paint", 30, 50)
             self.assertTrue(w._defer_until_brush_finished("export-test", lambda: callbacks.append("export")))
-            self.wait_until(lambda: warning.called)
+            w.finish_background_brush()
+            self.wait_until(lambda: bool(callbacks) and not w._brush_work_pending())
             self.app.processEvents()
-        self.assertEqual(worker.call_count, 1)
-        self.assertFalse(w._brush_work_pending())
-        self.assertEqual(callbacks, [])
+        warning.assert_called_once()
+        self.assertIn("остальные изменения сохранены", warning.call_args.args[2])
+        self.assertGreaterEqual(worker.call_count, 2)
+        # Очередь обработана, отложенное действие выполнено, история жива.
+        self.assertEqual(len(w._brush_queue), 0)
+        self.assertEqual(callbacks, ["export"])
         self.assertEqual(w._brush_deferred_actions, {})
-        np.testing.assert_array_equal(w.background_mask_edit, original)
-        self.assertIn("ожидающие мазки отменены", warning.call_args.args[2])
+        self.assertTrue(w._brush_undo_stack)
+        self.assertTrue(w.background_undo_button.isEnabled())
+        # Выживший сегмент реально изменил маску (сбой не откатил жест целиком).
+        self.assertFalse(np.array_equal(w.background_mask_edit, original))
 
     def test_pending_brush_defers_export_and_print_and_stale_results_are_ignored(self):
         w = self.window

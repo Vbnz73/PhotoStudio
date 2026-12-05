@@ -699,21 +699,27 @@ class InterfaceAppearanceTests(unittest.TestCase):
         self.assertIs(w.view_stack.currentWidget(), w.photo_view)
         self.assertTrue(w.mode_actions["processing"].isChecked())
 
-    def test_failed_brush_work_and_legacy_edit_clear_history_controls(self):
+    def test_failed_brush_work_keeps_history_and_legacy_edit_clears_it(self):
+        """Ошибка мазка сохраняет историю; замена маски (legacy) её сбрасывает."""
         w = self.window
         self.prepare_background()
         self.gesture()
         self.assertTrue(w.background_undo_button.isEnabled())
+        history_before = len(w._brush_undo_stack)
         with patch.object(fixtures.studio, "brush_footprint", side_effect=RuntimeError("worker error")), \
              patch.object(fixtures.studio.QMessageBox, "warning") as warning:
             w.queue_background_brush(None, QPointF(160, 200), "paint", 40, 50)
             w.finish_background_brush()
             self.wait_until(lambda: not w._brush_work_pending())
             warning.assert_called_once()
-        self.assertFalse(w.background_undo_button.isEnabled())
+        # История не обнулена: сбой одного мазка её не трогает.
+        self.assertEqual(len(w._brush_undo_stack), history_before)
+        self.assertTrue(w.background_undo_button.isEnabled())
         self.assertFalse(w.background_redo_button.isEnabled())
         self.gesture(160, 200)
         self.assertTrue(w.background_undo_button.isEnabled())
+        # Новая маска из внешнего алгоритма — не мазок: историю кисти она
+        # действительно должна сбросить, иначе отмена вернула бы чужие тайлы.
         w.apply_background_brush(None, QPointF(150, 190), "paint", 40, 50)
         self.assertEqual(w._brush_undo_stack, [])
         self.assertFalse(w.background_undo_button.isEnabled())

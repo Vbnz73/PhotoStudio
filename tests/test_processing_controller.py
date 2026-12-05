@@ -158,7 +158,8 @@ class ControllerWarpTests(unittest.TestCase):
 @unittest.skipIf(DEPENDENCY_ERROR is not None,
                  f"Недоступны Qt/NumPy: {DEPENDENCY_ERROR}")
 class ControllerSessionTests(unittest.TestCase):
-    def test_compatibility_excludes_protected_and_background(self):
+    def test_compatibility_matrix_per_layer_kind(self):
+        """Единая матрица: проявка = все пользовательские слои (включая фон)."""
         controller, doc = make_controller()
         protected = PhotoLayer(gradient(48, 32), layer_id="corner",
                                metadata={"role": "protected-stamp-corner"})
@@ -167,11 +168,23 @@ class ControllerSessionTests(unittest.TestCase):
                                 metadata={"role": "replaceable-background"})
         doc.add_layer(background)
         controller.refresh()
-        ids = [l.layer_id for l in controller.compatible_layers("develop")]
-        self.assertIn("working-image", ids)
-        self.assertIn("clothing-1", ids)
-        self.assertNotIn("corner", ids)
-        self.assertNotIn("background-fill", ids)
+        develop_ids = [l.layer_id for l in controller.compatible_layers("develop")]
+        self.assertIn("working-image", develop_ids)
+        self.assertIn("clothing-1", develop_ids)
+        self.assertIn("background-fill", develop_ids)
+        self.assertNotIn("corner", develop_ids)
+        # Фон не ретушируется и не пластикуется; одежда — только раздел «Одежда».
+        for section in ("retouch", "warp"):
+            ids = [l.layer_id for l in controller.compatible_layers(section)]
+            self.assertNotIn("background-fill", ids)
+            self.assertIn("working-image", ids)
+            self.assertIn("clothing-1", ids)
+        self.assertEqual(
+            [l.layer_id for l in controller.compatible_layers("clothing")],
+            ["clothing-1"],
+        )
+        self.assertNotIn("corner", [l.layer_id
+                                    for l in controller.compatible_layers("background")])
 
     def test_set_active_layer_rejects_protected(self):
         controller, doc = make_controller()
