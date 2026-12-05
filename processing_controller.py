@@ -25,6 +25,13 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QImage
 
 from develop_engine import neutral_develop
+from document_history import (
+    LABELS,
+    DocumentHistory,
+    DocumentSnapshotStep,
+    RecipePatchStep,
+    RecipeReplaceStep,
+)
 from layer_interaction import hit_test_layer
 from layer_recipe import RECIPE_KEY, default_recipe, neutral_geometry
 from photo_document import CompositeRenderer, PhotoDocument, PhotoLayer
@@ -62,6 +69,7 @@ class ProcessingController(QObject):
     preview_changed = Signal(QImage)
     state_changed = Signal()
     committed = Signal()
+    history_changed = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -74,6 +82,10 @@ class ProcessingController(QObject):
         self._active_section: str = "develop"
         self._active_tool: Optional[str] = None
         self._before_after: bool = False
+        # Единая история документа: одна на документ, общая для всех разделов.
+        self._history = DocumentHistory(self)
+        self._history.add_listener(self._on_history_changed)
+        self._gesture_depth = 0
 
     # ---- документ и состояние -------------------------------------------
     def set_document(self, document: Optional[PhotoDocument]) -> None:
@@ -83,9 +95,134 @@ class ProcessingController(QObject):
         self._before_after = False
         self._active_tool = None
         self._active_layer = self._default_layer()
+        self._history.clear()
         self._rebuild_preview()
         self.state_changed.emit()
         self._emit_preview()
+
+    # ---- единая история документа ---------------------------------------
+    def history(self) -> DocumentHistory:
+        return self._history
+
+    def _on_history_changed(self, _history=None) -> None:
+        self._rebuild_preview()
+        self._emit_preview()
+        self.state_changed.emit()
+        self.history_changed.emit()
+
+    def undo(self) -> bool:
+        """Отменить последний пункт истории документа."""
+        self.accept_pending_as_history()
+        changed = self._history.undo()
+        self._after_history_change()
+        return changed
+
+    def redo(self) -> bool:
+        """Повторить отменённый пункт истории документа."""
+        changed = self._history.redo()
+        self._after_history_change()
+        return changed
+
+    def jump_to_history(self, index: int) -> bool:
+        """Перейти к любому состоянию истории (0 — исходное)."""
+        self.accept_pending_as_history()
+        changed = self._history.jump_to(index)
+        self._after_history_change()
+        return changed
+
+    def _after_history_change(self) -> None:
+        # Рецепт мог вернуться к прежним значениям — незавершённый
+        # предпросмотр больше не соответствует документу.
+        self._pending = {}
+        self._preview_doc_key = None
+        self._rebuild_preview()
+        self._emit_preview()
+        self.state_changed.emit()
+
+    def begin_gesture(self, label: str, coalesce_key: Optional[str] = None) -> None:
+        """Открыть один жест (перетаскивание, серия ползунка).
+
+        Все изменения до ``end_gesture`` попадут в один пункт истории.
+        Вложенные вызовы (например, перетаскивание, вызывающее set_geometry)
+        не закрывают жест раньше времени.
+        """
+        if self._gesture_depth == 0:
+            self._history.begin(label, coalesce_key=coalesce_key)
+        self._gesture_depth += 1
+
+    def end_gesture(self) -> None:
+        if self._gesture_depth <= 0:
+            return
+        self._gesture_depth -= 1
+        if self._gesture_depth == 0:
+            self._history.commit()
+
+    def record_recipe_change(self, layer_id: str, before: Dict, after: Dict,
+                             label: str = "Обработка") -> None:
+        """Записать изменение рецепта слоя в общую историю."""
+        if before == after:
+            return
+        self._history.apply(label, [RecipeReplaceStep(layer_id, before, after)])
+
+    # ---- протокол хоста истории (DocumentHistory -> controller) ---------
+    def read_recipe(self, layer_id: str) -> Dict:
+        layer = self._document.get_layer(layer_id)
+        current = layer.metadata.get(RECIPE_KEY)
+        return deepcopy(current) if current else default_recipe()
+
+    def write_recipe(self, layer_id: str, recipe: Optional[Dict],
+                     *, replace: bool = True) -> None:
+        """Записать рецепт слоя. ``None`` — удалить переопределение."""
+        if self._document is None:
+            return
+        if recipe is None:
+            self._document.reset_layer_recipe(layer_id)
+        else:
+            self._document.update_layer_metadata(layer_id, {RECIPE_KEY: deepcopy(recipe)})
+        if layer_id in self._pending:
+            self._pending[layer_id] = deepcopy(recipe) if recipe else default_recipe()
+        self._preview_doc_key = None
+        self._rebuild_preview()
+
+    def write_mask_region(self, layer_id: str, rect, pixels) -> None:
+        from PySide6.QtCore import QRect
+        x, y, width, height = rect
+        self._document.replace_layer_mask_region(
+            layer_id, QRect(int(x), int(y), int(width), int(height)), pixels
+        )
+        self._sync_layer_to_preview(layer_id)
+        self._rebuild_preview()
+
+    def write_image_region(self, layer_id: str, rect, pixels) -> None:
+        layer = self._document.get_layer(layer_id)
+        x, y, width, height = rect
+        image = layer.image.copy()
+        from PySide6.QtGui import QPainter
+        painter = QPainter(image)
+        try:
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            painter.drawImage(int(x), int(y), pixels)
+        finally:
+            painter.end()
+        self._document.replace_layer_image(layer_id, image)
+        self._sync_layer_to_preview(layer_id)
+        self._rebuild_preview()
+
+    def restore_layers(self, layers) -> None:
+        self._document.restore_layers(layers)
+        self._preview_doc_key = None
+        self._rebuild_preview()
+
+    def _sync_layer_to_preview(self, layer_id: str) -> None:
+        preview = self._preview
+        if preview is None or preview is self._document or self._document is None:
+            return
+        try:
+            preview.replace_layer_image(layer_id, self._document.get_layer(layer_id).image)
+            preview.replace_layer_mask(layer_id, self._document.get_layer(layer_id).mask)
+        except (KeyError, ValueError):
+            self._preview = None
+        self._preview_doc_key = None
 
     def document(self) -> Optional[PhotoDocument]:
         return self._document
@@ -392,6 +529,12 @@ class ProcessingController(QObject):
 
     # ---- проявка (Э3) ----------------------------------------------------
     def set_develop_param(self, name: str, value: int) -> None:
+        """Изменить параметр проявки.
+
+        Один и тот же ползунок в пределах открытого жеста сливается в один
+        пункт истории; без открытого жеста каждая правка — отдельный пункт,
+        но соседние правки одного параметра всё равно уплотняются.
+        """
         if not self._can_apply_image_processing(self._active_layer):
             return
         recipe = self._ensure_pending(self._active_layer)
@@ -405,6 +548,30 @@ class ProcessingController(QObject):
         recipe = self._ensure_pending(self._active_layer)
         recipe["develop"] = neutral_develop()
         self._touch()
+
+    # ---- принятие сессии в историю --------------------------------------
+    def accept_pending_as_history(self) -> bool:
+        """Зафиксировать незавершённые настройки как пункт единой истории.
+
+        Смена раздела, нажатие «Отменить» в меню или «Принять» не должны
+        терять уже сделанную работу: всё, что накоплено в предпросмотре,
+        становится одной записью истории.
+        """
+        if not self._pending:
+            return False
+        entries = []
+        for layer_id, recipe in list(self._pending.items()):
+            to_commit = deepcopy(recipe)
+            to_commit["geometry"] = self._committed_geometry(layer_id)
+            before = self._document.get_layer(layer_id).metadata.get(RECIPE_KEY)
+            entries.append(RecipeReplaceStep(layer_id, before, to_commit))
+            self._document.update_layer_metadata(layer_id, {RECIPE_KEY: to_commit})
+        self._pending = {}
+        label = LABELS.get(self._active_section, "Обработка")
+        self._history.apply(label, entries)
+        self._preview_doc_key = None
+        self._rebuild_preview()
+        return True
 
     # ---- пластика (Э4) ---------------------------------------------------
     def add_warp_stroke(self, x0, y0, x1, y1, radius, strength) -> None:
@@ -463,7 +630,14 @@ class ProcessingController(QObject):
         if rotation is not None:
             geometry["rotation"] = float(rotation)
 
+        previous_geometry = self._committed_geometry(target)
+        if previous_geometry == geometry:
+            return
         self._document.update_layer_metadata(target, {RECIPE_KEY: committed})
+        self._history.apply(
+            "Перемещение слоя",
+            [RecipePatchStep(target, "geometry", previous_geometry, deepcopy(geometry))],
+        )
         if target in self._pending:
             self._pending[target]["geometry"] = deepcopy(geometry)
         if self._preview is not None and self._preview is not self._document:
@@ -527,15 +701,14 @@ class ProcessingController(QObject):
     def accept(self) -> None:
         """Зафиксировать незавершённую проявку/пластику/ретушь в документе.
 
-        Актуальная геометрия каждого слоя сохраняется неизменной.
+        Актуальная геометрия каждого слоя сохраняется неизменной. Пункт
+        попадает в единую историю документа, поэтому «Принять» обратимо.
         """
         if self._document is None:
             return
-        for layer_id, recipe in list(self._pending.items()):
-            to_commit = deepcopy(recipe)
-            to_commit["geometry"] = self._committed_geometry(layer_id)
-            self._document.update_layer_metadata(layer_id, {RECIPE_KEY: to_commit})
-        self._pending = {}
+        if self._gesture_depth:
+            self.end_gesture()
+        self.accept_pending_as_history()
         self._rebuild_preview()
         self._emit_preview()
         self.committed.emit()

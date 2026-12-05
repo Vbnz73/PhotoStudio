@@ -269,6 +269,8 @@ class CanvasLayerManipulator(QObject):
         self._drag_start_geometry: Dict[str, float] = neutral_geometry()
         self._drag_moved: bool = False
         self._press_pixel_hit: Optional[str] = None
+        # Один жест мыши (перетаскивание/масштаб/поворот) — один пункт истории.
+        self._gesture_open: bool = False
 
     # ---- вспомогательные проверки ----------------------------------------
     def _is_processing_canvas_ready(self) -> bool:
@@ -517,6 +519,7 @@ class CanvasLayerManipulator(QObject):
                 self._drag_start_geometry = dict(self.controller.layer_geometry(active_id))
                 self._drag_moved = False
                 self._press_pixel_hit = pixel_hit
+                self._open_gesture()
                 self.view.update()
                 event.accept()
                 return True
@@ -537,6 +540,7 @@ class CanvasLayerManipulator(QObject):
         self._drag_start_geometry = dict(self.controller.layer_geometry(pixel_hit))
         self._drag_moved = False
         self._press_pixel_hit = pixel_hit
+        self._open_gesture()
         self.view.setCursor(Qt.CursorShape.SizeAllCursor)
         self.view.update()
         event.accept()
@@ -627,6 +631,23 @@ class CanvasLayerManipulator(QObject):
         event.accept()
         return True
 
+    def _open_gesture(self, label="Перемещение слоя") -> None:
+        """Один жест мыши — один пункт единой истории документа."""
+        if self._gesture_open:
+            return
+        begin = getattr(self.controller, "begin_gesture", None)
+        if callable(begin):
+            begin(label)
+            self._gesture_open = True
+
+    def _close_gesture(self) -> None:
+        if not self._gesture_open:
+            return
+        self._gesture_open = False
+        end = getattr(self.controller, "end_gesture", None)
+        if callable(end):
+            end()
+
     def _handle_mouse_release(self, event) -> bool:
         if self._drag_mode is None:
             return False
@@ -642,6 +663,7 @@ class CanvasLayerManipulator(QObject):
             if self.on_layer_picked is not None:
                 self.on_layer_picked(self._press_pixel_hit)
 
+        self._close_gesture()
         self._reset_drag()
         if not getattr(self.view, "_space_down", False):
             self.view.setCursor(Qt.CursorShape.ArrowCursor)
@@ -666,6 +688,19 @@ class CanvasLayerManipulator(QObject):
         if steps == 0:
             return False
 
+        self._open_gesture("Вращение слоя"
+                           if event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+                           else "Масштаб слоя")
+        try:
+            self._apply_wheel_transform(event, active_id)
+        finally:
+            self._close_gesture()
+        event.accept()
+        return True
+
+    def _apply_wheel_transform(self, event, active_id) -> None:
+        delta = event.angleDelta().y()
+        steps = delta / 120.0 if delta else event.pixelDelta().y() / 40.0
         geom = self.controller.layer_geometry(active_id)
         if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
             new_rot = ((geom["rotation"] + steps * 2.5 + 180.0) % 360.0) - 180.0

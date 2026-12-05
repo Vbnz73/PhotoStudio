@@ -65,6 +65,7 @@ from processing_controller import (
     layer_role,
 )
 from processing_section import ProcessingSection
+from history_panel import HistoryPanel
 from clothing_catalog import ClothingCatalog
 from photo_export import (
     MIN_DPI, MAX_DPI, calculate_export_size, estimate_print_size_mm,
@@ -267,16 +268,9 @@ class BrushTask(QRunnable):
                           if self.session is not None else footprint)
             elif kind == "finish":
                 result = self.session.finish_stroke(self.job["stroke_id"]) if self.session else []
-            elif kind in ("undo", "redo"):
-                if self.session is None:
-                    raise RuntimeError("Background history has no editable document")
-                def emit_patch(patch):
-                    try:
-                        self.signals.patch.emit(self.job, patch)
-                    except RuntimeError:
-                        pass  # The window closed during a long history operation.
-                result = self.session.restore(self.job["tiles"], redo=(kind == "redo"),
-                                              emit=emit_patch)
+            elif kind == "history":
+                # История документа исполняется в GUI-потоке (см. очередь).
+                result = None
             else:
                 raise ValueError(f"Unknown brush operation: {kind}")
         except Exception as exc:
@@ -2887,6 +2881,9 @@ class PhotoStudio(QMainWindow):
         self._brush_next_stroke_id = 0
         self._brush_undo_stack = []
         self._brush_redo_stack = []
+        # Маска редактора станет частью слоя документа после первого мазка;
+        # до этого она выводится из пикселей (удаление/замена фона).
+        self._background_mask_layer_written = False
         self._brush_history_limit = 256 * 1024 * 1024
         self._brush_deferred_actions = {}
         self._brush_closed = False
@@ -3082,7 +3079,9 @@ class PhotoStudio(QMainWindow):
             return super().eventFilter(watched, event)
 
         direction = self._brush_key_direction(event) if view.background_brush_enabled else 0
-        history = self._is_history_key(event) and self.background_mask_edit is not None
+        # Ctrl+Z/Ctrl+Shift+Z — единая история документа (не только кисть).
+        history = (self._is_history_key(event)
+                   and self.processing_controller.document() is not None)
         space = (event.key() == Qt.Key.Key_Space and not view.pixmap.isNull()
                  and not event.modifiers() & (Qt.KeyboardModifier.ControlModifier
                                                | Qt.KeyboardModifier.AltModifier
@@ -3108,7 +3107,10 @@ class PhotoStudio(QMainWindow):
                     value += direction
             slider.setValue(value)
         elif history:
-            self.undo_background_brush(redo=bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                self.redo_document_action()
+            else:
+                self.undo_document_action()
         elif not event.isAutoRepeat():
             view.set_space_pan(True)
         return True
@@ -4717,16 +4719,23 @@ class PhotoStudio(QMainWindow):
         )
         brush_layout.addWidget(self.background_erase_button)
 
+        # Кнопки истории мазков в разделе «Фон»: те же отмена/повтор, что и
+        # в единой истории документа, поэтому мазок, проявка и перемещение
+        # отменяются в общем порядке действий пользователя.
         history_row = QHBoxLayout()
         self.background_undo_button = QPushButton("↶ Отменить")
-        self.background_undo_button.setToolTip("Отменить последний жест кисти (Ctrl+Z)")
+        self.background_undo_button.setToolTip(
+            "Отменить последнее действие документа (Ctrl+Z)"
+        )
         self.background_undo_button.setEnabled(False)
-        self.background_undo_button.clicked.connect(lambda: self.undo_background_brush())
+        self.background_undo_button.clicked.connect(self.undo_document_action)
         history_row.addWidget(self.background_undo_button)
         self.background_redo_button = QPushButton("↷ Повторить")
-        self.background_redo_button.setToolTip("Повторить отменённый жест кисти (Ctrl+Shift+Z)")
+        self.background_redo_button.setToolTip(
+            "Повторить отменённое действие документа (Ctrl+Shift+Z)"
+        )
         self.background_redo_button.setEnabled(False)
-        self.background_redo_button.clicked.connect(lambda: self.undo_background_brush(redo=True))
+        self.background_redo_button.clicked.connect(self.redo_document_action)
         history_row.addWidget(self.background_redo_button)
         brush_layout.addLayout(history_row)
 
@@ -4800,6 +4809,15 @@ class PhotoStudio(QMainWindow):
         self.photo_view.layer_overlay_provider = self.layer_manipulator.paint_overlay
         self.photo_view.installEventFilter(self.layer_manipulator)
 
+        # Единая история документа: панель «История» доступна во всех
+        # разделах и не имеет собственных стеков — только DocumentHistory.
+        self.history_panel = HistoryPanel(self.processing_controller)
+        self.history_dock = QDockWidget("История", self)
+        self.history_dock.setObjectName("history_dock")
+        self.history_dock.setAllowedAreas(Qt.DockWidgetArea.AllDockWidgetAreas)
+        self.history_dock.setWidget(self.history_panel)
+        self.history_dock.setMinimumWidth(240)
+
         self.processing_dock = QDockWidget("Обработка", self)
         self.processing_dock.setObjectName("processing_dock")
         self.processing_dock.setAllowedAreas(
@@ -4824,6 +4842,10 @@ class PhotoStudio(QMainWindow):
         # Both panels remain available as tabs, while the active tool gets
         # the full vertical space instead of squeezing the brush controls.
         self.tabifyDockWidget(self.format_dock, self.processing_dock)
+        self.addDockWidget(
+            Qt.DockWidgetArea.RightDockWidgetArea, self.history_dock
+        )
+        self.tabifyDockWidget(self.processing_dock, self.history_dock)
         self.processing_dock.hide()
 
         self.print_panel = PrintLayoutPanel(self.print_preview)
@@ -4921,6 +4943,102 @@ class PhotoStudio(QMainWindow):
         self.shortcut_rename.activated.connect(
             self.rename_selected_photo
         )
+
+        # -------------------------------------------------
+        # ЕДИНАЯ ИСТОРИЯ ДОКУМЕНТА: Ctrl+Z / Ctrl+Shift+Z
+        # -------------------------------------------------
+        # Одна история на документ, без отдельных стеков фона/ретуши.
+        # В полях ввода сочетания не перехватываются (шорткаты окна с
+        # WidgetWithChildren и проверкой фокуса), чтобы не мешать правке
+        # текста: при активном редактировании работает стандартная отмена.
+        self.shortcut_undo = QShortcut(QKeySequence("Ctrl+Z"), self)
+        self.shortcut_undo.setContext(Qt.ShortcutContext.WindowShortcut)
+        self.shortcut_undo.activated.connect(self.undo_document_action)
+        self.shortcut_redo = QShortcut(QKeySequence("Ctrl+Shift+Z"), self)
+        self.shortcut_redo.setContext(Qt.ShortcutContext.WindowShortcut)
+        self.shortcut_redo.activated.connect(self.redo_document_action)
+
+    # ---- единая история документа ---------------------------------------
+    @staticmethod
+    def _editing_text_widget():
+        """Вернуть виджет, если пользователь сейчас редактирует текст.
+
+        Горячие клавиши истории не должны перехватываться в полях ввода:
+        там Ctrl+Z обязан отменять ввод символов, а необратимо менять
+        документ. Проверяются и поля окна, и всплывающие редакторы.
+        """
+        app = QApplication.instance()
+        if app is None:
+            return None
+        widget = app.focusWidget()
+        while widget is not None:
+            if widget.inherits("QLineEdit") or widget.inherits("QAbstractSpinBox") \
+                    or widget.inherits("QTextEdit") or widget.inherits("QPlainTextEdit") \
+                    or widget.inherits("QComboBox"):
+                if getattr(widget, "isReadOnly", lambda: False)() is False:
+                    return widget
+            widget = widget.parentWidget()
+        return None
+
+    def _brush_history_available(self):
+        """Нужно ли проводить отмену через очередь кистей."""
+        return (getattr(self, "background_mask_edit", None) is not None
+                and getattr(self, "photo_document", None) is not None
+                and not getattr(self, "_brush_closed", True))
+
+    def _sync_editor_after_history(self):
+        """После отмены/повтора привести кистевой редактор к документу."""
+        if getattr(self, "background_mask_edit", None) is None:
+            return
+        document = getattr(self, "photo_document", None)
+        if document is None:
+            return
+        try:
+            layer = document.get_layer("working-image")
+        except (KeyError, ValueError):
+            return
+        if not getattr(self, "_background_mask_layer_written", False):
+            # Маска выведена из изображения (удаление/замена фона), а не
+            # хранится в слое: её восстанавливает обновление композиции.
+            return
+        mask = layer.mask
+        if (mask.height(), mask.width()) != self.background_mask_edit.shape:
+            return
+        pixels = np.frombuffer(mask.bits(), dtype=np.uint8,
+                               count=mask.sizeInBytes())
+        rows = pixels.reshape(mask.height(), mask.bytesPerLine())
+        gray = rows[:, :mask.width()]
+        if np.array_equal(gray, self.background_mask_edit):
+            return
+        self._apply_history_mask_entry(gray.copy(), reset_history=False)
+
+    def undo_document_action(self):
+        """Ctrl+Z: отменить последнее действие во всей истории документа."""
+        if self._editing_text_widget() is not None:
+            return
+        if self.processing_controller.document() is None:
+            return
+        # Отмена встаёт в конец очереди мазков, а не обгоняет её: порядок
+        # действий пользователя сохраняется даже при быстрых жестах.
+        if self._brush_history_available():
+            self._queue_history_action(redo=False)
+        else:
+            self.processing_controller.undo()
+            self._sync_editor_after_history()
+        self.history_panel.refresh()
+
+    def redo_document_action(self):
+        """Ctrl+Shift+Z: повторить отменённое действие истории документа."""
+        if self._editing_text_widget() is not None:
+            return
+        if self.processing_controller.document() is None:
+            return
+        if self._brush_history_available():
+            self._queue_history_action(redo=True)
+        else:
+            self.processing_controller.redo()
+            self._sync_editor_after_history()
+        self.history_panel.refresh()
 
     def on_mode_combo_changed(self, text):
         if text == "Разметка":
@@ -5147,13 +5265,23 @@ class PhotoStudio(QMainWindow):
         self._update_brush_history_controls()
 
     def _update_brush_history_controls(self):
+        """Кнопки ↶/↷ отражают единую историю документа.
+
+        Отдельного стека мазков для пользователя больше нет: доступность
+        определяется общей историей, поэтому отменить можно любое действие,
+        а не только последний жест кисти.
+        """
         if not hasattr(self, "background_undo_button"):
             return
-        available = (not self._brush_closed and self.background_mask_edit is not None
-                     and getattr(self, "background_source_pixmap", None) is not None
-                     and self._brush_stroke_id is None and not self._brush_work_pending())
-        self.background_undo_button.setEnabled(bool(available and self._brush_undo_stack))
-        self.background_redo_button.setEnabled(bool(available and self._brush_redo_stack))
+        controller = getattr(self, "processing_controller", None)
+        if controller is None or controller.document() is None:
+            self.background_undo_button.setEnabled(False)
+            self.background_redo_button.setEnabled(False)
+            return
+        busy = self._brush_stroke_id is not None or self._brush_work_pending()
+        history = controller.history()
+        self.background_undo_button.setEnabled(bool(history.can_undo() and not busy))
+        self.background_redo_button.setEnabled(bool(history.can_redo() and not busy))
 
     def _disable_brush_history_controls(self):
         self.background_undo_button.setEnabled(False)
@@ -5218,12 +5346,75 @@ class PhotoStudio(QMainWindow):
             self._enqueue_brush_job(job)
 
     def undo_background_brush(self, *, redo=False):
-        """Queue history operations in input order, even while painting is busy."""
-        if self.background_mask_edit is None or self.background_source_pixmap is None:
+        """Queue a document-history undo/redo in strict input order.
+
+        Входная точка совместимости (кнопки раздела «Фон», старые вызовы):
+        отмена выполняется через единую историю, но строго в порядке
+        очереди мазков, чтобы не обгонять ещё не применённые штрихи.
+        """
+        if self.background_mask_edit is None or self.photo_document is None:
             return
+        self._queue_history_action(redo=redo)
+
+    def _queue_history_action(self, *, redo=False):
+        """Выполнить отмену/повтор истории в порядке очереди мазков.
+
+        Очередь мазков и история документа — разные последовательности:
+        если поставить отмену сразу, она обгонит ещё не применённые мазки и
+        результат станет неопределённым. Поэтому отмена становится заданием
+        очереди, а сам документ меняется только когда до неё дошла очередь.
+        """
+        if self.background_mask_edit is None or self.photo_document is None:
+            return False
         self.finish_background_brush()
         self._disable_brush_history_controls()
-        self._enqueue_brush_job(self._new_brush_job("redo" if redo else "undo"))
+        job = self._new_brush_job("history")
+        job["redo"] = bool(redo)
+        self._enqueue_brush_job(job)
+        return True
+
+    def _finish_history_job(self, job):
+        controller = getattr(self, "processing_controller", None)
+        if controller is None or controller.document() is not self.photo_document:
+            return
+        redo = bool(job.get("redo"))
+        native = self._history_entry_is_brush(redo)
+        if redo:
+            moved = controller.redo()
+        else:
+            moved = controller.undo()
+        self._sync_editor_after_history()
+        self._mirror_brush_stack_after_history(redo, moved, native)
+        self._update_brush_history_controls()
+
+    def _mirror_brush_stack_after_history(self, redo, moved, native):
+        """Держать локальный список мазков в согласии с единой историей.
+
+        Отдельной пользовательской истории мазков нет: источник правды —
+        ``DocumentHistory``. Список тайлов остаётся зеркалом применённых
+        мазков (для лимита памяти кисти и совместимости с прежними
+        сценариями) и обновляется вместе с историей.
+        """
+        if not moved or not native:
+            return
+        if redo:
+            if self._brush_redo_stack:
+                self._brush_undo_stack.append(self._brush_redo_stack.pop())
+        else:
+            if self._brush_undo_stack:
+                self._brush_redo_stack.append(self._brush_undo_stack.pop())
+
+    def _history_entry_is_brush(self, redo):
+        """Пункт истории, который сейчас отменится/повторится, — мазок?"""
+        controller = getattr(self, "processing_controller", None)
+        if controller is None:
+            return False
+        history = controller.history()
+        entries = history.entries()
+        position = history.index() if redo else history.index() - 1
+        if position < 0 or position >= len(entries):
+            return False
+        return bool(getattr(entries[position], "is_brush", False))
 
     @staticmethod
     def _brush_history_bytes(entry):
@@ -5244,14 +5435,17 @@ class PhotoStudio(QMainWindow):
             if job["generation"] != self._brush_generation:
                 continue
             kind = job["kind"]
-            if kind in ("undo", "redo"):
-                stack = self._brush_redo_stack if kind == "redo" else self._brush_undo_stack
-                if not stack:
-                    self.statusBar().showMessage(
-                        "Нет мазков для повтора" if kind == "redo" else "Нет мазков для отмены", 2000
-                    )
-                    continue
-                job["tiles"] = stack[-1]
+            if kind == "history":
+                # Отмена/повтор истории документа — не работа для потока:
+                # к этому моменту все ранее поставленные мазки уже применены
+                # (очередь строго последовательна), поэтому операция истории
+                # выполняется сразу и в правильном порядке.
+                self._brush_active = job
+                try:
+                    self._finish_history_job(job)
+                finally:
+                    self._brush_active = None
+                continue
             self._brush_active = job
             self.statusBar().showMessage(
                 f"Кисть: обработка мазков, осталось {len(self._brush_queue) + 1}"
@@ -5286,6 +5480,62 @@ class PhotoStudio(QMainWindow):
                 and self.background_mask_edit is not None
                 and job["shape"] == self.background_mask_edit.shape)
 
+    def _record_brush_entry(self, job, tiles):
+        """Записать завершённый жест кисти в единую историю документа.
+
+        ``tiles`` — список ``(x, y, до, после)`` областей маски. Каждая
+        область становится дельтой ``MaskRegionStep``: хранятся только
+        изменённые прямоугольники, а не копия многомегапиксельной маски.
+        """
+        if not tiles:
+            return None
+        controller = getattr(self, "processing_controller", None)
+        document = getattr(self, "photo_document", None)
+        if controller is None or document is None:
+            return None
+        if controller.document() is not document:
+            return None
+        from document_history import MaskRegionStep
+        self._background_mask_layer_written = True
+        steps = [
+            MaskRegionStep("working-image", (x, y, before.shape[1], before.shape[0]),
+                           before, after)
+            for x, y, before, after in tiles
+        ]
+        entry = controller.history().apply("Кисть фона", steps)
+        if entry is not None:
+            entry.is_brush = True
+        job["history_entry"] = entry
+        return entry
+
+    def _apply_history_mask_entry(self, mask_array, *, reset_history=True):
+        """Синхронизировать экранную маску с документом после undo/redo.
+
+        История меняет документ напрямую дельтами; кистевой редактор держит
+        собственный рабочий массив маски, который обязан отражать то же
+        состояние. Полная перерисовка композиции не требуется.
+        """
+        if self.background_mask_edit is None or mask_array is None:
+            return
+        if mask_array.shape != self.background_mask_edit.shape:
+            return
+        self.background_mask_edit[:] = mask_array
+        self.background_mask = self.background_mask_edit
+        self.background_feathered_mask = None
+        self.background_mask_feather.reset()
+        if hasattr(self, "_brush_session") and self._brush_session is not None:
+            self._brush_session.mask[:] = mask_array
+        if reset_history:
+            # Внешняя замена маски делает старые тайлы непригодными; при
+            # синхронизации после отмены/повтора общая история — источник
+            # правды, и зеркало мазков обновляет сама история.
+            self._brush_undo_stack.clear()
+            self._brush_redo_stack.clear()
+        self._update_brush_history_controls()
+        feathered = self._get_background_feathered_mask()
+        self.photo_view.set_editor_background_mask(feathered.copy())
+        self.photo_view.update()
+
     def _on_brush_task_patch(self, job, patch):
         if self._brush_active is not job or not self._brush_job_is_current(job) or job.get("patch_error"):
             return
@@ -5305,18 +5555,20 @@ class PhotoStudio(QMainWindow):
                 kind = job["kind"]
                 if kind == "finish":
                     if result:
+                        # Один жест кисти = один пункт единой истории документа.
+                        # Дельта — только изменённые области маски (без копий
+                        # многомегапиксельного изображения).
+                        self._record_brush_entry(job, result)
                         self._brush_undo_stack.append(result)
                         self._brush_redo_stack.clear()
                         self._trim_brush_history()
                 elif kind == "brush" and job.get("session") is None:
                     self._apply_background_brush_footprint(*result, job["type"])
+                elif kind == "history":
+                    self._finish_history_job(job)
                 else:
                     if result is not None:
                         self._apply_background_brush_patch(result)
-                    if kind in ("undo", "redo"):
-                        source = self._brush_redo_stack if kind == "redo" else self._brush_undo_stack
-                        target = self._brush_undo_stack if kind == "redo" else self._brush_redo_stack
-                        target.append(source.pop())
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
         if current and error:
@@ -5459,6 +5711,11 @@ class PhotoStudio(QMainWindow):
         self.background_mask_edit = edit_mask
         self.background_mask = self.background_mask_edit
         self.background_feathered_mask = None
+        # Маска редактора синхронизируется с документом только если она была
+        # создана как маска слоя (кисти/резинка), а не выведена из пикселей
+        # рабочего изображения (удаление фона).
+        if not getattr(self, "_background_mask_layer_written", False):
+            self._background_mask_layer_written = False
 
         if changed_rect is not None and self.background_mask_feather.ready:
             self.background_mask_feather.update_region(
@@ -6677,6 +6934,12 @@ class PhotoStudio(QMainWindow):
     # ------------------------------------------------------------------
     def _on_processing_tab_changed(self, index):
         self.finish_background_brush()
+        # Работа не должна теряться при смене раздела: незавершённые
+        # настройки предпросмотра становятся пунктом единой истории, а не
+        # тихо исчезают (для проявки сессия жила только до переключения).
+        controller = getattr(self, "processing_controller", None)
+        if controller is not None and controller.has_pending():
+            controller.accept_pending_as_history()
         sections = self.processing_section.registry.sections()
         if 0 <= index < len(sections):
             section_id = sections[index][0]

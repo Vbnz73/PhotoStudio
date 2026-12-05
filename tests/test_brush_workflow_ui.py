@@ -153,8 +153,11 @@ class BrushWorkflowUiTests(unittest.TestCase):
             self.wait_until(lambda: not w._brush_work_pending())
         self.assertEqual(calls, [(start, end) for start, end, *_ in first + second + third])
         np.testing.assert_array_equal(w.background_mask_edit, expected_final)
-        self.assertEqual(len(w._brush_undo_stack), 2)
-        self.assertEqual(len(w._brush_redo_stack), 0)
+        # Единая история: два мазка (второй отменён до применения), повтор пуст.
+        history = w.processing_controller.history()
+        self.assertEqual(history.labels(), ["Кисть фона", "Кисть фона"])
+        self.assertEqual(history.index(), 2)
+        self.assertFalse(history.can_redo())
         self.assert_document_consistent()
 
         for expected in (expected_first, self.initial):
@@ -204,6 +207,11 @@ class BrushWorkflowUiTests(unittest.TestCase):
             self.wait_until(lambda: not w._brush_work_pending(), timeout=20000)
         flattened = [segment for gesture in gestures for segment in gesture]
         self.assertEqual(calls, [(start, end) for start, end, *_ in flattened])
+        # Единая история: 40 мазков применены, затем 7 отмен и 7 повторов.
+        history = w.processing_controller.history()
+        self.assertEqual(len(history.entries()), changed_gestures)
+        self.assertEqual(history.index(), changed_gestures)
+        self.assertFalse(history.can_redo())
         self.assertEqual(len(w._brush_undo_stack), changed_gestures)
         self.assertEqual(len(w._brush_redo_stack), 0)
         np.testing.assert_array_equal(w.background_mask_edit, expected)

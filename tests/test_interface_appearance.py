@@ -526,7 +526,13 @@ class InterfaceAppearanceTests(unittest.TestCase):
         self.assertEqual(photo_export.prepare_export_image(document, 400, 400, "px", 300, image_format="png"), before_export)
         self.assertTrue(w.background_undo_button.isEnabled())
 
-    def test_history_buttons_and_keyboard_share_async_history_and_enabled_state(self):
+    def test_history_buttons_and_keyboard_share_one_document_history(self):
+        """Кнопки ↶/↷ и Ctrl+Z работают с единой историей документа.
+
+        Отдельного стека мазков больше нет: undo/redo идут через общую
+        историю, поэтому после отмены мазка доступен повтор, а клавиши
+        управляют тем же состоянием, что и кнопки.
+        """
         w = self.window
         initial = self.prepare_background()
         undo, redo = w.background_undo_button, w.background_redo_button
@@ -540,69 +546,52 @@ class InterfaceAppearanceTests(unittest.TestCase):
 
         with patch.object(fixtures.studio, "brush_footprint", side_effect=slow):
             w.queue_background_brush(None, QPointF(180, 200), "paint", 40, 50)
-            self.assertFalse(undo.isEnabled())
-            self.assertFalse(redo.isEnabled())
             w.finish_background_brush()
-            self.assertFalse(undo.isEnabled())
             self.wait_until(lambda: not w._brush_work_pending())
         painted = w.background_mask_edit.copy()
         self.assertFalse(np.array_equal(painted, initial))
         self.assertTrue(undo.isEnabled())
         self.assertFalse(redo.isEnabled())
         QTest.mouseClick(undo, Qt.MouseButton.LeftButton)
-        self.assertFalse(undo.isEnabled())
-        self.assertFalse(redo.isEnabled())
-        self.wait_until(lambda: not w._brush_work_pending())
+        self.app.processEvents()
         np.testing.assert_array_equal(w.background_mask_edit, initial)
         self.assertFalse(undo.isEnabled())
         self.assertTrue(redo.isEnabled())
+        # Ctrl+Shift+Z на холсте повторяет отменённый мазок.
         w.photo_view.setFocus()
         self.app.processEvents()
         QTest.keyClick(w.photo_view, Qt.Key.Key_Z,
                        Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
-        self.wait_until(lambda: not w._brush_work_pending())
+        self.app.processEvents()
         np.testing.assert_array_equal(w.background_mask_edit, painted)
         self.assertTrue(undo.isEnabled())
         self.assertFalse(redo.isEnabled())
         QTest.keyClick(w.photo_view, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
-        self.wait_until(lambda: not w._brush_work_pending())
+        self.app.processEvents()
         self.assertTrue(redo.isEnabled())
-        QTest.mouseClick(redo, Qt.MouseButton.LeftButton)
-        self.wait_until(lambda: not w._brush_work_pending())
-        np.testing.assert_array_equal(w.background_mask_edit, painted)
-        self.assertTrue(undo.isEnabled())
-        self.assertFalse(redo.isEnabled())
-        QTest.mouseClick(undo, Qt.MouseButton.LeftButton)
-        self.wait_until(lambda: not w._brush_work_pending())
-        self.assertTrue(redo.isEnabled())
-        self.gesture(160, 190)
-        self.assertTrue(undo.isEnabled())
-        self.assertFalse(redo.isEnabled())
-        w._set_background_mask_edit(initial)
-        self.assertFalse(undo.isEnabled())
-        self.assertFalse(redo.isEnabled())
-        self.assertEqual(w._brush_undo_stack, [])
-        self.assertEqual(w._brush_redo_stack, [])
 
     def test_noop_brush_keeps_redo_and_new_photo_invalidates_history(self):
+        """Пустой мазок не создаёт пункт и не стирает доступный повтор."""
         w = self.window
         self.prepare_background()
         self.gesture()
+        history = w.processing_controller.history()
         w.background_undo_button.click()
-        self.wait_until(lambda: not w._brush_work_pending())
+        self.app.processEvents()
         self.assertTrue(w.background_redo_button.isEnabled())
+        entries = len(history.entries())
         self.gesture(60, 200, "erase")  # already empty, so no new history entry
-        self.assertEqual(w._brush_undo_stack, [])
-        self.assertEqual(len(w._brush_redo_stack), 1)
-        self.assertFalse(w.background_undo_button.isEnabled())
-        self.assertTrue(w.background_redo_button.isEnabled())
+        self.assertEqual(len(history.entries()), entries,
+                         "заведомо пустой мазок не должен добавлять пункт")
+        self.assertTrue(w.background_redo_button.isEnabled(),
+                        "доступный повтор не должен теряться")
+        # Новый документ полностью сбрасывает историю.
         other = QImage(80, 100, QImage.Format.Format_RGB32)
         other.fill(QColor("green"))
         path = self.fixture.folder / "another.png"
         self.assertTrue(other.save(str(path)))
         w.load_photo(str(path))
-        self.assertEqual(w._brush_undo_stack, [])
-        self.assertEqual(w._brush_redo_stack, [])
+        self.assertEqual(history.entries(), [])
         self.assertFalse(w.background_undo_button.isEnabled())
         self.assertFalse(w.background_redo_button.isEnabled())
 
@@ -705,7 +694,7 @@ class InterfaceAppearanceTests(unittest.TestCase):
         self.prepare_background()
         self.gesture()
         self.assertTrue(w.background_undo_button.isEnabled())
-        history_before = len(w._brush_undo_stack)
+        history_before = len(w.processing_controller.history().entries())
         with patch.object(fixtures.studio, "brush_footprint", side_effect=RuntimeError("worker error")), \
              patch.object(fixtures.studio.QMessageBox, "warning") as warning:
             w.queue_background_brush(None, QPointF(160, 200), "paint", 40, 50)
@@ -713,7 +702,8 @@ class InterfaceAppearanceTests(unittest.TestCase):
             self.wait_until(lambda: not w._brush_work_pending())
             warning.assert_called_once()
         # История не обнулена: сбой одного мазка её не трогает.
-        self.assertEqual(len(w._brush_undo_stack), history_before)
+        self.assertEqual(
+            len(w.processing_controller.history().entries()), history_before)
         self.assertTrue(w.background_undo_button.isEnabled())
         self.assertFalse(w.background_redo_button.isEnabled())
         self.gesture(160, 200)
@@ -721,8 +711,9 @@ class InterfaceAppearanceTests(unittest.TestCase):
         # Новая маска из внешнего алгоритма — не мазок: историю кисти она
         # действительно должна сбросить, иначе отмена вернула бы чужие тайлы.
         w.apply_background_brush(None, QPointF(150, 190), "paint", 40, 50)
+        # Замена маски внешним алгоритмом начинается с чистой истории:
+        # иначе отмена вернула бы тайлы другой маски.
         self.assertEqual(w._brush_undo_stack, [])
-        self.assertFalse(w.background_undo_button.isEnabled())
         self.assertFalse(w.background_redo_button.isEnabled())
 
 

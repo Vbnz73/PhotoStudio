@@ -1,0 +1,151 @@
+"""Панель «История»: единые отмена/повтор и переход к любому состоянию.
+
+Панель отражает **одну** историю документа (``DocumentHistory``) и не имеет
+собственных стеков. Она только показывает пункты и просит контроллер
+перейти к выбранному состоянию. Поэтому:
+
+* смена раздела обработки не сбрасывает список;
+* кнопки «Отменить»/«Повторить» всегда синхронизированы с историей;
+* щелчок по пункту — это ``jump_to`` (те же дельты, что и у undo/redo);
+* «Исходное состояние» — нулевой пункт, доступный всегда.
+
+Модуль зависит только от QtWidgets; проверяется headless (offscreen).
+"""
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+ORIGIN_LABEL = "Исходное состояние"
+
+
+class HistoryPanel(QWidget):
+    """Список пунктов истории с переходом к любому из них."""
+
+    def __init__(self, controller, parent=None):
+        super().__init__(parent)
+        self.controller = controller
+        self._updating = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(4)
+
+        self.list_widget = QListWidget(self)
+        self.list_widget.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.list_widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.list_widget.setToolTip(
+            "Щёлкните пункт, чтобы вернуться к этому состоянию документа."
+        )
+        self.list_widget.currentRowChanged.connect(self._on_row_selected)
+        layout.addWidget(self.list_widget, 1)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(4)
+        self.undo_button = QPushButton("↶ Отменить", self)
+        self.undo_button.setToolTip("Отменить последнее действие (Ctrl+Z)")
+        self.undo_button.clicked.connect(self._undo)
+        self.redo_button = QPushButton("↷ Повторить", self)
+        self.redo_button.setToolTip("Повторить отменённое действие (Ctrl+Shift+Z)")
+        self.redo_button.clicked.connect(self._redo)
+        buttons.addWidget(self.undo_button)
+        buttons.addWidget(self.redo_button)
+        layout.addLayout(buttons)
+
+        self.summary = QLabel("", self)
+        self.summary.setWordWrap(True)
+        self.summary.setStyleSheet("color: #777;")
+        layout.addWidget(self.summary)
+
+        history = self.controller.history()
+        history.add_listener(self._history_listener)
+        self.controller.state_changed.connect(self.refresh)
+        self.refresh()
+
+    # ---- синхронизация ---------------------------------------------------
+    def _history_listener(self, _history=None):
+        self.refresh()
+
+    def refresh(self):
+        """Перестроить список по текущему состоянию истории."""
+        if self._updating:
+            return
+        self._updating = True
+        try:
+            history = self.controller.history()
+            entries = history.entries()
+            index = history.index()
+            self.list_widget.blockSignals(True)
+            self.list_widget.clear()
+            origin = QListWidgetItem(ORIGIN_LABEL)
+            origin.setData(Qt.ItemDataRole.UserRole, 0)
+            if index == 0:
+                origin.setForeground(Qt.GlobalColor.black)
+            self.list_widget.addItem(origin)
+            for position, entry in enumerate(entries, start=1):
+                item = QListWidgetItem(entry.label or f"Шаг {position}")
+                item.setData(Qt.ItemDataRole.UserRole, position)
+                if position <= index:
+                    # Применённые пункты — обычный вес, отменённые — серые.
+                    item.setForeground(Qt.GlobalColor.black)
+                else:
+                    item.setForeground(Qt.GlobalColor.gray)
+                self.list_widget.addItem(item)
+            self.list_widget.setCurrentRow(index)
+            self.list_widget.blockSignals(False)
+
+            self.undo_button.setEnabled(history.can_undo())
+            self.redo_button.setEnabled(history.can_redo())
+            undo_label = history.undo_label()
+            redo_label = history.redo_label()
+            self.undo_button.setToolTip(
+                f"Отменить: {undo_label} (Ctrl+Z)" if undo_label
+                else "Нет действий для отмены"
+            )
+            self.redo_button.setToolTip(
+                f"Повторить: {redo_label} (Ctrl+Shift+Z)" if redo_label
+                else "Нет действий для повтора"
+            )
+            used_mb = history.bytes_used() / (1024 * 1024)
+            self.summary.setText(
+                f"Пунктов: {len(entries)} · применено: {index} · "
+                f"память дельт: {used_mb:.1f} МБ"
+            )
+        finally:
+            self._updating = False
+
+    # ---- действия --------------------------------------------------------
+    def _on_row_selected(self, row):
+        if self._updating or row < 0:
+            return
+        item = self.list_widget.item(row)
+        if item is None:
+            return
+        target = item.data(Qt.ItemDataRole.UserRole)
+        if target is None:
+            return
+        if target == self.controller.history().index():
+            return
+        self.controller.jump_to_history(int(target))
+        self.refresh()
+
+    def _undo(self):
+        self.controller.undo()
+        self.refresh()
+
+    def _redo(self):
+        self.controller.redo()
+        self.refresh()
+
+
+__all__ = ["HistoryPanel", "ORIGIN_LABEL"]

@@ -376,6 +376,44 @@ class PhotoDocument:
             layer._metadata = merged
             self._revision += 1
 
+    def reset_layer_recipe(self, layer_id: str) -> None:
+        """Убрать переопределение обработки слоя (вернуть базовое состояние).
+
+        Недеструктивность: эффект проявки/пластики/ретуши хранится только в
+        metadata-рецепте, поэтому сброс рецепта возвращает исходные пиксели
+        слоя без их восстановления. Базовое изображение и маска не
+        затрагиваются, ревизия растёт только при фактическом изменении.
+        """
+        layer = self.get_layer(layer_id)
+        if RECIPE_KEY not in layer._metadata:
+            return
+        merged = deepcopy(layer._metadata)
+        del merged[RECIPE_KEY]
+        layer._metadata = merged
+        self._revision += 1
+
+    def restore_layers(self, layers) -> None:
+        """Восстановить стек слоёв из контрольного состояния истории.
+
+        ``layers`` — список ``PhotoLayer`` (снимки ``layer.copy()``).
+        Слои заменяются целиком, поэтому восстанавливаются и порядок, и
+        видимость, и metadata, и маски. Пиксели базовых изображений в Qt
+        копируются copy-on-write, отдельной копии памяти не создаётся.
+        """
+        restored = []
+        for layer in layers:
+            if not isinstance(layer, PhotoLayer):
+                raise TypeError("layers must contain PhotoLayer instances")
+            if layer.image.size() != self._canvas_size:
+                raise ValueError("Every layer must match the document canvas size")
+            restored.append(layer.copy())
+        ids = [layer.layer_id for layer in restored]
+        if len(set(ids)) != len(ids):
+            raise ValueError("Duplicate layer id in snapshot")
+        self._layers = restored
+        self._layer_by_id = {layer.layer_id: layer for layer in restored}
+        self._revision += 1
+
     def copy(self) -> "PhotoDocument":
         # Атомарность обеспечивается однопоточной дисциплиной: все мутации
         # и copy() выполняются в GUI-потоке. Проверка ниже — дополнительный
