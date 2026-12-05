@@ -3113,6 +3113,24 @@ class PhotoStudio(QMainWindow):
         return 0
 
     @classmethod
+    def _is_service_elements_key(cls, event):
+        """Ctrl+H по позиции клавиши: H (0x23/43/4) и физическая Р русской
+        раскладки на той же позиции. Аудит §11.3.2."""
+        modifiers = event.modifiers()
+        # Сравнивать с 0 нельзя: QKeyEvent.modifiers() возвращает флаг-
+        # контейнер, а не число (проверено: приведение не даёт 0).
+        if not modifiers & Qt.KeyboardModifier.ControlModifier:
+            return False
+        if modifiers & (Qt.KeyboardModifier.AltModifier
+                        | Qt.KeyboardModifier.MetaModifier
+                        | Qt.KeyboardModifier.ShiftModifier):
+            return False
+        if event.key() in (Qt.Key.Key_H, ord("Р"), ord("р")):
+            # Ctrl уже проверен выше, поэтому простое «h» не срабатывает.
+            return True
+        return cls._native_physical_key(event, 0x23, 43, 4)
+
+    @classmethod
     def _is_history_key(cls, event):
         modifiers = event.modifiers()
         if not modifiers & Qt.KeyboardModifier.ControlModifier or modifiers & (
@@ -3160,12 +3178,15 @@ class PhotoStudio(QMainWindow):
         history = (self._is_history_key(event)
                    and self.processing_controller.document() is not None)
         arrow = self._layer_arrow_step(event) if not direction else None
+        # Ctrl+H — служебные элементы. Обрабатывается и физическая клавиша,
+        # поэтому сочетание работает и на русской раскладке (Ctrl+Р).
+        service_hotkey = self._is_service_elements_key(event)
         space = (event.key() == Qt.Key.Key_Space and not view.pixmap.isNull()
                  and not event.modifiers() & (Qt.KeyboardModifier.ControlModifier
                                                | Qt.KeyboardModifier.AltModifier
                                                | Qt.KeyboardModifier.MetaModifier)
                  and (watched is view or view.hasFocus() or view.underMouse()))
-        if not (direction or history or space or arrow):
+        if not (direction or history or space or arrow or service_hotkey):
             return super().eventFilter(watched, event)
         event.accept()
         if event_type == QEvent.Type.ShortcutOverride:
@@ -3184,6 +3205,8 @@ class PhotoStudio(QMainWindow):
                        and brush_diameter(width, height, value, softness) == previous):
                     value += direction
             slider.setValue(value)
+        elif service_hotkey:
+            self.toggle_service_elements()
         elif arrow is not None:
             # Стрелки двигают активный слой: ±1 px, Shift — ±10, Ctrl — 0.1.
             self._move_active_layer_by_arrows(*arrow)
@@ -5072,6 +5095,8 @@ class PhotoStudio(QMainWindow):
         # Ctrl+H — скрыть/показать служебные элементы (ориентиры, маркеры,
         # рамки, направляющие, подписи, контур кисти). В полях ввода не
         # перехватывается: там сочетание может быть занято редактором.
+        # Основной путь — eventFilter (физическая клавиша, работает и в
+        # русской раскладке); QShortcut оставлен как запасной для меню.
         self.shortcut_service_elements = QShortcut(QKeySequence("Ctrl+H"), self)
         self.shortcut_service_elements.setContext(
             Qt.ShortcutContext.WindowShortcut)

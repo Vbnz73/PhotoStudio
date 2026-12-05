@@ -45,6 +45,33 @@ class ServiceElementsTests(unittest.TestCase):
     def tearDown(self):
         self.fixture.tearDown()
 
+    def test_physical_key_works_in_russian_layout(self):
+        """Ctrl+Р на той же физической клавише тоже переключает (аудит §11.3.2)."""
+        from PySide6.QtGui import QKeyEvent
+        window = self.window
+        event = QKeyEvent(QKeyEvent.Type.KeyPress, ord("Р"),
+                          Qt.KeyboardModifier.ControlModifier, "р")
+        self.assertTrue(window._is_service_elements_key(event))
+        latin = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_H,
+                          Qt.KeyboardModifier.ControlModifier, "h")
+        self.assertTrue(window._is_service_elements_key(latin))
+        shifted = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_H,
+                            Qt.KeyboardModifier.ControlModifier
+                            | Qt.KeyboardModifier.ShiftModifier, "H")
+        self.assertFalse(window._is_service_elements_key(shifted))
+        plain = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_H,
+                          Qt.KeyboardModifier.NoModifier, "h")
+        self.assertFalse(window._is_service_elements_key(plain))
+
+    def test_ctrl_h_toggles_through_event_filter(self):
+        before = self.view.service_elements_visible
+        self.view.setFocus()
+        self.app.processEvents()
+        QTest.keyClick(self.view, Qt.Key.Key_H,
+                       Qt.KeyboardModifier.ControlModifier)
+        self.app.processEvents()
+        self.assertNotEqual(self.view.service_elements_visible, before)
+
     def test_shortcut_is_registered(self):
         self.assertEqual(self.window.shortcut_service_elements.key(),
                          QKeySequence("Ctrl+H"))
