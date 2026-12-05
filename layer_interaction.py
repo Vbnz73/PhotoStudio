@@ -13,6 +13,7 @@ import numpy as np
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPolygonF, QTransform
 
+import smart_guides
 from layer_recipe import RECIPE_KEY, neutral_geometry
 from photo_document import CompositeRenderer, PhotoDocument, PhotoLayer
 
@@ -271,6 +272,11 @@ class CanvasLayerManipulator(QObject):
         self._press_pixel_hit: Optional[str] = None
         # Один жест мыши (перетаскивание/масштаб/поворот) — один пункт истории.
         self._gesture_open: bool = False
+        # Smart Guides: порог привязки в экранных пикселях и найденные
+        # направляющие текущего перетаскивания (для отрисовки).
+        self.snap_threshold_px: float = 7.0
+        self.active_guides = []
+        self.snap_enabled: bool = True
 
     # ---- вспомогательные проверки ----------------------------------------
     def _is_processing_canvas_ready(self) -> bool:
@@ -386,6 +392,32 @@ class CanvasLayerManipulator(QObject):
         return None
 
     # ---- отрисовка рамки выбранного слоя ---------------------------------
+    def _paint_guides(self, painter: QPainter) -> None:
+        """Нарисовать найденные направляющие привязки (служебный элемент)."""
+        if not self.active_guides:
+            return
+        document = self.controller.document()
+        if document is None:
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        pen = QPen(QColor(255, 60, 200, 220), 1.0, Qt.PenStyle.DashLine)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        rect = self.view.image_rect
+        for guide in self.active_guides:
+            if guide.axis == "x":
+                point = document_to_view(rect, document.canvas_size,
+                                         QPointF(guide.position, 0))
+                painter.drawLine(QPointF(point.x(), rect.top()),
+                                 QPointF(point.x(), rect.bottom()))
+            else:
+                point = document_to_view(rect, document.canvas_size,
+                                         QPointF(0, guide.position))
+                painter.drawLine(QPointF(rect.left(), point.y()),
+                                 QPointF(rect.right(), point.y()))
+        painter.restore()
+
     def paint_overlay(self, painter: QPainter) -> None:
         if not self._is_processing_canvas_ready() or self._is_brush_active():
             return
@@ -394,6 +426,7 @@ class CanvasLayerManipulator(QObject):
             return
         if not getattr(self.view, "show_markup_points", True):
             return
+        self._paint_guides(painter)
         handles = self.active_layer_handles_in_view()
         if handles is None:
             return
@@ -597,6 +630,8 @@ class CanvasLayerManipulator(QObject):
                     ddy = 0.0
                 else:
                     ddx = 0.0
+            ddx, ddy = self._apply_smart_guides(start_geom, ddx, ddy,
+                                                event.modifiers())
             self.controller.set_geometry(
                 dx=start_geom["dx"] + ddx,
                 dy=start_geom["dy"] + ddy,
@@ -636,6 +671,55 @@ class CanvasLayerManipulator(QObject):
         event.accept()
         return True
 
+    def _document_scale(self) -> float:
+        """Сколько экранных пикселей приходится на пиксель документа."""
+        width = self.view.pixmap.width()
+        if width <= 0 or self.view.image_rect.width() <= 0:
+            return 0.0
+        return self.view.image_rect.width() / float(width)
+
+    def _apply_smart_guides(self, start_geom, ddx, ddy, modifiers):
+        """Подвинуть предлагаемый сдвиг к ближайшему ориентиру.
+
+        Порог задан в экранных пикселях и пересчитывается в координаты
+        документа, поэтому привязка одинаково чувствительна на любом зуме
+        и разрешении. Зажатый Ctrl временно отключает привязку — так её
+        можно обойти, не отпуская слой.
+        """
+        self.active_guides = []
+        if not self.snap_enabled or modifiers & Qt.KeyboardModifier.ControlModifier:
+            return ddx, ddy
+        document = self.controller.document()
+        if document is None:
+            return ddx, ddy
+        scale = self._document_scale()
+        if scale <= 0:
+            return ddx, ddy
+        threshold = max(1e-6, self.snap_threshold_px / scale)
+        width = float(document.canvas_size.width())
+        height = float(document.canvas_size.height())
+        cx, cy = width / 2.0, height / 2.0
+        half_w = width * float(start_geom.get("scale", 1.0) or 1.0) / 2.0
+        half_h = height * float(start_geom.get("scale", 1.0) or 1.0) / 2.0
+        center_x = cx + start_geom.get("dx", 0.0) + ddx
+        center_y = cy + start_geom.get("dy", 0.0) + ddy
+        import math as _math
+        angle = _math.radians(float(start_geom.get("rotation", 0.0) or 0.0))
+        ca, sa = _math.cos(angle), _math.sin(angle)
+        xs, ys = [], []
+        for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+            x, y = sx * half_w, sy * half_h
+            xs.append(center_x + x * ca - y * sa)
+            ys.append(center_y + x * sa + y * ca)
+        bounds = (min(xs), min(ys), max(xs), max(ys))
+        targets = smart_guides.build_targets(document, self._drag_layer_id)
+        result = smart_guides.snap(bounds, targets, threshold)
+        if not result:
+            return ddx, ddy
+        self.active_guides = result.guides()
+        offset_x, offset_y = result.offset()
+        return ddx + offset_x, ddy + offset_y
+
     def _open_gesture(self, label="Перемещение слоя") -> None:
         """Один жест мыши — один пункт единой истории документа."""
         if self._gesture_open:
@@ -669,6 +753,7 @@ class CanvasLayerManipulator(QObject):
                 self.on_layer_picked(self._press_pixel_hit)
 
         self._close_gesture()
+        self.active_guides = []
         self._reset_drag()
         if not getattr(self.view, "_space_down", False):
             self.view.setCursor(Qt.CursorShape.ArrowCursor)
@@ -722,3 +807,5 @@ class CanvasLayerManipulator(QObject):
         self._drag_layer_id = None
         self._drag_moved = False
         self._press_pixel_hit = None
+        # Направляющие привязки принадлежат жесту: после отпускания их нет.
+        self.active_guides = []
