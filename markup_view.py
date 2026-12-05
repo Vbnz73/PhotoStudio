@@ -118,6 +118,10 @@ class MarkupView(QWidget):
         # изображения, мягкость 0..1) или None. Радиус задан в координатах
         # документа, поэтому при зуме контур масштабируется вместе с ним.
         self.processing_brush_cursor = None
+        # Ctrl+H: показывать служебные элементы (ориентиры, маркеры, рамки,
+        # подписи, направляющие, контур кисти). Экспорт от этого не зависит:
+        # служебные элементы в него не входят никогда.
+        self.service_elements_visible = True
         self._last_cursor_view_pos = None
         self.face_rect = None
         self.dragging = False
@@ -300,6 +304,10 @@ class MarkupView(QWidget):
         # изображения, мягкость 0..1) или None. Радиус задан в координатах
         # документа, поэтому при зуме контур масштабируется вместе с ним.
         self.processing_brush_cursor = None
+        # Ctrl+H: показывать служебные элементы (ориентиры, маркеры, рамки,
+        # подписи, направляющие, контур кисти). Экспорт от этого не зависит:
+        # служебные элементы в него не входят никогда.
+        self.service_elements_visible = True
         self.markup_enabled = False
         self.dragging = False
         self.drag_offset = QPointF()
@@ -849,6 +857,23 @@ class MarkupView(QWidget):
         painter.drawPath(corner_path)
         painter.restore()
 
+    def _service_visible(self) -> bool:
+        return bool(self.service_elements_visible and self.show_markup_points)
+
+    def set_service_elements_visible(self, visible: bool) -> None:
+        """Ctrl+H: скрыть/показать служебные элементы отображения.
+
+        Состояние документа, разметка, кадрирование и экспорт не меняются:
+        скрывается только отрисовка ориентиров, маркеров, рамок, подписей и
+        направляющих. Возвращает фактическое состояние после переключения.
+        """
+        self.service_elements_visible = bool(visible)
+        self.update()
+        return self.service_elements_visible
+
+    def toggle_service_elements(self) -> bool:
+        return self.set_service_elements_visible(not self.service_elements_visible)
+
     def _paint_processing_brush_cursor(self, painter, target):
         """Контур кисти Пластики/Ретуши/Резинки под курсором.
 
@@ -982,12 +1007,12 @@ class MarkupView(QWidget):
             self._edge_outline_requested = None
 
         if (self.composition_locked and self.processing_brush_cursor is not None
-                and not self._space_down and self.show_markup_points
+                and not self._space_down and self._service_visible()
                 and self._last_cursor_view_pos is not None):
             self._paint_processing_brush_cursor(painter, target)
 
         if (self.composition_locked and self.alpha_overlay is not None
-                and self.show_markup_points):
+                and self._service_visible()):
             self._paint_alpha_overlay(painter, target)
 
         if self.composition_locked and self.layer_overlay_provider is not None:
@@ -1006,6 +1031,12 @@ class MarkupView(QWidget):
             self.crop_rect.height() * scale_y
         )
 
+        if not self._service_visible():
+            # Ctrl+H: чистое изображение без затемнения, рамки, уголка и
+            # ориентиров. Инструменты продолжают работать на тех же
+            # координатах — скрыто только отображение.
+            return
+
         path = QPainterPath()
         path.addRect(target)
 
@@ -1023,7 +1054,7 @@ class MarkupView(QWidget):
         painter.setPen(QPen(QColor(80, 255, 120), 2))
         painter.drawRect(frame)
 
-        if self.show_markup_points:
+        if self._service_visible():
 
             painter.setPen(
                 QPen(

@@ -389,6 +389,11 @@ class CanvasLayerManipulator(QObject):
     def paint_overlay(self, painter: QPainter) -> None:
         if not self._is_processing_canvas_ready() or self._is_brush_active():
             return
+        # Ctrl+H: рамка, углы, маркер поворота и подписи — служебные элементы.
+        if not getattr(self.view, "service_elements_visible", True):
+            return
+        if not getattr(self.view, "show_markup_points", True):
+            return
         handles = self.active_layer_handles_in_view()
         if handles is None:
             return

@@ -4966,6 +4966,14 @@ class PhotoStudio(QMainWindow):
         self.shortcut_redo = QShortcut(QKeySequence("Ctrl+Shift+Z"), self)
         self.shortcut_redo.setContext(Qt.ShortcutContext.WindowShortcut)
         self.shortcut_redo.activated.connect(self.redo_document_action)
+        # Ctrl+H — скрыть/показать служебные элементы (ориентиры, маркеры,
+        # рамки, направляющие, подписи, контур кисти). В полях ввода не
+        # перехватывается: там сочетание может быть занято редактором.
+        self.shortcut_service_elements = QShortcut(QKeySequence("Ctrl+H"), self)
+        self.shortcut_service_elements.setContext(
+            Qt.ShortcutContext.WindowShortcut)
+        self.shortcut_service_elements.activated.connect(
+            self.toggle_service_elements)
 
     # ---- единая история документа ---------------------------------------
     @staticmethod
@@ -5059,6 +5067,26 @@ class PhotoStudio(QMainWindow):
             self.processing_controller.redo()
             self._sync_editor_after_history()
         self._refresh_history_panel()
+
+    def toggle_service_elements(self):
+        """Ctrl+H: скрыть/показать служебные элементы отображения.
+
+        Инструменты продолжают работать, состояние документа не меняется,
+        а служебные элементы никогда не входят в экспорт — скрывается только
+        их отрисовка на холсте.
+        """
+        if self._editing_text_widget() is not None:
+            return
+        view = getattr(self, "photo_view", None)
+        if view is None:
+            return
+        visible = view.toggle_service_elements()
+        # Курсор кисти — тоже служебный элемент: при скрытии он пропадает.
+        self._update_processing_brush_cursor()
+        self.statusBar().showMessage(
+            "Служебные элементы показаны" if visible
+            else "Служебные элементы скрыты (Ctrl+H — вернуть)", 2500
+        )
 
     def on_mode_combo_changed(self, text):
         if text == "Разметка":
@@ -7116,6 +7144,8 @@ class PhotoStudio(QMainWindow):
                 radius = section.eraser_radius.value()
                 softness = section.eraser_softness.value() / 100.0
                 active = True
+        if active and not getattr(view, "service_elements_visible", True):
+            active = False
         if not active or not radius:
             if view.processing_brush_cursor is not None:
                 view.processing_brush_cursor = None
