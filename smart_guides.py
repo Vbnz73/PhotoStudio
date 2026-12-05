@@ -119,6 +119,27 @@ def build_targets(document, active_layer_id: Optional[str]):
     return targets
 
 
+def layer_signature(layer) -> tuple:
+    """Ключ кэша ориентиров: меняется только вместе с положением слоя.
+
+    Аудит §12.2.8: пересчитывать bbox всех слоёв на каждом mouseMove нельзя.
+    Подпись включает геометрию (из рецепта), видимость и прозрачность —
+    то, что влияет на ориентиры. Пиксели слоя в пределах жеста не меняются,
+    поэтому их cacheKey не нужен (и он дороже, чем сам пересчёт).
+    """
+    recipe = (layer.metadata or {}).get("recipe") or {}
+    geometry = recipe.get("geometry") or {}
+    return (
+        layer.layer_id,
+        bool(getattr(layer, "visible", True)),
+        round(float(getattr(layer, "opacity", 1.0) or 0.0), 4),
+        round(float(geometry.get("dx", 0.0) or 0.0), 4),
+        round(float(geometry.get("dy", 0.0) or 0.0), 4),
+        round(float(geometry.get("scale", 1.0) or 1.0), 5),
+        round(float(geometry.get("rotation", 0.0) or 0.0), 4),
+    )
+
+
 def snap(layer_bounds, targets, threshold: float) -> GuideResult:
     """Подобрать ближайшие привязки по осям в пределах порога.
 
@@ -156,5 +177,5 @@ def snap(layer_bounds, targets, threshold: float) -> GuideResult:
     return GuideResult(result["x"], result["y"])
 
 
-__all__ = ["Guide", "GuideResult", "build_targets", "snap",
-           "transformed_bounds"]
+__all__ = ["Guide", "GuideResult", "build_targets", "layer_signature",
+           "snap", "transformed_bounds"]

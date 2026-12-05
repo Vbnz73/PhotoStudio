@@ -277,6 +277,10 @@ class CanvasLayerManipulator(QObject):
         self.snap_threshold_px: float = 7.0
         self.active_guides = []
         self.snap_enabled: bool = True
+        # Кэш ориентиров на время перетаскивания: ориентиры прочих слоёв
+        # не меняются, пока двигается один, поэтому считаем их один раз.
+        self._guide_targets_cache = None
+        self._guide_targets_signature = None
 
     # ---- вспомогательные проверки ----------------------------------------
     def _is_processing_canvas_ready(self) -> bool:
@@ -678,6 +682,26 @@ class CanvasLayerManipulator(QObject):
             return 0.0
         return self.view.image_rect.width() / float(width)
 
+    def _cached_guide_targets(self, document):
+        """Ориентиры привязки с кэшем на время жеста (аудит §12.2.8).
+
+        Подпись включает состав слоёв и их геометрию/видимость. Пока
+        пользователь тянет только активный слой, подпись не меняется и
+        повторный обход всех слоёв не выполняется.
+        """
+        signature = tuple(
+            smart_guides.layer_signature(layer)
+            for layer in document.layers
+            if layer.layer_id != self._drag_layer_id
+        )
+        if (self._guide_targets_cache is not None
+                and self._guide_targets_signature == signature):
+            return self._guide_targets_cache
+        self._guide_targets_signature = signature
+        self._guide_targets_cache = smart_guides.build_targets(
+            document, self._drag_layer_id)
+        return self._guide_targets_cache
+
     def _apply_smart_guides(self, start_geom, ddx, ddy, modifiers):
         """Подвинуть предлагаемый сдвиг к ближайшему ориентиру.
 
@@ -712,7 +736,7 @@ class CanvasLayerManipulator(QObject):
             xs.append(center_x + x * ca - y * sa)
             ys.append(center_y + x * sa + y * ca)
         bounds = (min(xs), min(ys), max(xs), max(ys))
-        targets = smart_guides.build_targets(document, self._drag_layer_id)
+        targets = self._cached_guide_targets(document)
         result = smart_guides.snap(bounds, targets, threshold)
         if not result:
             return ddx, ddy
@@ -809,3 +833,5 @@ class CanvasLayerManipulator(QObject):
         self._press_pixel_hit = None
         # Направляющие привязки принадлежат жесту: после отпускания их нет.
         self.active_guides = []
+        self._guide_targets_cache = None
+        self._guide_targets_signature = None

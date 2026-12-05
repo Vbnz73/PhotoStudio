@@ -11,6 +11,7 @@
 """
 import os
 import unittest
+import unittest.mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -225,6 +226,34 @@ class SmartGuideInteractionTests(unittest.TestCase):
         self.assertTrue(self.manipulator.active_guides)
         self.manipulator._reset_drag()
         self.assertEqual(self.manipulator.active_guides, [])
+
+    def test_guide_targets_are_cached_during_drag(self):
+        """Ориентиры не пересчитываются на каждом движении мыши."""
+        import smart_guides as module
+        calls = {"count": 0}
+        original = module.build_targets
+
+        def counting(document, active):
+            calls["count"] += 1
+            return original(document, active)
+
+        document = self.controller.document()
+        self.manipulator._reset_drag()
+        self.manipulator._drag_layer_id = self.controller.active_layer()
+        with unittest.mock.patch.object(module, "build_targets", counting):
+            self.manipulator._cached_guide_targets(document)
+            self.manipulator._cached_guide_targets(document)
+            self.manipulator._cached_guide_targets(document)
+        self.assertEqual(calls["count"], 1)
+        # Пока меняется только перетаскиваемый слой, кэш остаётся валидным.
+        self.manipulator._apply_smart_guides(
+            dict(self.controller.layer_geometry()), 2.0, 2.0,
+            Qt.KeyboardModifier.NoModifier)
+        self.manipulator._cached_guide_targets(document)
+        self.assertEqual(calls["count"], 1)
+        # После завершения жеста кэш сбрасывается.
+        self.manipulator._reset_drag()
+        self.assertIsNone(self.manipulator._guide_targets_cache)
 
     def test_guides_are_service_elements(self):
         """Ctrl+H скрывает направляющие вместе с остальными служебными."""
