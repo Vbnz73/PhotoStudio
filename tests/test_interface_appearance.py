@@ -87,9 +87,11 @@ class InterfaceAppearanceTests(unittest.TestCase):
     def test_toolbar_menu_actions_icons_and_mode_state_are_synchronized(self):
         w = self.window
         self.assertEqual([a.text() for a in w.menuBar().actions()], ["Файл", "Режим", "Вид", "Справка"])
-        menus = [a.menu() for a in w.menuBar().actions()]
+        menus = [w.file_menu, w.mode_menu, w.view_menu, w.help_menu]
         self.assertEqual([a.text() for a in menus[0].actions() if not a.isSeparator()], [
-            "Открыть фотографию", "Открыть папку с фотографиями", "Экспорт композиции…",
+            "Открыть фотографию", "Открыть папку с фотографиями",
+            "Открыть проект…", "Сохранить проект…",
+            "Экспорт композиции…",
             "Сохранить печатный лист…", "Печать листа…", "Выход",
         ])
         self.assertEqual([a.text() for a in menus[2].actions() if not a.isSeparator()][:2],
@@ -97,6 +99,8 @@ class InterfaceAppearanceTests(unittest.TestCase):
         self.assertEqual(menus[3].actions()[0].text(), "Горячие клавиши")
         self.assertEqual(w.open_photo_action.shortcut().toString(), "Ctrl+O")
         self.assertEqual(w.export_action.shortcut().toString(), "Ctrl+Shift+S")
+        self.assertEqual(w.save_project_action.shortcut().toString(), "Ctrl+S")
+        self.assertEqual(w.open_project_action.shortcut().toString(), "Ctrl+Shift+O")
         self.assertEqual(w.shortcuts_action.shortcut().toString(), "F1")
         self.assertTrue(w.mode_combo.isHidden())
         for action, _ in w._icon_actions:
@@ -119,7 +123,7 @@ class InterfaceAppearanceTests(unittest.TestCase):
 
     def test_file_menu_uses_existing_folder_save_and_print_handlers(self):
         w = self.window
-        file_menu = w.menuBar().actions()[0].menu()
+        file_menu = w.file_menu
         by_text = {action.text(): action for action in file_menu.actions()}
         with patch.object(fixtures.studio.QFileDialog, "getExistingDirectory", return_value="") as folder:
             by_text["Открыть папку с фотографиями"].trigger()

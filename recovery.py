@@ -177,6 +177,55 @@ def describe_snapshot(payload: Dict[str, Any]) -> str:
     return f"{name} — {count} сл. обработки"
 
 
+def dump_project(document, *, source_path: Optional[str] = None,
+                 active_layer: Optional[str] = None,
+                 section: Optional[str] = None,
+                 saved_at: Optional[float] = None) -> Dict[str, Any]:
+    """Проект — это тот же формат, что и снимок сессии.
+
+    Один формат исключает расхождение кода сохранения и восстановления:
+    проект можно открыть и как обычный файл, и как сессию восстановления.
+    """
+    return serialize_snapshot(document, source_path=source_path,
+                              active_layer=active_layer, section=section,
+                              saved_at=saved_at)
+
+
+def save_project(path, document, *, source_path: Optional[str] = None,
+                 active_layer: Optional[str] = None,
+                 section: Optional[str] = None) -> Path:
+    """Сохранить проект в ``path`` (.pstudio — JSON с PNG внутри)."""
+    path = Path(path)
+    payload = dump_project(document, source_path=source_path,
+                           active_layer=active_layer, section=section)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+    return path
+
+
+def open_project(path) -> Optional[Dict[str, Any]]:
+    """Прочитать проект; None, если файл не является проектом PhotoStudio."""
+    path = Path(path)
+    if not path.is_file():
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict) or payload.get("version") != FORMAT_VERSION:
+        return None
+    if not payload.get("layers"):
+        return None
+    payload["source_path"] = payload.get("source_path")
+    return payload
+
+
 def decode_snapshot(payload: Dict[str, Any]) -> RecoverySnapshot:
     """Проверить снимок и декодировать изображения."""
     width, height = payload["canvas_size"]
@@ -244,7 +293,7 @@ class AutosaveThrottle:
 
 __all__ = [
     "AutosaveThrottle", "FORMAT_VERSION", "RecoverySnapshot",
-    "decode_snapshot", "describe_snapshot", "read_snapshot",
-    "remove_snapshot", "serialize_snapshot", "snapshot_path",
-    "write_snapshot",
+    "decode_snapshot", "describe_snapshot", "dump_project", "open_project",
+    "read_snapshot", "remove_snapshot", "save_project",
+    "serialize_snapshot", "snapshot_path", "write_snapshot",
 ]

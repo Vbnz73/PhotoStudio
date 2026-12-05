@@ -105,7 +105,7 @@ class PrintLayoutUiTests(unittest.TestCase):
         self.assertFalse(result["critical"].called, result["critical"].call_args_list)
 
     def test_mode_is_available_from_menu_and_toolbar_without_a_photo(self):
-        menu = self.window.menuBar().actions()[1].menu()
+        menu = self.window.mode_menu
         action = next(a for a in menu.actions() if a.text() == "Раскладка на печатном листе")
         action.trigger()
         self.assertEqual(self.window.mode_combo.currentText(), "Раскладка на печатном листе")

@@ -138,6 +138,7 @@ IMAGE_EXTENSIONS = (
     ".webp", ".tif", ".tiff"
 )
 
+PROJECT_FILTER = "Проект PhotoStudio (*.pstudio)"
 EXPORT_PNG_FILTER = "PNG (*.png)"
 EXPORT_JPEG_FILTER = "JPEG (*.jpg *.jpeg)"
 
@@ -3416,7 +3417,10 @@ class PhotoStudio(QMainWindow):
             self._icon_actions.append((item, icon))
             return item
 
+        # Меню хранится на окне: иначе Qt удаляет объект QMenu, и тесты/код,
+        # обращающиеся к пунктам меню, получают «C++ object already deleted».
         file_menu = menu_bar.addMenu("Файл")
+        self.file_menu = file_menu
         self.open_photo_action = action("Открыть фотографию", "open_photo", self.open_photo,
                                         shortcut="Ctrl+O")
         self.open_photo_action.setIconText("Открыть фото")
@@ -3424,6 +3428,15 @@ class PhotoStudio(QMainWindow):
         self.open_folder_action.setIconText("Папка")
         file_menu.addAction(self.open_photo_action)
         file_menu.addAction(self.open_folder_action)
+        file_menu.addSeparator()
+        self.open_project_action = action("Открыть проект…", "folder",
+                                          self.open_project,
+                                          shortcut="Ctrl+Shift+O")
+        self.save_project_action = action("Сохранить проект…", "export",
+                                          self.save_project,
+                                          shortcut="Ctrl+S")
+        file_menu.addAction(self.open_project_action)
+        file_menu.addAction(self.save_project_action)
         file_menu.addSeparator()
         self.export_action = action("Экспорт композиции…", "export", self.export_composition,
                                     shortcut="Ctrl+Shift+S")
@@ -3434,6 +3447,7 @@ class PhotoStudio(QMainWindow):
         file_menu.addAction(action("Выход", "exit", self.close))
 
         mode_menu = menu_bar.addMenu("Режим")
+        self.mode_menu = mode_menu
         self.mode_action_group = QActionGroup(self)
         self.mode_action_group.setExclusive(True)
         self.mode_actions = {}
@@ -3466,6 +3480,7 @@ class PhotoStudio(QMainWindow):
         self.theme_toggle_action.triggered.connect(lambda: self.toggle_theme())
 
         help_menu = menu_bar.addMenu("Справка")
+        self.help_menu = help_menu
         self.shortcuts_action = action("Горячие клавиши", "help", self.show_shortcuts,
                                        shortcut="F1", tooltip="Горячие клавиши и управление (F1)")
         self.shortcuts_action.setIconText("Справка")
@@ -5094,6 +5109,73 @@ class PhotoStudio(QMainWindow):
         recovery.remove_snapshot(self.recovery_dir)
         self._recovery_throttle.reset()
 
+    # ---- этап 8: сохранение и переоткрытие проекта ---------------------
+    def _project_payload(self):
+        """Текущий документ в формате проекта (или None)."""
+        document = getattr(self, "photo_document", None)
+        if document is None or not self.photo_view.composition_locked:
+            QMessageBox.warning(
+                self, "Проект",
+                "Сначала откройте фотографию и зафиксируйте композицию.")
+            return None
+        return recovery.dump_project(
+            document,
+            source_path=getattr(self, "current_photo_path", None),
+            active_layer=self.processing_controller.active_layer(),
+            section=self.processing_controller.active_section(),
+        )
+
+    def save_project(self):
+        """Ctrl+S: сохранить проект со всеми слоями и рецептами обработки."""
+        payload = self._project_payload()
+        if payload is None:
+            return
+        source = payload.get("source_path") or "проект"
+        suggested = str(Path(source).with_suffix(".pstudio"))
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Сохранить проект", suggested, PROJECT_FILTER)
+        if not path:
+            return
+        if not path.lower().endswith(".pstudio"):
+            path += ".pstudio"
+        try:
+            recovery.save_project(
+                path, self.photo_document,
+                source_path=payload.get("source_path"),
+                active_layer=payload.get("active_layer"),
+                section=payload.get("section"),
+            )
+        except (OSError, ValueError) as error:
+            QMessageBox.critical(
+                self, "Не удалось сохранить проект",
+                f"{str(error) or type(error).__name__}")
+            return
+        self._recovery_throttle.reset()
+        # Результат сохранён в проект: сессия считается сохранённой.
+        self._clear_recovery_snapshot()
+        self.statusBar().showMessage(f"Проект сохранён: {path}")
+
+    def open_project(self):
+        """Ctrl+Shift+O: открыть проект и продолжить обработку."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Открыть проект", "", PROJECT_FILTER)
+        if not path:
+            return
+        payload = recovery.open_project(path)
+        if payload is None:
+            QMessageBox.warning(
+                self, "Проект",
+                "Файл не является проектом PhotoStudio или повреждён.")
+            return
+        if self.photo_document is not None and self.photo_view.composition_locked:
+            if not self._confirm_discard_processing(
+                "Открыть проект",
+                "Текущая обработка будет закрыта. Продолжить открытие проекта?",
+            ):
+                return
+        if self._load_document_from_payload(payload):
+            self.statusBar().showMessage(f"Проект открыт: {path}", 4000)
+
     def _maybe_offer_recovery(self):
         """При старте предложить продолжить несохранённую сессию."""
         payload = recovery.read_snapshot(self.recovery_dir)
@@ -5117,12 +5199,21 @@ class PhotoStudio(QMainWindow):
         self._restore_recovery_snapshot(payload)
 
     def _restore_recovery_snapshot(self, payload):
-        """Продолжить сессию из снимка.
+        """Продолжить сессию из снимка (см. _load_document_from_payload)."""
+        if not self._load_document_from_payload(payload):
+            return
+        self._recovery_throttle.reset()
+        recovery.remove_snapshot(self.recovery_dir)
+        self.statusBar().showMessage("Сессия восстановлена", 4000)
 
-        Документ собирается целиком из снимка (базовый кадр и все слои с
+    def _load_document_from_payload(self, payload) -> bool:
+        """Собрать документ из снимка/проекта и открыть его в окне.
+
+        Документ собирается целиком из payload (базовый кадр и все слои с
         масками и рецептами), поэтому не зависит от текущей разметки и
         выбранного формата. История начинается заново: отменять действия
         прошлого запуска нельзя, но вся обработка на месте.
+        Возвращает True при успехе; при ошибке открытые данные не трогаются.
         """
         try:
             snapshot = recovery.decode_snapshot(payload)
@@ -5167,7 +5258,7 @@ class PhotoStudio(QMainWindow):
                 "Снимок повреждён или несовместим. Файл снимка оставлен на "
                 f"диске для разбора.\n\n{error}",
             )
-            return
+            return False
 
         self._recovery_restoring = True
         try:
@@ -5203,12 +5294,10 @@ class PhotoStudio(QMainWindow):
                 "Не удалось продолжить сессию; открытых изменений не "
                 f"затронуто.\n\n{error}",
             )
-            return
+            return False
         finally:
             self._recovery_restoring = False
-        self._recovery_throttle.reset()
-        recovery.remove_snapshot(self.recovery_dir)
-        self.statusBar().showMessage("Сессия восстановлена", 4000)
+        return True
 
     def _refresh_history_panel(self):
         """Безопасно обновить панель истории (она может быть уже удалена)."""

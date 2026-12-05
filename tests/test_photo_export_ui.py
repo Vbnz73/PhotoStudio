@@ -157,7 +157,9 @@ class ExportUiTests(unittest.TestCase):
              patch.object(studio.QMessageBox, "critical") as critical, \
              patch.object(studio.QMessageBox, "question", return_value=answer) as question:
             if trigger_action:
-                file_menu = self.window.menuBar().actions()[0].menu()
+                # Меню берём с окна: menuBar().actions()[i].menu() в PySide
+                # с offscreen иногда отдаёт уже удалённый C++ объект.
+                file_menu = self.window.file_menu
                 action = next(a for a in file_menu.actions() if a.text() == "Экспорт композиции…")
                 captured["shortcut"] = action.shortcut().toString()
                 action.trigger()
@@ -231,7 +233,7 @@ class ExportUiTests(unittest.TestCase):
         try:
             with patch.object(studio.QMessageBox, "warning") as warning, \
                  patch.object(studio.QMessageBox, "critical") as critical:
-                action = next(a for a in self.window.menuBar().actions()[0].menu().actions()
+                action = next(a for a in self.window.file_menu.actions()
                               if a.text() == "Экспорт композиции…")
                 action.trigger()
             warning.assert_not_called()
