@@ -114,6 +114,11 @@ class MarkupView(QWidget):
         # Никогда не попадает в экспорт; Ctrl+H скрывает его вместе с
         # остальными служебными элементами.
         self.alpha_overlay = None
+        # Курсор кистей Пластики/Ретуши/Резинки: (радиус в пикселях
+        # изображения, мягкость 0..1) или None. Радиус задан в координатах
+        # документа, поэтому при зуме контур масштабируется вместе с ним.
+        self.processing_brush_cursor = None
+        self._last_cursor_view_pos = None
         self.face_rect = None
         self.dragging = False
         self.drag_offset = QPointF()
@@ -291,6 +296,10 @@ class MarkupView(QWidget):
         # Никогда не попадает в экспорт; Ctrl+H скрывает его вместе с
         # остальными служебными элементами.
         self.alpha_overlay = None
+        # Курсор кистей Пластики/Ретуши/Резинки: (радиус в пикселях
+        # изображения, мягкость 0..1) или None. Радиус задан в координатах
+        # документа, поэтому при зуме контур масштабируется вместе с ним.
+        self.processing_brush_cursor = None
         self.markup_enabled = False
         self.dragging = False
         self.drag_offset = QPointF()
@@ -840,6 +849,40 @@ class MarkupView(QWidget):
         painter.drawPath(corner_path)
         painter.restore()
 
+    def _paint_processing_brush_cursor(self, painter, target):
+        """Контур кисти Пластики/Ретуши/Резинки под курсором.
+
+        Радиус задан в пикселях изображения, поэтому контур масштабируется
+        вместе с зумом и не зависит от разрешения фотографии. Внутренний
+        круг показывает зону полного действия, внешний — радиус с растушёвкой:
+        по ним видно, насколько мягкий край у кисти. Контур — служебный
+        элемент: он рисуется только на экране и никогда не попадает в экспорт.
+        """
+        radius, softness = self.processing_brush_cursor
+        center = self._last_cursor_view_pos
+        if radius is None or radius <= 0 or center is None:
+            return
+        scale = target.width() / max(1, self.pixmap.width())
+        outer = radius * scale
+        inner = max(0.0, radius * (1.0 - float(softness))) * scale
+        painter.save()
+        painter.setClipRect(target)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        # Двойной контур: тёмная подложка + светлая линия — видно на любом фото.
+        for color, width in ((QColor(0, 0, 0, 170), 3.0),
+                             (QColor(255, 255, 255), 1.2)):
+            pen = QPen(color, width)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.drawEllipse(center, outer, outer)
+            if inner > 0.75:
+                dashed = QPen(color, max(1.0, width - 0.4))
+                dashed.setCosmetic(True)
+                dashed.setStyle(Qt.PenStyle.DashLine)
+                painter.setPen(dashed)
+                painter.drawEllipse(center, inner, inner)
+        painter.restore()
+
     def _paint_alpha_overlay(self, painter, target):
         """Показать полупрозрачные/стёртые области оранжевой штриховкой.
 
@@ -937,6 +980,11 @@ class MarkupView(QWidget):
             painter.restore()
         else:
             self._edge_outline_requested = None
+
+        if (self.composition_locked and self.processing_brush_cursor is not None
+                and not self._space_down and self.show_markup_points
+                and self._last_cursor_view_pos is not None):
+            self._paint_processing_brush_cursor(painter, target)
 
         if (self.composition_locked and self.alpha_overlay is not None
                 and self.show_markup_points):
@@ -1231,7 +1279,24 @@ class MarkupView(QWidget):
         else:
             self.setCursor(Qt.CursorShape.CrossCursor if self.background_brush_enabled
                            else Qt.CursorShape.ArrowCursor)
+        self._apply_processing_cursor_shape()
         self.update()
+
+    def _apply_processing_cursor_shape(self):
+        """Спрятать системный курсор, когда рисуется собственный контур.
+
+        Иначе стрелка «висит» внутри контура кисти и мешает оценить размер.
+        Вне изображения контур не виден, поэтому там возвращается обычный
+        курсор — иначе пользователь потеряет точку наведения.
+        """
+        if self.processing_brush_cursor is None:
+            return
+        if self._space_down or self.pan_dragging:
+            return
+        inside = self.image_rect.contains(self._last_cursor_view_pos) \
+            if self._last_cursor_view_pos is not None else False
+        self.setCursor(Qt.CursorShape.BlankCursor if inside
+                       else Qt.CursorShape.CrossCursor)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Space and not event.modifiers() & (
@@ -1425,6 +1490,12 @@ class MarkupView(QWidget):
 
     def mouseMoveEvent(self, event):
         pos = event.position()
+        # Контур кисти обработки следует за курсором; перерисовываем только
+        # когда он действительно показан, чтобы не тратить кадры зря.
+        if self.processing_brush_cursor is not None:
+            previous, self._last_cursor_view_pos = self._last_cursor_view_pos, QPointF(pos)
+            if previous is None or (previous - pos).manhattanLength() >= 1:
+                self.update()
         # Меняем курсор в зависимости от положения относительно рамки.
         if (
             self.markup_enabled

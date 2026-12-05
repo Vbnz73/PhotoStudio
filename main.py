@@ -4792,6 +4792,11 @@ class PhotoStudio(QMainWindow):
         self.processing_section.preview_ready.connect(self._show_processing_preview)
         self.processing_section.clothing_changed.connect(self._on_clothing_changed)
         self.processing_controller.committed.connect(self._on_processing_committed)
+        # Контур кисти должен появляться/исчезать синхронно с включением
+        # инструмента и сменой слоя, а не только при движении мыши.
+        self.processing_controller.state_changed.connect(
+            self._update_processing_brush_cursor
+        )
         # Смена раздела завершает незавершённый мазок фон-кисти и выключает её,
         # чтобы в остальных разделах мышь выбирала и перемещала слои.
         self.processing_section.tabs.currentChanged.connect(
@@ -7081,6 +7086,54 @@ class PhotoStudio(QMainWindow):
                 if controller is not None and controller.active_section() == "eraser":
                     controller.end_gesture()
                     self._refresh_alpha_overlay()
+
+    def _update_processing_brush_cursor(self):
+        """Показать контур кисти Пластики/Ретуши/Резинки под курсором.
+
+        Радиус берётся из поля раздела и переводится в пиксели изображения
+        так, чтобы диаметр на экране совпадал с реальной зоной действия
+        кисти. Поэтому контур масштабируется вместе с зумом и одинаково
+        выглядит на 700×900 и на 5472×3648.
+        """
+        view = getattr(self, "photo_view", None)
+        controller = getattr(self, "processing_controller", None)
+        section = getattr(self, "processing_section", None)
+        if view is None or controller is None or section is None:
+            return
+        active = False
+        radius = None
+        softness = 0.0
+        if controller.document() is not None and view.composition_locked:
+            tool = controller.active_tool()
+            sec = controller.active_section()
+            if tool == "warp_brush" and sec == "warp":
+                radius, softness, active = section.warp_radius.value(), 0.0, True
+            elif tool == "smooth_brush" and sec == "retouch":
+                radius = section.retouch_radius.value()
+                softness = section.retouch_strength.value() / 100.0
+                active = True
+            elif tool == "eraser_brush" and sec == "eraser":
+                radius = section.eraser_radius.value()
+                softness = section.eraser_softness.value() / 100.0
+                active = True
+        if not active or not radius:
+            if view.processing_brush_cursor is not None:
+                view.processing_brush_cursor = None
+                # Возвращаем обычную стрелку: системный курсор был скрыт,
+                # пока рисовался собственный контур.
+                view.setCursor(
+                    Qt.CursorShape.ArrowCursor
+                    if not view.background_brush_enabled
+                    else Qt.CursorShape.CrossCursor
+                )
+                view.update()
+            return
+        previous = view.processing_brush_cursor
+        current = (float(radius), float(softness))
+        if previous != current:
+            view.processing_brush_cursor = current
+        view._apply_processing_cursor_shape()
+        view.update()
 
     def _processing_stroke_active(self):
         controller = getattr(self, "processing_controller", None)
