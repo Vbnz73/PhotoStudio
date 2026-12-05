@@ -46,6 +46,30 @@ def _segment_distance(xx, yy, x0, y0, x1, y1):
     return dist, vx / norm, vy / norm
 
 
+def _affected_region(strokes, protection, width, height):
+    """Объединённый bounding box всех штрихов и защит, либо None."""
+    boxes = []
+    for stroke in strokes:
+        radius = max(1.0, float(stroke.get("radius", 40.0)))
+        x0, y0 = float(stroke["x0"]), float(stroke["y0"])
+        x1, y1 = float(stroke["x1"]), float(stroke["y1"])
+        boxes.append((min(x0, x1) - radius, min(y0, y1) - radius,
+                      max(x0, x1) + radius, max(y0, y1) + radius))
+    for area in protection:
+        radius = max(1.0, float(area.get("radius", 40.0)))
+        cx, cy = float(area["x"]), float(area["y"])
+        boxes.append((cx - radius, cy - radius, cx + radius, cy + radius))
+    if not boxes:
+        return None
+    left = max(0, int(np.floor(min(b[0] for b in boxes))))
+    top = max(0, int(np.floor(min(b[1] for b in boxes))))
+    right = min(width, int(np.ceil(max(b[2] for b in boxes))) + 1)
+    bottom = min(height, int(np.ceil(max(b[3] for b in boxes))) + 1)
+    if right <= left or bottom <= top:
+        return None
+    return left, top, right, bottom
+
+
 def _bilinear_sample(src, mx, my):
     """Bilinear-выборка из src (H×W×4) по координатам mx,my с краевым clamp."""
     height, width = src.shape[:2]
@@ -71,11 +95,27 @@ class WarpEngine:
             return image
         strokes = recipe.get("strokes", [])
         protection = recipe.get("protection", [])
-        pixels = qimage_to_rgba(image)
-        height, width = pixels.shape[:2]
-        yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
-        disp_x = np.zeros((height, width), dtype=np.float32)
-        disp_y = np.zeros((height, width), dtype=np.float32)
+        height, width = image.height(), image.width()
+        region = _affected_region(strokes, protection, width, height)
+        if region is None:
+            return image
+        # Работаем только внутри объединённого bounding box штрихов. На фото
+        # 5472×3648 это десятки мегабайт вместо многих гигабайт: раньше
+        # массивы создавались на всё изображение, и одна кисть пластики могла
+        # убить процесс по памяти.
+        left, top, right, bottom = region
+        if (left, top, right, bottom) == (0, 0, width, height):
+            base_pixels = qimage_to_rgba(image)
+        else:
+            base_pixels = qimage_to_rgba(image.copy(left, top, right - left,
+                                                    bottom - top))
+        pixels = base_pixels
+        local_height, local_width = pixels.shape[:2]
+        yy, xx = np.mgrid[0:local_height, 0:local_width].astype(np.float32)
+        xx += left
+        yy += top
+        disp_x = np.zeros((local_height, local_width), dtype=np.float32)
+        disp_y = np.zeros((local_height, local_width), dtype=np.float32)
 
         for stroke in strokes:
             x0 = float(stroke["x0"])
@@ -85,10 +125,10 @@ class WarpEngine:
             radius = max(1.0, float(stroke.get("radius", 40.0)))
             strength = float(stroke.get("strength", 20.0))
             # Ограничиваем работу bounding box'ом штриха (локальность + скорость).
-            min_x = max(0, int(np.floor(min(x0, x1) - radius)))
-            max_x = min(width, int(np.ceil(max(x0, x1) + radius)) + 1)
-            min_y = max(0, int(np.floor(min(y0, y1) - radius)))
-            max_y = min(height, int(np.ceil(max(y0, y1) + radius)) + 1)
+            min_x = max(0, int(np.floor(min(x0, x1) - radius)) - left)
+            max_x = min(local_width, int(np.ceil(max(x0, x1) + radius)) + 1 - left)
+            min_y = max(0, int(np.floor(min(y0, y1) - radius)) - top)
+            max_y = min(local_height, int(np.ceil(max(y0, y1) + radius)) + 1 - top)
             if max_x <= min_x or max_y <= min_y:
                 continue
             sub_xx = xx[min_y:max_y, min_x:max_x]
@@ -104,10 +144,10 @@ class WarpEngine:
             cx = float(area["x"])
             cy = float(area["y"])
             radius = max(1.0, float(area.get("radius", 40.0)))
-            min_x = max(0, int(np.floor(cx - radius)))
-            max_x = min(width, int(np.ceil(cx + radius)) + 1)
-            min_y = max(0, int(np.floor(cy - radius)))
-            max_y = min(height, int(np.ceil(cy + radius)) + 1)
+            min_x = max(0, int(np.floor(cx - radius)) - left)
+            max_x = min(local_width, int(np.ceil(cx + radius)) + 1 - left)
+            min_y = max(0, int(np.floor(cy - radius)) - top)
+            max_y = min(local_height, int(np.ceil(cy + radius)) + 1 - top)
             if max_x <= min_x or max_y <= min_y:
                 continue
             sub_xx = xx[min_y:max_y, min_x:max_x]
@@ -125,4 +165,9 @@ class WarpEngine:
         # Пиксели с нулевым смещением остаются точно исходными.
         zero = (disp_x == 0.0) & (disp_y == 0.0)
         out[zero] = pixels[zero]
-        return rgba_to_qimage(out)
+        if (left, top, right, bottom) == (0, 0, width, height):
+            return rgba_to_qimage(out)
+        # Склеиваем: вне воздействия остаются ровно исходные пиксели.
+        result = qimage_to_rgba(image)
+        result[top:bottom, left:right] = out
+        return rgba_to_qimage(result)

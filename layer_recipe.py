@@ -147,19 +147,32 @@ def apply_retouch(image: QImage, retouch: Optional[Dict]) -> QImage:
     if is_neutral_retouch(retouch):
         return image
     strokes = retouch.get("strokes", [])
-    pixels = qimage_to_rgba(image)
-    height, width = pixels.shape[:2]
+    height, width = image.height(), image.width()
+    # Как и в пластике, работаем только внутри объединённого bounding box
+    # штрихов: на фото 5472×3648 полноразмерные float-массивы требовали
+    # гигабайты памяти на один штрих.
+    left = max(0, int(np.floor(min(float(s["x"]) - max(1.0, float(s.get("radius", 20.0))) for s in strokes))))
+    top = max(0, int(np.floor(min(float(s["y"]) - max(1.0, float(s.get("radius", 20.0))) for s in strokes))))
+    right = min(width, int(np.ceil(max(float(s["x"]) + max(1.0, float(s.get("radius", 20.0))) for s in strokes))) + 1)
+    bottom = min(height, int(np.ceil(max(float(s["y"]) + max(1.0, float(s.get("radius", 20.0))) for s in strokes))) + 1)
+    if right <= left or bottom <= top:
+        return image
+    full = image.copy(left, top, right - left, bottom - top)
+    pixels = qimage_to_rgba(full)
+    local_height, local_width = pixels.shape[:2]
     rgb = pixels[:, :, :3].astype(np.float32)
-    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    yy, xx = np.mgrid[0:local_height, 0:local_width].astype(np.float32)
+    xx += left
+    yy += top
     for stroke in strokes:
         cx = float(stroke["x"])
         cy = float(stroke["y"])
         radius = max(1.0, float(stroke.get("radius", 20.0)))
         strength = max(0.0, min(1.0, float(stroke.get("strength", 50.0)) / 100.0))
-        min_x = max(0, int(np.floor(cx - radius)))
-        max_x = min(width, int(np.ceil(cx + radius)) + 1)
-        min_y = max(0, int(np.floor(cy - radius)))
-        max_y = min(height, int(np.ceil(cy + radius)) + 1)
+        min_x = max(left, int(np.floor(cx - radius))) - left
+        max_x = min(left + local_width, int(np.ceil(cx + radius)) + 1) - left
+        min_y = max(top, int(np.floor(cy - radius))) - top
+        max_y = min(top + local_height, int(np.ceil(cy + radius)) + 1) - top
         if max_x <= min_x or max_y <= min_y:
             continue
         sub = rgb[min_y:max_y, min_x:max_x]
@@ -172,7 +185,14 @@ def apply_retouch(image: QImage, retouch: Optional[Dict]) -> QImage:
         weight = (strength * falloff)[:, :, None]
         rgb[min_y:max_y, min_x:max_x] = sub * (1.0 - weight) + blurred * weight
     pixels[:, :, :3] = np.clip(np.rint(rgb), 0, 255).astype(np.uint8)
-    return rgba_to_qimage(pixels)
+    patched = rgba_to_qimage(pixels)
+    if (left, top, right, bottom) == (0, 0, width, height):
+        return patched
+    result = image.copy()
+    painter = QPainter(result)
+    painter.drawImage(left, top, patched)
+    painter.end()
+    return result
 
 
 def apply_recipe(image: QImage, recipe: Optional[Dict]) -> QImage:
