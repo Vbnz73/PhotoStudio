@@ -176,8 +176,8 @@ class MaskFeather:
         mask: np.ndarray,
         changed_rect: Rect,
         protected_mask=None,
-    ) -> None:
-        """Refresh only cached edge distances affected by a brush stroke.
+    ) -> Rect:
+        """Refresh cached edge distances and return the affected rectangle.
 
         ``changed_rect`` bounds the nonzero brush footprint in source-mask
         coordinates. A halo twice the maximum feather radius ensures the
@@ -187,13 +187,13 @@ class MaskFeather:
         source = self._validate_mask(mask)
         if not self._ready or source.shape != self._shape:
             self.prepare(source, protected_mask)
-            return
+            return (0, 0, source.shape[1], source.shape[0])
 
         height, width = source.shape
         pad = int(ceil(self._max_radius)) + 2
         bx, by, bw, bh = self._clip_rect(changed_rect, width, height)
         if bx >= bw or by >= bh:
-            return
+            return (0, 0, 0, 0)
 
         update_rect = self._clip_rect(
             (bx - pad, by - pad, (bw - bx) + pad * 2, (bh - by) + pad * 2),
@@ -247,6 +247,35 @@ class MaskFeather:
         self._distances = np.concatenate(
             (self._distances[keep_old], new_distances)
         )
+        return (ux0, uy0, ux1 - ux0, uy1 - uy0)
+
+    def apply_region(self, mask: np.ndarray, percentage: int, rect: Rect,
+                     protected_mask=None) -> np.ndarray:
+        """Derive exactly the same feathered pixels as ``apply`` in one ROI."""
+        source = self._validate_mask(mask)
+        height, width = source.shape
+        x0, y0, x1, y1 = self._clip_rect(rect, width, height)
+        result = source[y0:y1, x0:x1].copy()
+        value = max(0, min(100, int(percentage)))
+        if value == 0 or result.size == 0:
+            return result
+        if not self._ready or source.shape != self._shape:
+            self.prepare(source, protected_mask)
+        radius = self._max_radius * (value / 100.0)
+        if radius <= 0 or not len(self._indices):
+            return result
+        indices = self._indices
+        xs, ys = indices % width, indices // width
+        active = ((xs >= x0) & (xs < x1) & (ys >= y0) & (ys < y1)
+                  & (np.abs(self._distances) < radius))
+        if np.any(active):
+            distances = self._distances[active]
+            position = np.clip((distances + radius) / (2.0 * radius), 0.0, 1.0)
+            alpha = position * position * (3.0 - 2.0 * position)
+            values = np.rint(alpha * 255.0).astype(np.uint8)
+            local_indices = (ys[active] - y0) * (x1 - x0) + (xs[active] - x0)
+            result.reshape(-1)[local_indices] = values
+        return result
 
     def apply(self, mask: np.ndarray, percentage: int,
               protected_mask=None) -> np.ndarray:
