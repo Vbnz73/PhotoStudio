@@ -3029,6 +3029,66 @@ class PhotoStudio(QMainWindow):
         # Qt's XKB keycodes use the evdev scan code plus 8 (X11/Wayland).
         return scan == xkb_scan if scan else False
 
+    def _layer_arrow_step(self, event):
+        """Направление и шаг перемещения активного слоя стрелками.
+
+        Аудит §8.2: стрелки не работали нигде, кроме прокрутки списков.
+        Возвращает ``(dx, dy)`` или None, если клавиша не стрелка либо
+        перемещать нечего (нет документа / защищённый слой / идёт жест).
+        """
+        if event.modifiers() & (Qt.KeyboardModifier.AltModifier
+                                | Qt.KeyboardModifier.MetaModifier):
+            return None
+        keys = {
+            Qt.Key.Key_Left: (-1, 0), Qt.Key.Key_Right: (1, 0),
+            Qt.Key.Key_Up: (0, -1), Qt.Key.Key_Down: (0, 1),
+        }
+        step = keys.get(event.key())
+        if step is None:
+            return None
+        controller = getattr(self, "processing_controller", None)
+        if controller is None or controller.document() is None:
+            return None
+        if getattr(self.photo_view, "composition_locked", False) is not True:
+            return None
+        layer_id = controller.active_layer()
+        if layer_id is None:
+            return None
+        try:
+            if is_protected(controller.document().get_layer(layer_id)):
+                return None
+        except (KeyError, ValueError):
+            return None
+        size = 1.0
+        if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            size = 10.0
+        elif event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            size = 0.1
+        return step[0] * size, step[1] * size
+
+    def _move_active_layer_by_arrows(self, dx, dy):
+        controller = self.processing_controller
+        layer_id = controller.active_layer()
+        if layer_id is None:
+            return
+        # Серия нажатий — один пункт истории; пауза закрывает жест.
+        if not getattr(self, "_arrow_gesture_open", False):
+            controller.begin_gesture("Перемещение слоя", coalesce_key="arrows")
+            self._arrow_gesture_open = True
+        controller.move_layer_by(dx, dy, layer_id=layer_id)
+        if getattr(self, "_arrow_gesture_timer", None) is None:
+            self._arrow_gesture_timer = QTimer(self)
+            self._arrow_gesture_timer.setSingleShot(True)
+            self._arrow_gesture_timer.setInterval(500)
+            self._arrow_gesture_timer.timeout.connect(self._finish_arrow_gesture)
+        self._arrow_gesture_timer.start()
+
+    def _finish_arrow_gesture(self):
+        if not getattr(self, "_arrow_gesture_open", False):
+            return
+        self._arrow_gesture_open = False
+        self.processing_controller.end_gesture()
+
     @classmethod
     def _brush_key_direction(cls, event):
         if event.modifiers() & (Qt.KeyboardModifier.ControlModifier
@@ -3095,12 +3155,13 @@ class PhotoStudio(QMainWindow):
         # Ctrl+Z/Ctrl+Shift+Z — единая история документа (не только кисть).
         history = (self._is_history_key(event)
                    and self.processing_controller.document() is not None)
+        arrow = self._layer_arrow_step(event) if not direction else None
         space = (event.key() == Qt.Key.Key_Space and not view.pixmap.isNull()
                  and not event.modifiers() & (Qt.KeyboardModifier.ControlModifier
                                                | Qt.KeyboardModifier.AltModifier
                                                | Qt.KeyboardModifier.MetaModifier)
                  and (watched is view or view.hasFocus() or view.underMouse()))
-        if not (direction or history or space):
+        if not (direction or history or space or arrow):
             return super().eventFilter(watched, event)
         event.accept()
         if event_type == QEvent.Type.ShortcutOverride:
@@ -3119,6 +3180,9 @@ class PhotoStudio(QMainWindow):
                        and brush_diameter(width, height, value, softness) == previous):
                     value += direction
             slider.setValue(value)
+        elif arrow is not None:
+            # Стрелки двигают активный слой: ±1 px, Shift — ±10, Ctrl — 0.1.
+            self._move_active_layer_by_arrows(*arrow)
         elif history:
             if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
                 self.redo_document_action()

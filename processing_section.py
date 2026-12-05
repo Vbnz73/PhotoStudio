@@ -47,6 +47,41 @@ from tool_dispatcher import ToolDispatcher
 from tool_registry import DEVELOP_PARAMS, ToolRegistry
 
 
+class WheelSpinBox(QDoubleSpinBox):
+    """Поле с шагом колёсиком только под курсором.
+
+    Стандартное поведение Qt: колёсико крутит поле, только если оно в фокусе,
+    поэтому над невыбранным полем прокрутка уходит холсту, а наведённое поле
+    приходится сначала выбирать. Здесь колесо обрабатывается только когда
+    курсор физически над этим полем, а без Ctrl событие передаётся дальше.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._hovered = False
+
+    def enterEvent(self, event):
+        self._hovered = True
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        super().leaveEvent(event)
+
+    def wheelEvent(self, event):
+        if not self._hovered:
+            event.ignore()
+            return
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            # Ctrl+колесо — мелкий шаг для точной подстройки.
+            steps = event.angleDelta().y() / 120.0
+            self.setValue(self.value() + steps * self.singleStep() / 10.0)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+
 class ProcessingSection(QWidget):
     """Панель обработки с единым управлением слоями и шестью разделами."""
 
@@ -129,6 +164,10 @@ class ProcessingSection(QWidget):
         for key, spin in self._geometry_controls.items():
             spin.setProperty("geometry_key", key)
             spin.valueChanged.connect(self._on_geometry_sender)
+            # Пока поле в фокусе, синхронизация его не трогает; после ухода
+            # фокуса показываем фактическое состояние документа — так
+            # отменённый/неприменённый ввод не остаётся на экране.
+            spin.editingFinished.connect(self._sync_from_controller)
         layers_layout.addLayout(geom_grid)
 
         self.layer_hint = QLabel("")
@@ -418,7 +457,7 @@ class ProcessingSection(QWidget):
 
     def _make_compact_double(self, grid, label, minimum, maximum, default, row, col, step=1.0):
         grid.addWidget(QLabel(label), row, col)
-        spin = QDoubleSpinBox()
+        spin = WheelSpinBox()
         spin.setDecimals(2)
         spin.setRange(minimum, maximum)
         spin.setSingleStep(step)
@@ -784,6 +823,11 @@ class ProcessingSection(QWidget):
             for key, spin in self._geometry_controls.items():
                 default = 1.0 if key == "scale" else 0.0
                 spin.setEnabled(has_layer)
+                # Не перебиваем число, которое пользователь сейчас набирает:
+                # иначе курсор и выделение в поле сбрасываются на каждом
+                # изменении состояния (аудит §8.1).
+                if spin.hasFocus():
+                    continue
                 spin.blockSignals(True)
                 spin.setValue(float(geometry.get(key, default)))
                 spin.blockSignals(False)

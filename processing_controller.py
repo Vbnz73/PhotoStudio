@@ -34,7 +34,13 @@ from document_history import (
     RecipeReplaceStep,
 )
 from layer_interaction import hit_test_layer
-from layer_recipe import RECIPE_KEY, default_recipe, neutral_geometry
+from layer_recipe import (
+    RECIPE_KEY,
+    SCALE_MAX,
+    SCALE_MIN,
+    default_recipe,
+    neutral_geometry,
+)
 from photo_document import CompositeRenderer, PhotoDocument, PhotoLayer
 from tool_compat import (
     BACKGROUND_ROLE,
@@ -733,7 +739,7 @@ class ProcessingController(QObject):
         if dy is not None:
             geometry["dy"] = float(dy)
         if scale is not None:
-            geometry["scale"] = max(0.05, float(scale))
+            geometry["scale"] = min(SCALE_MAX, max(SCALE_MIN, float(scale)))
         if rotation is not None:
             geometry["rotation"] = float(rotation)
 

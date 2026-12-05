@@ -32,6 +32,12 @@ RECIPE_KEY = "recipe"
 RECIPE_VERSION = 1
 
 
+# Единый диапазон масштаба слоя для рецепта, полей ввода и мыши: раньше
+# манипулятор клэмпил к 0.1, а контроллер — к 0.05, и значение «прыгало».
+SCALE_MIN = 0.05
+SCALE_MAX = 5.0
+
+
 def neutral_geometry() -> Dict[str, float]:
     return {"dx": 0.0, "dy": 0.0, "scale": 1.0, "rotation": 0.0}
 

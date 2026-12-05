@@ -14,7 +14,7 @@ from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPolygonF, QTransform
 
 import smart_guides
-from layer_recipe import RECIPE_KEY, neutral_geometry
+from layer_recipe import RECIPE_KEY, SCALE_MAX, SCALE_MIN, neutral_geometry
 from photo_document import CompositeRenderer, PhotoDocument, PhotoLayer
 
 PROTECTED_ROLES = {"outside-original-white-canvas", "protected-stamp-corner"}
@@ -645,7 +645,7 @@ class CanvasLayerManipulator(QObject):
                 self._drag_start_doc.y() - pivot_y,
             ))
             r1 = max(0.5, math.hypot(doc_pt.x() - pivot_x, doc_pt.y() - pivot_y))
-            new_scale = max(0.1, min(5.0, start_geom["scale"] * (r1 / r0)))
+            new_scale = max(SCALE_MIN, min(SCALE_MAX, start_geom["scale"] * (r1 / r0)))
             self.controller.set_geometry(
                 scale=new_scale,
                 layer_id=self._drag_layer_id,
@@ -796,7 +796,7 @@ class CanvasLayerManipulator(QObject):
             new_rot = ((geom["rotation"] + steps * 2.5 + 180.0) % 360.0) - 180.0
             self.controller.set_geometry(rotation=new_rot, layer_id=active_id)
         else:
-            new_scale = max(0.1, min(5.0, geom["scale"] * (1.06 ** steps)))
+            new_scale = max(SCALE_MIN, min(SCALE_MAX, geom["scale"] * (1.06 ** steps)))
             self.controller.set_geometry(scale=new_scale, layer_id=active_id)
         self.view.update()
         event.accept()
