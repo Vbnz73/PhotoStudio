@@ -39,6 +39,7 @@ from PySide6.QtGui import (
     QActionGroup,
 )
 from pathlib import Path
+import zipfile
 
 from PySide6.QtCore import (
     QFile, QSaveFile, QIODevice, QEvent,
@@ -48,6 +49,7 @@ from PySide6.QtCore import (
 )
 from thumbnail_provider import get_thumbnail
 from photo_grid import PhotoGrid, THUMBNAIL_SIZE
+import psphoto
 import recovery
 from markup_view import MarkupView
 from photo_document import CompositeRenderer, PhotoDocument, PhotoLayer
@@ -138,7 +140,9 @@ IMAGE_EXTENSIONS = (
     ".webp", ".tif", ".tiff"
 )
 
-PROJECT_FILTER = "Проект PhotoStudio (*.pstudio)"
+PROJECT_FILTER = ("Проект PhotoStudio (*.psphoto *.pstudio);;"
+                  "Самодостаточный проект (*.psphoto);;"
+                  "Старый проект JSON (*.pstudio)")
 EXPORT_PNG_FILTER = "PNG (*.png)"
 EXPORT_JPEG_FILTER = "JPEG (*.jpg *.jpeg)"
 
@@ -5200,15 +5204,26 @@ class PhotoStudio(QMainWindow):
             self, "Сохранить проект", suggested, PROJECT_FILTER)
         if not path:
             return
-        if not path.lower().endswith(".pstudio"):
-            path += ".pstudio"
+        lower = path.lower()
+        if not lower.endswith((".psphoto", ".pstudio")):
+            path += psphoto.EXTENSION
+            lower = path.lower()
         try:
-            recovery.save_project(
-                path, self.photo_document,
-                source_path=payload.get("source_path"),
-                active_layer=payload.get("active_layer"),
-                section=payload.get("section"),
-            )
+            if lower.endswith(psphoto.EXTENSION):
+                # Самодостаточный архив: фото, базы слоёв и маски внутри.
+                psphoto.save_psphoto(
+                    path, self.photo_document,
+                    source_path=payload.get("source_path"),
+                    active_layer=payload.get("active_layer"),
+                    section=payload.get("section"),
+                )
+            else:
+                recovery.save_project(
+                    path, self.photo_document,
+                    source_path=payload.get("source_path"),
+                    active_layer=payload.get("active_layer"),
+                    section=payload.get("section"),
+                )
         except (OSError, ValueError) as error:
             QMessageBox.critical(
                 self, "Не удалось сохранить проект",
@@ -5225,18 +5240,44 @@ class PhotoStudio(QMainWindow):
             self, "Открыть проект", "", PROJECT_FILTER)
         if not path:
             return
-        payload = recovery.open_project(path)
-        if payload is None:
-            QMessageBox.warning(
-                self, "Проект",
-                "Файл не является проектом PhotoStudio или повреждён.")
-            return
+        if path.lower().endswith(psphoto.EXTENSION):
+            try:
+                payload = psphoto.read_psphoto(path)
+            except (OSError, ValueError, zipfile.BadZipFile) as error:
+                QMessageBox.warning(
+                    self, "Проект",
+                    f"Не удалось открыть проект:\n{error}")
+                return
+        else:
+            payload = recovery.open_project(path)
+            if payload is None:
+                QMessageBox.warning(
+                    self, "Проект",
+                    "Файл не является проектом PhotoStudio или повреждён.")
+                return
         if self.photo_document is not None and self.photo_view.composition_locked:
             if not self._confirm_discard_processing(
                 "Открыть проект",
                 "Текущая обработка будет закрыта. Продолжить открытие проекта?",
             ):
                 return
+        # Архив .psphoto собирается в документ отдельным путём (ресурсы
+        # лежат отдельными файлами внутри ZIP), JSON-проект — общим.
+        if path.lower().endswith(psphoto.EXTENSION):
+            try:
+                document = psphoto.build_document(payload)
+            except (OSError, ValueError, KeyError, zipfile.BadZipFile) as error:
+                QMessageBox.warning(
+                    self, "Проект",
+                    f"Не удалось собрать проект:\n{error}")
+                return
+            manifest = payload["manifest"]
+            if self._open_restored_document(document, {
+                "active_layer": manifest.get("active_layer"),
+                "section": manifest.get("section"),
+            }):
+                self.statusBar().showMessage(f"Проект открыт: {path}", 4000)
+            return
         if self._load_document_from_payload(payload):
             self.statusBar().showMessage(f"Проект открыт: {path}", 4000)
 
@@ -5324,8 +5365,27 @@ class PhotoStudio(QMainWindow):
             )
             return False
 
+        return self._open_restored_document(
+            document,
+            {"active_layer": snapshot.active_layer, "section": snapshot.section},
+        )
+
+    def _open_restored_document(self, document, options) -> bool:
+        """Показать уже собранный документ и продолжить с того же места.
+
+        Общий путь для восстановления сессии и для проекта `.psphoto`:
+        документ приходит готовым (слои, маски, рецепты), здесь только
+        подключаются окно, контроллер и представление.
+        Возвращает True при успехе; при ошибке открытые данные не трогаются.
+        """
         self._recovery_restoring = True
         try:
+            canvas = document.original_image
+            if canvas.isNull():
+                raise ValueError("Повреждён кадр документа")
+            canvas = canvas.convertToFormat(QImage.Format.Format_RGBA8888)
+            source = document.source_path
+            rect = QRectF(document.composition_rect)
             pixmap = QPixmap.fromImage(canvas)
             self.current_photo_path = source
             self.current_pixmap = pixmap
@@ -5335,15 +5395,15 @@ class PhotoStudio(QMainWindow):
             self._export_size = None
             self._export_cache = None
             self.photo_view.set_photo(pixmap)
-            self.photo_view.crop_rect = QRectF(composition)
+            self.photo_view.crop_rect = rect
             self.photo_view.composition_locked = True
             self.photo_view.background_mask = None
             self._set_background_mask_edit(None)
             self.photo_document = document
             self.processing_controller.load_recovered_document(
                 document,
-                active_layer=snapshot.active_layer,
-                section=snapshot.section,
+                active_layer=options.get("active_layer"),
+                section=options.get("section"),
             )
             self.photo_view.update_photo_pixels(
                 QPixmap.fromImage(self.composite_renderer.render(document)))

@@ -211,12 +211,13 @@ class ProjectWindowTests(unittest.TestCase):
         self.app.processEvents()
 
     def test_project_extension_is_added(self):
+        # Без расширения проект сохраняется в новом самодостаточном формате.
         target = self.root / "без расширения"
         with patch.object(studio.QFileDialog, "getSaveFileName",
                           return_value=(str(target), "")):
             with redirect_stdout(io.StringIO()):
                 self.window.save_project()
-        self.assertTrue(Path(str(target) + ".pstudio").is_file())
+        self.assertTrue(Path(str(target) + ".psphoto").is_file())
 
     def test_saving_project_clears_recovery_snapshot(self):
         self._edit()
