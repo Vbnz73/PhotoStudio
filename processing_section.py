@@ -1,11 +1,11 @@
-"""Правая панель редактора: единая панель слоёв и пять разделов обработки.
+"""Правая панель редактора: единая панель слоёв и шесть разделов обработки.
 
 ProcessingSection отображает:
   1. Единую панель слоёв (одинаковый список слоёв документа во всех пяти
      разделах: Фотография, Фон, Одежда и другие пользовательские слои),
      переключатель видимости, непрозрачность и геометрию выбранного слоя
      (сдвиг X/Y, масштаб, поворот).
-  2. Пять вкладок разделов: Проявка, Фон, Ретушь, Пластика, Одежда.
+  2. Шесть вкладок разделов: Проявка, Фон, Ретушь, Пластика, Одежда, Резинка.
      Переключение раздела меняет доступные инструменты, но никогда не меняет
      выбранный слой, его геометрию, видимость или настройки обработки.
   3. Закреплённую панель действий предпросмотра обработки (До/После,
@@ -48,7 +48,7 @@ from tool_registry import DEVELOP_PARAMS, ToolRegistry
 
 
 class ProcessingSection(QWidget):
-    """Панель обработки с единым управлением слоями и пятью разделами."""
+    """Панель обработки с единым управлением слоями и шестью разделами."""
 
     preview_ready = Signal(QImage)
     clothing_changed = Signal()
@@ -139,13 +139,14 @@ class ProcessingSection(QWidget):
 
         root.addWidget(self.layers_group)
 
-        # ---- Вкладки пяти разделов ---------------------------------------
+        # ---- Вкладки шести разделов --------------------------------------
         self.tabs = QTabWidget()
         self.develop_page = self._build_develop_tab()
         self.background_page = self._build_background_tab()
         self.retouch_page = self._build_retouch_tab()
         self.warp_page = self._build_warp_tab()
         self.clothing_page = self._build_clothing_tab()
+        self.eraser_page = self._build_eraser_tab()
         root.addWidget(self.tabs, 1)
 
         # ---- Закреплённая панель действий предпросмотра ------------------
@@ -285,6 +286,79 @@ class ProcessingSection(QWidget):
         page = self._scroll(inner)
         self.tabs.addTab(page, "Пластика")
         return page
+
+    def _build_eraser_tab(self):
+        """Раздел «Резинка»: редактирование альфы выбранного слоя.
+
+        Резинка работает с обычной маской слоя: стирание уменьшает альфу,
+        восстановление возвращает её в пределах исходного содержимого.
+        Исходные пиксели не уничтожаются, поэтому мазок обратим общей
+        историей документа.
+        """
+        inner = QWidget()
+        layout = QVBoxLayout(inner)
+        layout.addWidget(QLabel("Резинка: стирание и восстановление альфы слоя", inner))
+        desc = QLabel(
+            "Работает на фоне, фотографии и одежде одинаково. Стирание не "
+            "удаляет исходные пиксели: их можно вернуть режимом "
+            "«Восстановить», но не выше исходной непрозрачности слоя."
+        )
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+
+        self.eraser_brush_button = QPushButton("Рисовать резинкой", inner)
+        self.eraser_brush_button.setCheckable(True)
+        self.eraser_brush_button.toggled.connect(self._on_eraser_brush_toggled)
+        layout.addWidget(self.eraser_brush_button)
+
+        # Режим: две явные кнопки вместо выпадающего списка — состояние
+        # видно сразу, а выбор не требует лишнего щелчка.
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(QLabel("Режим", inner))
+        self.eraser_erase_button = QPushButton("Стирать", inner)
+        self.eraser_erase_button.setCheckable(True)
+        self.eraser_erase_button.setChecked(True)
+        self.eraser_erase_button.clicked.connect(
+            lambda: self._set_eraser_mode("erase"))
+        self.eraser_restore_button = QPushButton("Восстановить", inner)
+        self.eraser_restore_button.setCheckable(True)
+        self.eraser_restore_button.clicked.connect(
+            lambda: self._set_eraser_mode("restore"))
+        mode_row.addWidget(self.eraser_erase_button)
+        mode_row.addWidget(self.eraser_restore_button)
+        mode_row.addStretch(1)
+        layout.addLayout(mode_row)
+
+        self.eraser_radius = self._make_spin(layout, "Размер кисти", 3, 300, 40)
+        self.eraser_softness = self._make_spin(layout, "Мягкость, %", 0, 100, 50)
+
+        self.eraser_alpha_label = QLabel("Альфа в точке: —", inner)
+        layout.addWidget(self.eraser_alpha_label)
+        self.eraser_hint = QLabel("", inner)
+        self.eraser_hint.setWordWrap(True)
+        self.eraser_hint.setStyleSheet("color: #c97a00;")
+        self.eraser_hint.hide()
+        layout.addWidget(self.eraser_hint)
+        layout.addStretch(1)
+        page = self._scroll(inner)
+        self.tabs.addTab(page, "Резинка")
+        return page
+
+    def _on_eraser_brush_toggled(self, checked: bool):
+        if self._updating:
+            return
+        self.controller.set_eraser_mode(self.eraser_mode())
+        self.controller.set_active_tool("eraser_brush" if checked else None)
+
+    def _set_eraser_mode(self, mode: str) -> None:
+        self.eraser_erase_button.setChecked(mode != "restore")
+        self.eraser_restore_button.setChecked(mode == "restore")
+        if self._updating:
+            return
+        self.controller.set_eraser_mode(mode)
+
+    def eraser_mode(self) -> str:
+        return "restore" if self.eraser_restore_button.isChecked() else "erase"
 
     def _build_clothing_tab(self):
         inner = QWidget()
@@ -644,6 +718,22 @@ class ProcessingSection(QWidget):
             self.layer_hint.setVisible(bool(reason) and document is not None)
 
             # Доступность элементов управления разделов по выбранному слою.
+            if hasattr(self, "eraser_brush_button"):
+                eraser_ok = self.registry.is_compatible("eraser", active_layer_obj)
+                self.eraser_brush_button.setEnabled(eraser_ok)
+                self.eraser_radius.setEnabled(eraser_ok)
+                self.eraser_softness.setEnabled(eraser_ok)
+                self.eraser_erase_button.setEnabled(eraser_ok)
+                self.eraser_restore_button.setEnabled(eraser_ok)
+                if not eraser_ok and document is not None:
+                    self.eraser_hint.setText(
+                        self.registry.incompatibility_reason(
+                            "eraser", active_layer_obj))
+                    self.eraser_hint.show()
+                else:
+                    self.eraser_hint.hide()
+                if not eraser_ok and self.eraser_brush_button.isChecked():
+                    self.eraser_brush_button.setChecked(False)
             develop_ok = self.registry.is_compatible("develop", active_layer_obj)
             for key, (slider, spin) in self._develop_controls.items():
                 slider.setEnabled(develop_ok)

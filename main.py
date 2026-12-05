@@ -65,7 +65,6 @@ from processing_controller import (
     layer_role,
 )
 from processing_section import ProcessingSection
-from history_panel import HistoryPanel
 from clothing_catalog import ClothingCatalog
 from photo_export import (
     MIN_DPI, MAX_DPI, calculate_export_size, estimate_print_size_mm,
@@ -4782,6 +4781,7 @@ class PhotoStudio(QMainWindow):
         # перенесённые во вкладку «Фон»; остальные разделы — проявка, ретушь,
         # пластика, одежда. Подтверждённые рецепты и геометрия принадлежат документу.
         self.processing_controller = ProcessingController()
+        self.processing_controller.setParent(self)
         self.clothing_catalog = ClothingCatalog()
         self.processing_section = ProcessingSection(
             self.processing_controller, catalog=self.clothing_catalog)
@@ -4811,6 +4811,10 @@ class PhotoStudio(QMainWindow):
 
         # Единая история документа: панель «История» доступна во всех
         # разделах и не имеет собственных стеков — только DocumentHistory.
+        # Панель истории импортируется здесь же: модуль не зависит от
+        # главного окна и не создаёт цикла импортов при старте.
+        from history_panel import HistoryPanel
+
         self.history_panel = HistoryPanel(self.processing_controller)
         self.history_dock = QDockWidget("История", self)
         self.history_dock.setObjectName("history_dock")
@@ -5012,6 +5016,17 @@ class PhotoStudio(QMainWindow):
             return
         self._apply_history_mask_entry(gray.copy(), reset_history=False)
 
+    def _refresh_history_panel(self):
+        """Безопасно обновить панель истории (она может быть уже удалена)."""
+        panel = getattr(self, "history_panel", None)
+        if panel is None:
+            return
+        try:
+            panel.refresh()
+        except RuntimeError:
+            # C++ объект панели уже удалён — обновлять нечего.
+            pass
+
     def undo_document_action(self):
         """Ctrl+Z: отменить последнее действие во всей истории документа."""
         if self._editing_text_widget() is not None:
@@ -5025,7 +5040,7 @@ class PhotoStudio(QMainWindow):
         else:
             self.processing_controller.undo()
             self._sync_editor_after_history()
-        self.history_panel.refresh()
+        self._refresh_history_panel()
 
     def redo_document_action(self):
         """Ctrl+Shift+Z: повторить отменённое действие истории документа."""
@@ -5038,7 +5053,7 @@ class PhotoStudio(QMainWindow):
         else:
             self.processing_controller.redo()
             self._sync_editor_after_history()
-        self.history_panel.refresh()
+        self._refresh_history_panel()
 
     def on_mode_combo_changed(self, text):
         if text == "Разметка":
@@ -7058,7 +7073,14 @@ class PhotoStudio(QMainWindow):
         """Роутер от манипулятора холста: штрих активной кисти обработки."""
         if not self._processing_stroke_active():
             return False
-        return self._handle_processing_stroke(event, phase)
+        try:
+            return self._handle_processing_stroke(event, phase)
+        finally:
+            if phase == "end":
+                controller = getattr(self, "processing_controller", None)
+                if controller is not None and controller.active_section() == "eraser":
+                    controller.end_gesture()
+                    self._refresh_alpha_overlay()
 
     def _processing_stroke_active(self):
         controller = getattr(self, "processing_controller", None)
@@ -7072,13 +7094,47 @@ class PhotoStudio(QMainWindow):
         if not (
             (sec_id == "warp" and tool_id == "warp_brush")
             or (sec_id == "retouch" and tool_id == "smooth_brush")
+            or (sec_id == "eraser" and tool_id == "eraser_brush")
         ):
             return False
         layer_id = controller.active_layer()
         if layer_id is None:
             return False
-        layer = controller.document().get_layer(layer_id)
+        try:
+            layer = controller.document().get_layer(layer_id)
+        except (KeyError, ValueError):
+            return False
+        if sec_id == "eraser":
+            # Резинка применима к любому пользовательскому слою (включая фон).
+            return controller.can_erase(layer_id)
         return not is_protected(layer) and layer_role(layer) != BACKGROUND_ROLE
+
+    def _refresh_alpha_overlay(self):
+        """Показать стёртые области прямо на холсте (не в экспорте).
+
+        Оверлей — сервисный элемент: он рисуется поверх изображения, но не
+        входит ни в композицию, ни в экспорт. Ctrl+H скрывает его вместе с
+        остальными служебными элементами.
+        """
+        view = getattr(self, "photo_view", None)
+        controller = getattr(self, "processing_controller", None)
+        if view is None or controller is None:
+            return
+        document = controller.document()
+        layer_id = controller.active_layer()
+        if document is None or layer_id is None:
+            view.alpha_overlay = None
+            view.update()
+            return
+        try:
+            layer = document.get_layer(layer_id)
+        except (KeyError, ValueError):
+            view.alpha_overlay = None
+            view.update()
+            return
+        mask = layer.mask.convertToFormat(QImage.Format.Format_Grayscale8)
+        view.alpha_overlay = mask
+        view.update()
 
     def _processing_source_point(self, position):
         """Переводит точку вида в координаты изображения документа."""
@@ -7101,8 +7157,24 @@ class PhotoStudio(QMainWindow):
         controller = self.processing_controller
         if phase == "start":
             self._processing_last_point = point
+            if controller.active_section() == "eraser":
+                # Один жест резинки = один пункт истории.
+                controller.begin_gesture("Резинка")
             return True
         last = getattr(self, "_processing_last_point", point)
+        if controller.active_section() == "eraser":
+            # Один жест мыши = один пункт истории: дельты всех сегментов
+            # мазка объединяются в одну запись через открытый жест.
+            radius = section.eraser_radius.value()
+            softness = section.eraser_softness.value()
+            controller.erase_stroke(
+                last[0], last[1], point[0], point[1], radius, softness / 100.0
+            )
+            alpha = controller.layer_alpha_at(None, int(point[0]), int(point[1]))
+            if alpha is not None and hasattr(section, "eraser_alpha_label"):
+                section.eraser_alpha_label.setText(f"Альфа в точке: {alpha}")
+            self._processing_last_point = point
+            return True
         if controller.active_section() == "warp":
             radius = section.warp_radius.value()
             strength = section.warp_strength.value()

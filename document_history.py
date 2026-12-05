@@ -26,6 +26,7 @@
 """
 
 from copy import deepcopy
+import weakref
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -233,16 +234,44 @@ class DocumentHistory:
 
     # ---- подписка -------------------------------------------------------
     def add_listener(self, callback) -> None:
+        """Подписаться на изменения истории.
+
+        Принимается и обычная функция, и ``weakref.WeakMethod`` — слабые
+        ссылки предпочтительны для виджетов: удалённый виджет не должен
+        оставаться в списке подписчиков.
+        """
         if callback not in self._listeners:
             self._listeners.append(callback)
 
     def remove_listener(self, callback) -> None:
         if callback in self._listeners:
             self._listeners.remove(callback)
+        # Снять и по «живой» функции, если подписка хранилась слабо.
+        for stored in list(self._listeners):
+            target = stored() if isinstance(stored, weakref.WeakMethod) else stored
+            if target is not None and target == callback:
+                self._listeners.remove(stored)
 
     def _notify(self) -> None:
-        for callback in list(self._listeners):
-            callback(self)
+        alive = []
+        for stored in list(self._listeners):
+            if isinstance(stored, weakref.WeakMethod):
+                callback = stored()
+                if callback is None:
+                    continue
+                alive.append(stored)
+            else:
+                callback = stored
+                alive.append(stored)
+            try:
+                callback(self)
+            except RuntimeError:
+                # Виджет уже удалён в C++: подписку пора снять.
+                try:
+                    alive.remove(stored)
+                except ValueError:
+                    pass
+        self._listeners = alive
 
     # ---- состояние ------------------------------------------------------
     def entries(self) -> List[HistoryEntry]:

@@ -21,6 +21,7 @@ metadata слоёв документа (базовое изображение н
 from copy import deepcopy
 from typing import Dict, List, Optional
 
+import numpy as np
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QImage
 
@@ -63,6 +64,18 @@ def is_protected(layer) -> bool:
     return _is_protected(layer)
 
 
+def _mask_array(mask) -> np.ndarray:
+    """Прочитать grayscale-маску QImage как массив (копию) NumPy."""
+    import numpy as np
+
+    gray = mask.convertToFormat(mask.Format.Format_Grayscale8)
+    height, width = gray.height(), gray.width()
+    buffer = np.frombuffer(gray.bits(), dtype=np.uint8,
+                           count=gray.sizeInBytes())
+    rows = buffer.reshape(gray.height(), gray.bytesPerLine())
+    return rows[:, :width].copy()
+
+
 class ProcessingController(QObject):
     """Управляет единым выбором слоя, его геометрией и сессиями обработки."""
 
@@ -83,6 +96,7 @@ class ProcessingController(QObject):
         self._active_tool: Optional[str] = None
         self._before_after: bool = False
         # Единая история документа: одна на документ, общая для всех разделов.
+        self._eraser_mode = "erase"
         self._history = DocumentHistory(self)
         self._history.add_listener(self._on_history_changed)
         self._gesture_depth = 0
@@ -163,6 +177,75 @@ class ProcessingController(QObject):
         if before == after:
             return
         self._history.apply(label, [RecipeReplaceStep(layer_id, before, after)])
+
+    # ---- резинка: альфа слоя через обычную маску и общую историю -------
+    def set_eraser_mode(self, mode: str) -> None:
+        self._eraser_mode = "restore" if mode == "restore" else "erase"
+        self.state_changed.emit()
+
+    def eraser_mode(self) -> str:
+        return getattr(self, "_eraser_mode", "erase")
+
+    def can_erase(self, layer_id: Optional[str] = None) -> bool:
+        return self.can_edit(layer_id, SECTION_ERASER)
+
+    def erase_stroke(self, x0: float, y0: float, x1: float, y1: float,
+                     radius: float, softness: float,
+                     layer_id: Optional[str] = None) -> bool:
+        """Один мазок резинки = одна дельта маски в общей истории.
+
+        Альфа слоя — это его маска; исходное изображение слоя не меняется,
+        поэтому стирание обратимо, а восстановление не поднимает альфу
+        выше исходной (пикселей, которых в слое нет, оно не рисует).
+        """
+        from eraser_engine import EraserStroke, apply_stroke, default_ceiling
+        from document_history import MaskRegionStep
+
+        target = layer_id or self._active_layer
+        if self._document is None or target is None:
+            return False
+        try:
+            layer = self._document.get_layer(target)
+        except (KeyError, ValueError):
+            return False
+        if not is_tool_compatible(SECTION_ERASER, layer):
+            return False
+        mask = layer.mask
+        mask_array = _mask_array(mask)
+        ceiling = default_ceiling(self._document, target)
+        stroke = EraserStroke(target, x0, y0, x1, y1, radius, softness,
+                              self.eraser_mode())
+        result = apply_stroke(mask_array, stroke, ceiling)
+        if result is None:
+            return False
+        label = "Резинка (восстановление)" if stroke.mode == "restore" else "Резинка"
+        step = MaskRegionStep(target, result.rect, result.before, result.after)
+        entry = self._history.apply(label, [step])
+        if entry is not None:
+            entry.is_brush = True
+        self._preview_doc_key = None
+        self._rebuild_preview()
+        self._emit_preview()
+        self.state_changed.emit()
+        return entry is not None
+
+    def layer_alpha_at(self, layer_id: Optional[str],
+                       doc_x: int, doc_y: int) -> Optional[int]:
+        """Альфа слоя в точке документа (для подсказок интерфейса)."""
+        target = layer_id or self._active_layer
+        if self._document is None or target is None:
+            return None
+        try:
+            layer = self._document.get_layer(target)
+        except (KeyError, ValueError):
+            return None
+        mask = _mask_array(layer.mask)
+        height, width = mask.shape
+        x = int(round(doc_x))
+        y = int(round(doc_y))
+        if 0 <= x < width and 0 <= y < height:
+            return int(mask[y, x])
+        return None
 
     # ---- протокол хоста истории (DocumentHistory -> controller) ---------
     def read_recipe(self, layer_id: str) -> Dict:

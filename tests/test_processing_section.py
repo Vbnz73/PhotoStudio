@@ -82,9 +82,12 @@ class ProcessingSectionTests(unittest.TestCase):
         QApplication.processEvents()
         self.tmp.cleanup()
 
-    def test_five_sections(self):
+    def test_six_sections(self):
         names = [self.section.tabs.tabText(i) for i in range(self.section.tabs.count())]
-        self.assertEqual(names, ["Проявка", "Фон", "Ретушь", "Пластика", "Одежда"])
+        self.assertEqual(
+            names,
+            ["Проявка", "Фон", "Ретушь", "Пластика", "Одежда", "Резинка"],
+        )
 
     def test_develop_slider_drives_controller(self):
         slider, spin = self.section._develop_controls["exposure"]

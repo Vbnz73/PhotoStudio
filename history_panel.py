@@ -12,6 +12,8 @@
 Модуль зависит только от QtWidgets; проверяется headless (offscreen).
 """
 
+import weakref
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -68,17 +70,59 @@ class HistoryPanel(QWidget):
         layout.addWidget(self.summary)
 
         history = self.controller.history()
-        history.add_listener(self._history_listener)
+        # Слабая ссылка: панель не удерживается историей документа и не
+        # обращается к удалённым C++ объектам после закрытия окна.
+        self._listener_ref = weakref.WeakMethod(self._history_listener)
+        history.add_listener(self._listener_ref)
         self.controller.state_changed.connect(self.refresh)
         self.refresh()
 
     # ---- синхронизация ---------------------------------------------------
+    def _alive(self) -> bool:
+        """Панель ещё существует как C++ объект?
+
+        Слушатель истории — обычный Python-callback, поэтому Qt не снимает
+        его автоматически при удалении виджета. Без этой проверки смена
+        состояния документа после удаления панели обращается к мёртвому
+        QListWidget и роняет процесс.
+        """
+        try:
+            shiboken_module = __import__("shiboken6")
+        except ImportError:  # pragma: no cover - окружение без shiboken
+            return True
+        try:
+            return bool(shiboken_module.isValid(self))
+        except Exception:  # pragma: no cover
+            return False
+
     def _history_listener(self, _history=None):
+        if not self._alive():
+            self._detach()
+            return
         self.refresh()
+
+    def _detach(self) -> None:
+        """Снять подписку на историю.
+
+        Подписка — слабая ссылка, поэтому даже забытая панель не мешает
+        сборке мусора и не удерживает историю документа живой.
+        """
+        try:
+            self.controller.history().remove_listener(self._listener_ref)
+        except Exception:
+            pass
+
+    def detach(self) -> None:
+        """Публичный отвод подписки (вызывается при закрытии панели)."""
+        self._detach()
+
+    def closeEvent(self, event):
+        self._detach()
+        super().closeEvent(event)
 
     def refresh(self):
         """Перестроить список по текущему состоянию истории."""
-        if self._updating:
+        if self._updating or not self._alive():
             return
         self._updating = True
         try:

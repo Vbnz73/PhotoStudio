@@ -110,6 +110,10 @@ class MarkupView(QWidget):
         self.head_top = None
         self.chin = None
         self.show_markup_points = True
+        # Служебный оверлей стёртых областей (альфа выбранного слоя).
+        # Никогда не попадает в экспорт; Ctrl+H скрывает его вместе с
+        # остальными служебными элементами.
+        self.alpha_overlay = None
         self.face_rect = None
         self.dragging = False
         self.drag_offset = QPointF()
@@ -283,6 +287,10 @@ class MarkupView(QWidget):
         self.composition_locked = False
         self.active_tool = "move"
         self.show_markup_points = True
+        # Служебный оверлей стёртых областей (альфа выбранного слоя).
+        # Никогда не попадает в экспорт; Ctrl+H скрывает его вместе с
+        # остальными служебными элементами.
+        self.alpha_overlay = None
         self.markup_enabled = False
         self.dragging = False
         self.drag_offset = QPointF()
@@ -832,6 +840,42 @@ class MarkupView(QWidget):
         painter.drawPath(corner_path)
         painter.restore()
 
+    def _paint_alpha_overlay(self, painter, target):
+        """Показать полупрозрачные/стёртые области оранжевой штриховкой.
+
+        Оверлей читает только альфу выбранного слоя: полностью непрозрачные
+        пиксели не закрашиваются, частично стёртые подсвечиваются, полностью
+        стёртые — плотнее. Это подсказка, а не содержимое документа.
+        """
+        mask = self.alpha_overlay
+        if mask is None or mask.isNull() or target.isEmpty():
+            return
+        gray = mask
+        if gray.format() != QImage.Format.Format_Grayscale8:
+            gray = gray.convertToFormat(QImage.Format.Format_Grayscale8)
+        sw, sh = gray.width(), gray.height()
+        if sw <= 0 or sh <= 0:
+            return
+        stride = gray.bytesPerLine()
+        buffer = np.frombuffer(gray.bits(), dtype=np.uint8, count=gray.sizeInBytes())
+        rows = buffer.reshape(sh, stride)[:, :sw]
+        if not (rows < 250).any():
+            return
+        # Маска: 255 — непрозрачно, 0 — стёрто. Подсветка = инверсия альфы.
+        highlight = (255 - rows).astype(np.uint8)
+        rgba = np.zeros((sh, sw, 4), np.uint8)
+        rgba[:, :, 0] = 255
+        rgba[:, :, 1] = 140
+        rgba[:, :, 2] = 0
+        rgba[:, :, 3] = (highlight.astype(np.uint16) * 90 // 255).astype(np.uint8)
+        overlay = QImage(rgba.data, sw, sh, rgba.strides[0],
+                         QImage.Format.Format_RGBA8888).copy()
+        painter.save()
+        painter.setClipRect(target)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.drawImage(target, overlay)
+        painter.restore()
+
     def paintEvent(self, event):
         trace = self._next_photo_paint_trace
         self._next_photo_paint_trace = None
@@ -893,6 +937,10 @@ class MarkupView(QWidget):
             painter.restore()
         else:
             self._edge_outline_requested = None
+
+        if (self.composition_locked and self.alpha_overlay is not None
+                and self.show_markup_points):
+            self._paint_alpha_overlay(painter, target)
 
         if self.composition_locked and self.layer_overlay_provider is not None:
             self.layer_overlay_provider(painter)
