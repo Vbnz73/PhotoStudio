@@ -53,26 +53,80 @@ jobs:
           }
           .\.venv\Scripts\python.exe -c "import cv2, numpy, PySide6.QtWidgets, PySide6.QtPrintSupport, PySide6.QtSvg, ai_edge_litert.interpreter; print('Deps OK:', cv2.__version__, numpy.__version__)"
 
-      - name: Run build helper and prototype tests
+      - name: Run build helper and regression tests
         if: ${{ github.event_name == 'push' || inputs.run_unit_tests }}
         run: |
-          .\.venv\Scripts\python.exe -m unittest tests/test_build_tools.py -v
-          .\.venv\Scripts\python.exe run_prototype_tests.py
+          $out = @(& .\.venv\Scripts\python.exe -m unittest `
+            tests/test_build_tools.py `
+            tests/test_engine_locality.py `
+            tests/test_layer_mouse_interaction.py `
+            tests/test_recovery.py `
+            tests/test_project_file.py `
+            tests/test_psphoto.py -v 2>&1 | ForEach-Object { "$_" })
+          $rc = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($rc -ne 0) {
+            $errLines = @($out | Select-String -Pattern "^(ERROR:|FAIL:|Traceback|Ran )" | ForEach-Object { $_.Line })
+            $tail = if ($errLines.Count -gt 0) { ($errLines | Select-Object -First 15) -join " | " } else { ($out | Select-Object -Last 20) -join " | " }
+            $tail = $tail -replace "`r|`n", " "
+            Write-Host "::error title=Targeted Tests Failed::$tail"
+            exit $rc
+          }
+
+      - name: Run full prototype test suite
+        if: ${{ github.event_name == 'push' || inputs.run_unit_tests }}
+        run: |
+          $out = @(& .\.venv\Scripts\python.exe run_prototype_tests.py 2>&1 | ForEach-Object { "$_" })
+          $rc = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($rc -ne 0) {
+            $errLines = @($out | Select-String -Pattern "^(ERROR:|FAIL:|Traceback|Ran )" | ForEach-Object { $_.Line })
+            $summary = if ($errLines.Count -gt 0) { ($errLines | Select-Object -First 20) -join " | " } else { ($out | Select-Object -Last 20) -join " | " }
+            $summary = $summary -replace "`r|`n", " "
+            Write-Host "::error title=Prototype Suite Failed::$summary"
+            exit $rc
+          }
+          $ranLine = ($out | Select-String -Pattern "^Ran \d+ tests" | Select-Object -Last 1).Line
+          $statusLine = ($out | Select-Object -Last 1)
+          Write-Host "::notice title=Prototype Suite::$ranLine ($statusLine)"
 
       - name: Build Windows onedir bundle via PhotoStudio_slim.spec
         run: |
-          .\.venv\Scripts\pyinstaller.exe --noconfirm --clean PhotoStudio_slim.spec
+          $out = @(& .\.venv\Scripts\pyinstaller.exe --noconfirm --clean PhotoStudio_slim.spec 2>&1 | ForEach-Object { "$_" })
+          $rc = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($rc -ne 0) {
+            $tail = (($out | Select-Object -Last 20) -join " | ") -replace "`r|`n", " "
+            Write-Host "::error title=PyInstaller Failed::$tail"
+            exit $rc
+          }
 
       - name: Verify onedir bundle structure, DLLs, plugins, and resources
         run: |
-          .\.venv\Scripts\python.exe build_tools/verify_onedir_build.py dist/PhotoStudio
+          $out = @(& .\.venv\Scripts\python.exe build_tools/verify_onedir_build.py dist/PhotoStudio 2>&1 | ForEach-Object { "$_" })
+          $rc = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($rc -ne 0) {
+            $tail = (($out | Select-Object -Last 20) -join " | ") -replace "`r|`n", " "
+            Write-Host "::error title=Bundle Verification Failed::$tail"
+            exit $rc
+          }
 
       - name: Create portable ZIP and SHA-256 checksum
         run: |
-          .\.venv\Scripts\python.exe build_tools/package_portable_zip.py `
+          $out = @(& .\.venv\Scripts\python.exe build_tools/package_portable_zip.py `
             dist/PhotoStudio `
-            dist/PhotoStudio-windows-x64-portable.zip
-          Get-Content dist/PhotoStudio-windows-x64-portable.zip.sha256
+            dist/PhotoStudio-windows-x64-portable.zip 2>&1 | ForEach-Object { "$_" })
+          $rc = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($rc -ne 0) {
+            $tail = (($out | Select-Object -Last 15) -join " | ") -replace "`r|`n", " "
+            Write-Host "::error title=ZIP Packaging Failed::$tail"
+            exit $rc
+          }
+          $shaLine = (Get-Content dist/PhotoStudio-windows-x64-portable.zip.sha256 -Raw).Trim()
+          $zipSize = (Get-Item dist/PhotoStudio-windows-x64-portable.zip).Length
+          Write-Host "::notice title=Portable ZIP Ready::size=$zipSize bytes; $shaLine"
 
       - name: Verify unpacked ZIP portability and EXE startup in isolated environment
         run: |
@@ -84,14 +138,22 @@ jobs:
           $portableDir = Join-Path $extractRoot "PhotoStudio"
 
           # 1. Verify completeness + isolated --smoke-test from unpacked ZIP
-          .\.venv\Scripts\python.exe build_tools/verify_onedir_build.py $portableDir --run-smoke --in-place
+          $smokeOut = @(& .\.venv\Scripts\python.exe build_tools/verify_onedir_build.py $portableDir --run-smoke --in-place 2>&1 | ForEach-Object { "$_" })
+          $smokeRc = $LASTEXITCODE
+          $smokeOut | ForEach-Object { Write-Host $_ }
+          if ($smokeRc -ne 0) {
+            $tail = (($smokeOut | Select-Object -Last 20) -join " | ") -replace "`r|`n", " "
+            Write-Host "::error title=Isolated Smoke Launch Failed::$tail"
+            exit $smokeRc
+          }
 
           # 2. Verify SHA-256 matches recorded checksum
           $actualHash = (Get-FileHash "dist\PhotoStudio-windows-x64-portable.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
           $recordedLine = (Get-Content "dist\PhotoStudio-windows-x64-portable.zip.sha256" -Raw).Trim()
           $recordedHash = ($recordedLine -split "\s+")[0].ToLowerInvariant()
           if ($actualHash -ne $recordedHash) {
-            throw "SHA-256 mismatch: $actualHash != $recordedHash"
+            Write-Host "::error title=SHA-256 Mismatch::$actualHash != $recordedHash"
+            exit 1
           }
 
           # 3. Verify normal GUI EXE launch without Python on PATH
@@ -110,9 +172,10 @@ jobs:
             Start-Sleep -Seconds 5
             $proc.Refresh()
             if ($proc.HasExited) {
-              throw "PhotoStudio.exe exited prematurely with code $($proc.ExitCode)"
+              Write-Host "::error title=GUI Launch Exited Early::PhotoStudio.exe exited prematurely with code $($proc.ExitCode)"
+              exit 1
             }
-            Write-Host "PhotoStudio.exe running cleanly (PID=$($proc.Id), MainWindowHandle=$($proc.MainWindowHandle))"
+            Write-Host "::notice title=Isolated GUI Launch OK::PID=$($proc.Id) MainWindowHandle=$($proc.MainWindowHandle)"
             if (-not $proc.CloseMainWindow()) {
               Stop-Process -Id $proc.Id -Force
             } else {
