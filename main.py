@@ -6367,6 +6367,8 @@ class PhotoStudio(QMainWindow):
             self.background_mask_edit is not None
             and self.background_source_pixmap is not None
         ):
+            if hasattr(self, "background_border_preview_timer"):
+                self.background_border_preview_timer.stop()
             result_pixmap = self.create_background_replacement_pixmap()
 
             if result_pixmap is not None:
@@ -7134,6 +7136,8 @@ class PhotoStudio(QMainWindow):
 
     def _refresh_background_border_preview(self):
         """Render the latest slider value once after rapid changes settle."""
+        if hasattr(self, "background_border_preview_timer"):
+            self.background_border_preview_timer.stop()
         self.finish_background_brush()
         if self._defer_until_brush_finished("background-border", self._refresh_background_border_preview):
             return
