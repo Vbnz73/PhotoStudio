@@ -305,6 +305,25 @@ class DocumentHistory:
         self._index = 0
         self._notify()
 
+    def export_state(self) -> tuple[list[HistoryEntry], int]:
+        """Снять снимок записей и позиции истории без изменения слушателей."""
+        self.commit()
+        return list(self._entries), int(self._index)
+
+    def restore_state(
+        self,
+        entries: list[HistoryEntry],
+        index: int,
+        *,
+        notify: bool = True,
+    ) -> None:
+        """Восстановить записи и позицию истории с сохранением слушателей."""
+        self._open = None
+        self._entries = list(entries)
+        self._index = max(0, min(int(index), len(self._entries)))
+        if notify:
+            self._notify()
+
     # ---- запись ---------------------------------------------------------
     def begin(self, label: str, coalesce_key: Optional[str] = None) -> HistoryEntry:
         """Открыть запись жеста; последующие ``record`` попадут в неё."""

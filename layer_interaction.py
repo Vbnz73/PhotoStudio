@@ -284,13 +284,17 @@ class CanvasLayerManipulator(QObject):
 
     # ---- вспомогательные проверки ----------------------------------------
     def _is_processing_canvas_ready(self) -> bool:
-        return (
-            self.view is not None
-            and self.controller is not None
-            and self.controller.document() is not None
-            and bool(getattr(self.view, "composition_locked", False))
-            and not self.view.pixmap.isNull()
-        )
+        if (
+            self.view is None
+            or self.controller is None
+            or self.controller.document() is None
+            or self.view.pixmap.isNull()
+        ):
+            return False
+        checker = getattr(self.view, "is_processing_active", None)
+        if callable(checker):
+            return bool(checker())
+        return bool(getattr(self.view, "composition_locked", False))
 
     def _is_brush_active(self) -> bool:
         if getattr(self.view, "background_brush_enabled", False):

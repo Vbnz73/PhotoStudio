@@ -189,6 +189,7 @@ class InterfaceAppearanceTests(unittest.TestCase):
     def test_reselecting_current_mode_does_not_reinitialize_print_or_processing(self):
         w = self.window
         self.fixture.lock_synthetic_photo()
+        w.mode_actions["processing"].trigger()
         with patch.object(w, "change_mode", wraps=w.change_mode) as change:
             w.mode_actions["processing"].trigger()
             change.assert_not_called()
@@ -207,17 +208,32 @@ class InterfaceAppearanceTests(unittest.TestCase):
             change.assert_not_called()
         self.assertFalse(w.processing_dock.isHidden())
 
-    def test_locked_composition_rejects_markup_without_incorrect_active_button(self):
+    def test_locked_composition_returns_to_markup_and_keeps_button_sync_on_cancel(self):
         w = self.window
         self.fixture.lock_synthetic_photo()
+        # Без правок поверх кадрированной копии переход в разметку открывает её сразу.
         w.mode_actions["markup"].trigger()
-        self.assertTrue(w.photo_view.composition_locked)
-        self.assertEqual(w.mode_combo.currentText(), "Обработка")
-        self.assertTrue(w.mode_actions["processing"].isChecked())
-        self.assertFalse(w.mode_actions["markup"].isChecked())
-        w.mode_combo.setCurrentText("Разметка")
-        self.assertEqual(w.mode_combo.currentText(), "Обработка")
-        self.assertTrue(w.mode_actions["processing"].isChecked())
+        self.assertFalse(w.photo_view.composition_locked)
+        self.assertTrue(w.photo_view.markup_enabled)
+        self.assertEqual(w.mode_combo.currentText(), "Разметка")
+        self.assertTrue(w.mode_actions["markup"].isChecked())
+
+        # При несохранённых правках поверх зафиксированной копии и отмене диалога
+        # активная кнопка и список режимов остаются на «Обработке».
+        w.lock_composition()
+        w.processing_controller.begin_gesture("Сдвиг")
+        w.processing_controller.set_geometry(dx=4, dy=0)
+        w.processing_controller.end_gesture()
+        w.mode_actions["processing"].trigger()
+        with patch.object(w, "_confirm_discard_processing", return_value=False):
+            w.mode_actions["markup"].trigger()
+            self.assertTrue(w.photo_view.composition_locked)
+            self.assertEqual(w.mode_combo.currentText(), "Обработка")
+            self.assertTrue(w.mode_actions["processing"].isChecked())
+            self.assertFalse(w.mode_actions["markup"].isChecked())
+            w.mode_combo.setCurrentText("Разметка")
+            self.assertEqual(w.mode_combo.currentText(), "Обработка")
+            self.assertTrue(w.mode_actions["processing"].isChecked())
 
     def test_keyboard_open_and_help_actions_match_the_help_contents(self):
         w = self.window
@@ -674,6 +690,7 @@ class InterfaceAppearanceTests(unittest.TestCase):
     def test_reselecting_processing_cancels_a_deferred_print_request(self):
         w = self.window
         self.prepare_background()
+        w.mode_actions["processing"].trigger()
         real = fixtures.studio.brush_footprint
 
         def slow(*args, **kwargs):

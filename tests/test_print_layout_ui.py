@@ -652,7 +652,7 @@ class PrintLayoutUiTests(unittest.TestCase):
         self.assertFalse(self.window.format_dock.isHidden())
         self.assertIsNone(self.window._print_document)
 
-    def test_new_photo_invalidates_print_snapshot_and_returns_to_markup(self):
+    def test_new_photo_invalidates_print_snapshot_and_opens_processing(self):
         self.lock_three_by_four()
         self.window.change_mode("print")
         other = self.folder / "new.png"
@@ -660,7 +660,7 @@ class PrintLayoutUiTests(unittest.TestCase):
         image.fill(QColor("blue"))
         self.assertTrue(image.save(str(other)))
         self.window.load_photo(str(other))
-        self.assertEqual(self.window.mode_combo.currentText(), "Разметка")
+        self.assertEqual(self.window.mode_combo.currentText(), "Обработка")
         self.assertIs(self.window.view_stack.currentWidget(), self.window.photo_view)
         self.assertIsNone(self.window._print_document)
         self.assertIsNone(self.window._print_image)

@@ -455,7 +455,9 @@ class InteractivePrintUiTests(unittest.TestCase):
         disguised.write_bytes(self.source_bytes)
         self.window.load_photo(str(disguised))
         self.window.change_mode("print")
-        self.assertIsNone(self.window.photo_document)
+        self.assertIsNotNone(self.window.photo_document)
+        self.assertIsNone(self.window.composition_document)
+        self.assertFalse(self.window.photo_view.composition_locked)
         with patch.object(studio.QFileDialog, "getSaveFileName", return_value=(str(disguised), "")), \
              patch.object(studio.QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
              patch.object(studio.QMessageBox, "warning") as warning:

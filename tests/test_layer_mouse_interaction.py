@@ -817,13 +817,15 @@ class UnifiedPanelHandlesAndFullWindowWorkflowTests(unittest.TestCase):
             window.show()
             app.processEvents()
 
-            # 1. Загружаем портрет и фиксируем композицию на весь холст 240x300.
+            # 1. Загружаем портрет (сразу открывается «Обработка») и фиксируем композицию на весь холст 240x300.
             window.load_photo(photo_path)
+            self.assertTrue(window.mode_actions["processing"].isChecked())
             window.photo_view.crop_rect = QRectF(0, 0, 240, 300)
             window.lock_composition()
             app.processEvents()
             self.assertIsNotNone(window.photo_document)
-            self.assertTrue(window.mode_actions["processing"].isChecked())
+            self.assertTrue(window.photo_view.composition_locked)
+            self.assertTrue(window.mode_actions["markup"].isChecked())
 
             # 2. Сценарий ДО удаления фона: добавляем PNG-одежду.
             suit_item = window.clothing_catalog.add_png(suit_path, name="Деловой пиджак")

@@ -2856,6 +2856,22 @@ class _ProcessingScrollArea(QScrollArea):
         super().ensureWidgetVisible(childWidget, xmargin, ymargin)
 
 
+class _ProjectDocumentView:
+    """Немутирующая обёртка PhotoDocument с актуальными метаданными разметки.
+
+    Позволяет сохранять проект и снимок автосохранения без копирования
+    растров и без увеличения ревизии рабочего документа обработки.
+    """
+
+    def __init__(self, document, *, composition_rect, metadata):
+        self._document = document
+        self.composition_rect = QRectF(composition_rect)
+        self.metadata = metadata
+
+    def __getattr__(self, name):
+        return getattr(self._document, name)
+
+
 class PhotoStudio(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -2888,6 +2904,24 @@ class PhotoStudio(QMainWindow):
         # Формат папки может открыть фото ещё до первого выбора формата.
         self.current_markup_type = "Разметка по двум точкам"
         self.photo_document = None
+        # Разделение этапов:
+        # processing_document — полнокадровый документ обработки (создаётся сразу при открытии фото).
+        # composition_document — кадрированный документ зафиксированной композиции (для экспорта/печати).
+        self.processing_document = None
+        self.composition_document = None
+        self._processing_session = None
+        self._locked_markup_snapshot = None
+        self._composition_initial_revision = None
+        self._composition_initial_fingerprint = None
+        self._composition_source_state = None
+        self._combo_format_when_locked = None
+        self._editing_processing_while_locked = False
+        self._restored_legacy_composition = False
+        self._processing_view_state = None
+        self._markup_view_state = None
+        self._canvas_view_kind = "processing"
+        self._last_exported_processing_state = None
+        self._last_project_save_succeeded = False
         self._export_size = None
         self._export_cache = None
         self._print_document = None
@@ -3015,7 +3049,7 @@ class PhotoStudio(QMainWindow):
         self.set_theme(self.settings.value("appearance/theme", "light", type=str), persist=False)
 
         saved_mode = self.settings.value("current_mode", "Форматы фотографий")
-        if saved_mode in ("Форматы фотографий", "Разметка"):
+        if saved_mode in ("Форматы фотографий", "Обработка", "Разметка"):
             self.mode_combo.setCurrentText(saved_mode)
 
         dock_state = self.settings.value("dock_state")
@@ -3068,7 +3102,13 @@ class PhotoStudio(QMainWindow):
         controller = getattr(self, "processing_controller", None)
         if controller is None or controller.document() is None:
             return None
-        if getattr(self.photo_view, "composition_locked", False) is not True:
+        checker = getattr(self.photo_view, "is_processing_active", None)
+        canvas_ready = (
+            bool(checker())
+            if callable(checker)
+            else getattr(self.photo_view, "composition_locked", False) is True
+        )
+        if not canvas_ready:
             return None
         layer_id = controller.active_layer()
         if layer_id is None:
@@ -3189,9 +3229,10 @@ class PhotoStudio(QMainWindow):
             return super().eventFilter(watched, event)
 
         direction = self._brush_key_direction(event) if view.background_brush_enabled else 0
-        # Ctrl+Z/Ctrl+Shift+Z — единая история документа (не только кисть).
+        # Ctrl+Z/Ctrl+Shift+Z — единая история документа (только вне режима разметки).
         history = (self._is_history_key(event)
-                   and self.processing_controller.document() is not None)
+                   and self.processing_controller.document() is not None
+                   and not getattr(view, "markup_enabled", False))
         arrow = self._layer_arrow_step(event) if not direction else None
         # Ctrl+H — служебные элементы. Обрабатывается и физическая клавиша,
         # поэтому сочетание работает и на русской раскладке (Ctrl+Р).
@@ -3559,8 +3600,8 @@ class PhotoStudio(QMainWindow):
         self.mode_actions = {}
         for mode, label, icon, tooltip in (
                 ("formats", "Фотографии", "photos", "Фотографии и выбор формата"),
-                ("markup", "Разметка", "markup", "Разметка и кадрирование фотографии"),
-                ("processing", "Обработка", "processing", "Обработка и коррекция фона"),
+                ("processing", "Обработка", "processing", "Обработка фотографии и коррекция фона"),
+                ("markup", "Разметка", "markup", "Выбор формата, разметка и кадрирование"),
                 ("print", "Раскладка на печатном листе", "print", "Раскладка фотографий на листе")):
             item = action(label, icon, lambda checked=False, mode=mode: self._request_mode(mode),
                           tooltip=tooltip)
@@ -3623,8 +3664,11 @@ class PhotoStudio(QMainWindow):
     def _request_mode(self, mode):
         names = {"formats": "Форматы фотографий", "markup": "Разметка",
                  "processing": "Обработка", "print": "Раскладка на печатном листе"}
-        if (self.mode_combo.currentText() == names[mode]
-                and not (mode != "print" and "print-layout" in self._brush_deferred_actions)):
+        unlock_needed = (mode == "markup" and getattr(self.photo_view, "composition_locked", False))
+        if (not unlock_needed
+                and self.mode_combo.currentText() == names[mode]
+                and not (mode != "print" and "print-layout" in self._brush_deferred_actions)
+                and not (mode != "markup" and "markup-mode" in self._brush_deferred_actions)):
             # Reopen/raise the relevant dock without rebuilding the document or
             # resetting a prepared sheet when the current mode is clicked.
             dock = {"formats": self.format_dock, "markup": self.markup_dock,
@@ -3638,11 +3682,16 @@ class PhotoStudio(QMainWindow):
     def _sync_mode_actions(self, mode):
         self.mode_actions.get(mode, self.mode_actions["formats"]).setChecked(True)
 
+    def _current_export_target(self):
+        if self._editing_processing_while_locked and self.composition_document is not None:
+            return self.composition_document
+        return self.photo_document
+
     def export_composition(self):
         self.finish_background_brush()
         if self._defer_until_brush_finished("export", self.export_composition):
             return
-        document = self.photo_document
+        document = self._current_export_target()
         if document is None or not self.photo_view.composition_locked:
             QMessageBox.warning(
                 self, "Экспорт композиции",
@@ -3675,7 +3724,7 @@ class PhotoStudio(QMainWindow):
         if size is None:
             QMessageBox.warning(self, "Экспорт композиции", "Некорректный размер экспорта.")
             return
-        if self.photo_document is not document or not self.photo_view.composition_locked:
+        if self._current_export_target() is not document or not self.photo_view.composition_locked:
             QMessageBox.warning(
                 self, "Экспорт композиции", "Композиция изменилась. Начните экспорт заново."
             )
@@ -3733,7 +3782,7 @@ class PhotoStudio(QMainWindow):
                 self, "Экспорт композиции", "Дождитесь завершения мазков и повторите экспорт."
             )
             return
-        if self.photo_document is not document or not self.photo_view.composition_locked:
+        if self._current_export_target() is not document or not self.photo_view.composition_locked:
             QMessageBox.warning(
                 self, "Экспорт композиции", "Композиция изменилась. Начните экспорт заново."
             )
@@ -3759,6 +3808,14 @@ class PhotoStudio(QMainWindow):
                     # Не теряем отложенное изменение при ошибке подготовки.
                     self.background_border_preview_timer.start()
                     raise
+
+            if self._editing_processing_while_locked:
+                controller = getattr(self, "processing_controller", None)
+                if controller is not None and controller.has_pending():
+                    controller.accept_pending_as_history()
+                document = self._rebuild_locked_composition_if_stale()
+                if document is None:
+                    raise RuntimeError("Не удалось обновить зафиксированную композицию")
 
             # Проверяем размер холста до выделения памяти под композит.
             canvas = document.canvas_size
@@ -3800,6 +3857,11 @@ class PhotoStudio(QMainWindow):
         }
         self._last_export_succeeded = True
         self._last_exported_doc_state = (document.document_id, document.revision)
+        if self.processing_document is not None:
+            self._last_exported_processing_state = (
+                self.processing_document.document_id,
+                self.processing_document.revision,
+            )
         # Результат сохранён пользователем: восстанавливать нечего.
         self._clear_recovery_snapshot()
         self.statusBar().showMessage(
@@ -4227,7 +4289,7 @@ class PhotoStudio(QMainWindow):
         toolbar.addAction(self.open_photo_action)
         toolbar.addAction(self.open_folder_action)
         toolbar.addSeparator()
-        for mode in ("formats", "markup", "processing", "print"):
+        for mode in ("formats", "processing", "markup", "print"):
             toolbar.addAction(self.mode_actions[mode])
         spacer = QWidget(toolbar)
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -4240,8 +4302,8 @@ class PhotoStudio(QMainWindow):
         self.mode_combo = QComboBox(toolbar)
         self.mode_combo.addItems([
             "Форматы фотографий",
-            "Разметка",
             "Обработка",
+            "Разметка",
             "Раскладка на печатном листе",
         ])
         self.mode_combo.currentTextChanged.connect(self.on_mode_combo_changed)
@@ -5174,14 +5236,21 @@ class PhotoStudio(QMainWindow):
 
     # ---- этап 7: восстановление несохранённой сессии -------------------
     def _recovery_is_active(self) -> bool:
-        """Снимок имеет смысл только при открытой обработке."""
+        """Снимок имеет смысл при зафиксированной композиции или изменённой обработке."""
         if getattr(self, "_recovery_restoring", False):
             return False
         document = getattr(self, "photo_document", None)
         if document is None or not self.view_stack or \
                 self.view_stack.currentWidget() is not self.photo_view:
             return False
-        return bool(getattr(self.photo_view, "composition_locked", False))
+        if bool(getattr(self.photo_view, "composition_locked", False)):
+            return True
+        controller = getattr(self, "processing_controller", None)
+        if controller is not None and (
+            controller.has_pending() or controller.history().can_undo()
+        ):
+            return True
+        return document.revision > 0 or self._has_unsaved_processing()
 
     def _schedule_recovery_snapshot(self, force: bool = False):
         """Автoсохранение после значащего изменения (с троттлингом).
@@ -5195,16 +5264,75 @@ class PhotoStudio(QMainWindow):
             return
         self._write_recovery_snapshot()
 
+    def _project_snapshot_target(self, *, commit_pending: bool = False):
+        """Выбрать документ и метаданные активного слоя для проекта/автосохранения."""
+        controller = getattr(self, "processing_controller", None)
+        if self.photo_view.composition_locked and self._has_post_lock_edits():
+            doc = self.composition_document or self.photo_document
+            if doc is None:
+                return None, None, "develop"
+            active_layer = controller.active_layer() if controller is not None else None
+            section = controller.active_section() if controller is not None else "develop"
+            return doc, active_layer, section
+
+        proc_doc = self.processing_document
+        if proc_doc is None:
+            doc = self.photo_document
+            if doc is None:
+                return None, None, "develop"
+            active_layer = controller.active_layer() if controller is not None else None
+            section = controller.active_section() if controller is not None else "develop"
+            return doc, active_layer, section
+
+        if (
+            commit_pending
+            and controller is not None
+            and controller.document() is proc_doc
+            and controller.has_pending()
+        ):
+            controller.accept_pending_as_history()
+
+        is_locked = bool(getattr(self.photo_view, "composition_locked", False))
+        locked_snap = self._locked_markup_snapshot if is_locked else None
+        markup_state = self._serialize_markup_state()
+        if locked_snap is not None:
+            crop_rect = QRectF(locked_snap["crop_rect"])
+            export_format = copy.deepcopy(locked_snap.get("export_format"))
+        else:
+            crop_rect = QRectF(self.photo_view.crop_rect)
+            export_format = copy.deepcopy(self.format_combo.currentData())
+        metadata = copy.deepcopy(proc_doc.metadata or {})
+        metadata["workflow_version"] = 2
+        metadata["composition_locked"] = is_locked
+        metadata["export_format"] = export_format
+        metadata["markup_state"] = markup_state
+        snapshot_doc = _ProjectDocumentView(
+            proc_doc,
+            composition_rect=crop_rect,
+            metadata=metadata,
+        )
+        if controller is not None and controller.document() is proc_doc:
+            active_layer = controller.active_layer()
+            section = controller.active_section()
+        elif self._processing_session is not None:
+            ctrl_state = self._processing_session.get("controller") or {}
+            active_layer = ctrl_state.get("active_layer")
+            section = ctrl_state.get("active_section", "develop")
+        else:
+            active_layer = None
+            section = "develop"
+        return snapshot_doc, active_layer, section
+
     def _write_recovery_snapshot(self):
-        document = getattr(self, "photo_document", None)
+        document, active_layer, section = self._project_snapshot_target(commit_pending=False)
         if document is None:
             return
         try:
             payload = recovery.serialize_snapshot(
                 document,
                 source_path=getattr(self, "current_photo_path", None),
-                active_layer=self.processing_controller.active_layer(),
-                section=self.processing_controller.active_section(),
+                active_layer=active_layer,
+                section=section,
             )
             recovery.write_snapshot(self.recovery_dir, payload)
         except (OSError, ValueError, RuntimeError):
@@ -5220,25 +5348,30 @@ class PhotoStudio(QMainWindow):
     # ---- этап 8: сохранение и переоткрытие проекта ---------------------
     def _project_payload(self):
         """Текущий документ в формате проекта (или None)."""
-        document = getattr(self, "photo_document", None)
-        if document is None or not self.photo_view.composition_locked:
+        document, active_layer, section = self._project_snapshot_target(commit_pending=True)
+        if document is None:
             QMessageBox.warning(
                 self, "Проект",
-                "Сначала откройте фотографию и зафиксируйте композицию.")
+                "Сначала откройте фотографию.")
             return None
         return recovery.dump_project(
             document,
             source_path=getattr(self, "current_photo_path", None),
-            active_layer=self.processing_controller.active_layer(),
-            section=self.processing_controller.active_section(),
+            active_layer=active_layer,
+            section=section,
         )
 
     def save_project(self):
-        """Ctrl+S: сохранить проект со всеми слоями и рецептами обработки."""
-        payload = self._project_payload()
-        if payload is None:
+        """Ctrl+S: сохранить проект со всеми слоями, рецептами и разметкой."""
+        self._last_project_save_succeeded = False
+        document, active_layer, section = self._project_snapshot_target(commit_pending=True)
+        if document is None:
+            QMessageBox.warning(
+                self, "Проект",
+                "Сначала откройте фотографию.")
             return
-        source = payload.get("source_path") or "проект"
+        source_path = getattr(self, "current_photo_path", None)
+        source = source_path or "проект"
         suggested = str(Path(source).with_suffix(".pstudio"))
         path, _ = QFileDialog.getSaveFileName(
             self, "Сохранить проект", suggested, PROJECT_FILTER)
@@ -5252,23 +5385,34 @@ class PhotoStudio(QMainWindow):
             if lower.endswith(psphoto.EXTENSION):
                 # Самодостаточный архив: фото, базы слоёв и маски внутри.
                 psphoto.save_psphoto(
-                    path, self.photo_document,
-                    source_path=payload.get("source_path"),
-                    active_layer=payload.get("active_layer"),
-                    section=payload.get("section"),
+                    path, document,
+                    source_path=source_path,
+                    active_layer=active_layer,
+                    section=section,
                 )
             else:
                 recovery.save_project(
-                    path, self.photo_document,
-                    source_path=payload.get("source_path"),
-                    active_layer=payload.get("active_layer"),
-                    section=payload.get("section"),
+                    path, document,
+                    source_path=source_path,
+                    active_layer=active_layer,
+                    section=section,
                 )
         except (OSError, ValueError) as error:
             QMessageBox.critical(
                 self, "Не удалось сохранить проект",
                 f"{str(error) or type(error).__name__}")
             return
+        self._last_project_save_succeeded = True
+        if self.processing_document is not None:
+            self._last_exported_processing_state = (
+                self.processing_document.document_id,
+                self.processing_document.revision,
+            )
+        if self.composition_document is not None:
+            self._last_exported_doc_state = (
+                self.composition_document.document_id,
+                self.composition_document.revision,
+            )
         self._recovery_throttle.reset()
         # Результат сохранён в проект: сессия считается сохранённой.
         self._clear_recovery_snapshot()
@@ -5295,7 +5439,7 @@ class PhotoStudio(QMainWindow):
                     self, "Проект",
                     "Файл не является проектом PhotoStudio или повреждён.")
                 return
-        if self.photo_document is not None and self.photo_view.composition_locked:
+        if self.photo_document is not None or self.processing_document is not None:
             if not self._confirm_discard_processing(
                 "Открыть проект",
                 "Текущая обработка будет закрыта. Продолжить открытие проекта?",
@@ -5460,10 +5604,98 @@ class PhotoStudio(QMainWindow):
                             corner_mask = rows[:, :gray.width()].copy()
                     break
             self.current_photo_path = source
-            self.current_pixmap = rendered.copy()
             self.original_pixmap = pixmap.copy()
-            self.working_pixmap = rendered.copy()
             self.background_source_pixmap = None
+            self._export_size = None
+            self._export_cache = None
+            self._forget_print_photo()
+            self._processing_view_state = None
+            self._markup_view_state = None
+            self._last_exported_doc_state = None
+            self._last_exported_processing_state = None
+            self._processing_session = None
+            self._locked_markup_snapshot = None
+            self._composition_initial_revision = None
+            self._composition_initial_fingerprint = None
+            self._composition_source_state = None
+            self._combo_format_when_locked = None
+            self._editing_processing_while_locked = False
+            self._restored_legacy_composition = False
+            self._background_mask_layer_written = False
+
+            meta = document.metadata or {}
+            if meta.get("workflow_version") == 2:
+                self.current_pixmap = rendered.copy()
+                self.working_pixmap = rendered.copy()
+                self.background_protected_mask = None
+                self.photo_view.set_photo(pixmap)
+                markup_state = meta.get("markup_state")
+                if isinstance(markup_state, dict):
+                    self._apply_serialized_markup_state(markup_state)
+                elif not rect.isEmpty():
+                    self.photo_view.crop_rect = QRectF(rect)
+                self.photo_view.background_mask = None
+                self._set_background_mask_edit(None)
+                self.processing_document = document
+                self.photo_document = document
+                self.processing_controller.load_recovered_document(
+                    document,
+                    active_layer=options.get("active_layer"),
+                    section=options.get("section"),
+                )
+                was_locked = bool(meta.get("composition_locked", False))
+                export_format = meta.get("export_format")
+                if was_locked:
+                    prepared = self._render_markup_pixmap()
+                    crop_rect = QRectF(self.photo_view.crop_rect)
+                    if crop_rect.isEmpty() or crop_rect.width() <= 0 or crop_rect.height() <= 0:
+                        crop_rect = QRectF(rect)
+                    corner_settings = self._capture_corner_settings()
+                    comp_doc = self._build_composition_document(
+                        prepared,
+                        crop_rect,
+                        copy.deepcopy(export_format) if isinstance(export_format, dict) else export_format,
+                        corner_settings,
+                        update_protected_mask=False,
+                    )
+                    if comp_doc is not None:
+                        self.composition_document = comp_doc
+                        self._composition_initial_revision = comp_doc.revision
+                        self._composition_initial_fingerprint = self._background_document_fingerprint(comp_doc)
+                        self._composition_source_state = (document.document_id, document.revision)
+                        self._combo_format_when_locked = copy.deepcopy(self.format_combo.currentData())
+                        self._locked_markup_snapshot = {
+                            "crop_rect": QRectF(crop_rect),
+                            "markup_ops": copy.deepcopy(self.photo_view._markup_ops),
+                            "export_format": copy.deepcopy(export_format),
+                            "corner": copy.deepcopy(corner_settings),
+                        }
+                        self.markup_state_before_lock = self._snapshot_markup_view_state(prepared)
+                        self.photo_view.composition_locked = True
+                        self._editing_processing_while_locked = True
+                        self._set_markup_controls_enabled(False)
+                        if hasattr(self, "unlock_composition_button"):
+                            self.unlock_composition_button.setEnabled(True)
+                    else:
+                        was_locked = False
+                if not was_locked:
+                    self.composition_document = None
+                    self.markup_state_before_lock = None
+                    self.photo_view.composition_locked = False
+                    self._set_markup_controls_enabled(True)
+                    if hasattr(self, "unlock_composition_button"):
+                        self.unlock_composition_button.setEnabled(False)
+                self.photo_view.update_photo_pixels(rendered)
+                self.photo_view.fit_photo()
+                self._canvas_view_kind = "processing"
+                self._capture_processing_session(detach_feather=False)
+                self.change_mode("processing")
+                self.update_file_preview(self.working_pixmap)
+                self._refresh_history_panel()
+                return True
+
+            self.current_pixmap = rendered.copy()
+            self.working_pixmap = rendered.copy()
             self.background_protected_mask = corner_mask
             self.markup_state_before_lock = {
                 "pixmap": pixmap.copy(),
@@ -5474,6 +5706,7 @@ class PhotoStudio(QMainWindow):
                 "chin": None,
                 "face_rect": None,
                 "rotation_angle": 0.0,
+                "markup_ops": [],
                 "zoom": 1.0,
                 "fit_scale": None,
                 "pan_offset": QPointF(0, 0),
@@ -5484,14 +5717,18 @@ class PhotoStudio(QMainWindow):
                 "show_markup_points": True,
                 "active_tool": "move",
             }
-            self._export_size = None
-            self._export_cache = None
             self.photo_view.set_photo(pixmap)
             self.photo_view.crop_rect = rect
             self.photo_view.composition_locked = True
             self.photo_view.background_mask = None
             self._set_background_mask_edit(None)
+            self.processing_document = None
+            self.composition_document = document
             self.photo_document = document
+            self._restored_legacy_composition = True
+            self._composition_initial_revision = document.revision
+            self._composition_initial_fingerprint = self._background_document_fingerprint(document)
+            self._combo_format_when_locked = copy.deepcopy(self.format_combo.currentData())
             self.processing_controller.load_recovered_document(
                 document,
                 active_layer=options.get("active_layer"),
@@ -5499,23 +5736,8 @@ class PhotoStudio(QMainWindow):
             )
             self.photo_view.update_photo_pixels(rendered)
             self.photo_view.fit_photo()
-            for widget_name in (
-                "left_eye_button",
-                "right_eye_button",
-                "head_top_button",
-                "chin_button",
-                "align_eyes_button",
-                "align_vertical_button",
-                "reset_marks_button",
-                "detect_button",
-                "top_margin_input",
-                "bottom_margin_input",
-                "apply_margins_button",
-                "lock_composition_button",
-            ):
-                widget = getattr(self, widget_name, None)
-                if widget is not None:
-                    widget.setEnabled(False)
+            self._canvas_view_kind = "processing"
+            self._set_markup_controls_enabled(False)
             if hasattr(self, "unlock_composition_button"):
                 self.unlock_composition_button.setEnabled(True)
             self.change_mode("processing")
@@ -5553,6 +5775,8 @@ class PhotoStudio(QMainWindow):
         """Ctrl+Z: отменить последнее действие во всей истории документа."""
         if self._editing_text_widget() is not None:
             return
+        if getattr(self.photo_view, "markup_enabled", False):
+            return
         if self.processing_controller.document() is None:
             return
         # Отмена встаёт в конец очереди мазков, а не обгоняет её: порядок
@@ -5567,6 +5791,8 @@ class PhotoStudio(QMainWindow):
     def redo_document_action(self):
         """Ctrl+Shift+Z: повторить отменённое действие истории документа."""
         if self._editing_text_widget() is not None:
+            return
+        if getattr(self.photo_view, "markup_enabled", False):
             return
         if self.processing_controller.document() is None:
             return
@@ -5608,34 +5834,77 @@ class PhotoStudio(QMainWindow):
             self.change_mode("formats")
 
     def change_mode(self, mode):
-        if mode == "print":
+        text_to_mode = {
+            "Форматы фотографий": "formats",
+            "Обработка": "processing",
+            "Разметка": "markup",
+            "Раскладка на печатном листе": "print",
+        }
+        mode_to_text = {value: key for key, value in text_to_mode.items()}
+        previous_mode = next(
+            (key for key, item in self.mode_actions.items() if item.isChecked()),
+            text_to_mode.get(self.mode_combo.currentText(), "formats"),
+        )
+        fallback_mode = (
+            previous_mode
+            if previous_mode != mode
+            else ("processing" if self.photo_document is not None else "formats")
+        )
+
+        if mode in ("print", "markup"):
             self.finish_background_brush()
         if mode != "print":
             # An explicit change of mode cancels a still-pending print request.
             self._brush_deferred_actions.pop("print-layout", None)
+        if mode != "markup":
+            self._brush_deferred_actions.pop("markup-mode", None)
+
         if mode == "print" and self._defer_until_brush_finished(
             "print-layout", lambda: self.change_mode("print")
         ):
-            # The combo may already have changed before its signal was delivered.
             if self.mode_combo.currentText() == "Раскладка на печатном листе":
                 self.mode_combo.blockSignals(True)
                 self.mode_combo.setCurrentText(
-                    "Обработка" if self.photo_view.composition_locked else "Форматы фотографий"
+                    "Обработка" if self.photo_document is not None else "Форматы фотографий"
                 )
                 self.mode_combo.blockSignals(False)
-            current = {"Форматы фотографий": "formats", "Разметка": "markup",
-                       "Обработка": "processing", "Раскладка на печатном листе": "print"}
-            self._sync_mode_actions(current[self.mode_combo.currentText()])
+            self._sync_mode_actions(text_to_mode[self.mode_combo.currentText()])
             return
-        # Зафиксированную композицию можно вернуть в разметку только
-        # через unlock_composition(), который сначала восстанавливает её состояние.
+
+        if mode == "markup" and self._defer_until_brush_finished(
+            "markup-mode", lambda: self.change_mode("markup")
+        ):
+            self.mode_combo.blockSignals(True)
+            self.mode_combo.setCurrentText(mode_to_text[fallback_mode])
+            self.mode_combo.blockSignals(False)
+            self._sync_mode_actions(fallback_mode)
+            return
+
+        # Повторный вход в разметку после фиксации снимает фиксацию и сохраняет
+        # всю выполненную обработку (подтверждение нужно только при правках
+        # поверх уже кадрированной копии).
         if mode == "markup" and self.photo_view.composition_locked:
-            mode = "processing"
+            if not self.unlock_composition():
+                self.mode_combo.blockSignals(True)
+                self.mode_combo.setCurrentText(mode_to_text[fallback_mode])
+                self.mode_combo.blockSignals(False)
+                self._sync_mode_actions(fallback_mode)
+            return
+
         if mode == "print" and self._background_border_slider_dragging:
             QMessageBox.warning(
                 self, "Печатный лист", "Отпустите ползунок границы фона перед раскладкой."
             )
-            mode = "processing" if self.photo_view.composition_locked else "formats"
+            mode = "processing" if self.photo_document is not None else "formats"
+
+        if mode == "markup" and self._background_border_slider_dragging:
+            QMessageBox.warning(
+                self, "Разметка", "Отпустите ползунок границы фона перед переходом к разметке."
+            )
+            mode = "processing" if self.photo_document is not None else "formats"
+
+        if mode == "print" and self.photo_view.composition_locked and self._editing_processing_while_locked:
+            self._sync_output_composition_for_print()
 
         was_print = self.view_stack.currentWidget() is self.print_preview
         if mode == "print":
@@ -5651,7 +5920,12 @@ class PhotoStudio(QMainWindow):
             if self._format_dock_was_visible is not None:
                 self.format_dock.setVisible(self._format_dock_was_visible)
                 self._format_dock_was_visible = None
-            if self._print_document is not self.photo_document:
+            expected_print_doc = (
+                self.composition_document
+                if self.photo_view.composition_locked
+                else self.photo_document
+            )
+            if self._print_document is not expected_print_doc:
                 self._forget_print_photo()
                 self.print_panel.clear_photo()
 
@@ -5659,34 +5933,53 @@ class PhotoStudio(QMainWindow):
         # otherwise take space from the brush controls. It remains available
         # via the mode and View menu without recreating any of its state.
         self.photo_view.set_markup_enabled(False)
+        self.photo_view.set_processing_active(False)
         self.markup_dock.hide()
 
         if hasattr(self, "processing_dock"):
             self.processing_dock.hide()
 
         if mode == "markup":
+            if self.processing_document is not None and not self.photo_view.composition_locked:
+                self._prepare_canvas_for_markup()
             self.markup_dock.show()
             self.photo_view.set_markup_enabled(True)
+            self._update_processing_brush_cursor()
             self.statusBar().showMessage(
-                "Разметка: настройка положения рамки и отметок"
+                "Разметка: выбор формата, настройка рамки и отметок"
             )
             target_text = "Разметка"
 
         elif mode == "processing":
+            if self.photo_view.composition_locked:
+                if (
+                    self.processing_document is not None
+                    and not self._has_post_lock_edits()
+                    and not self._editing_processing_while_locked
+                ):
+                    self._enter_processing_from_locked()
+            elif self.processing_document is not None and self._canvas_view_kind == "markup":
+                self._prepare_canvas_for_processing()
+            if self.photo_document is not None:
+                self.photo_view.set_processing_active(True)
             if hasattr(self, "processing_dock"):
                 self.processing_dock.show()
                 self.processing_dock.raise_()
+            self._update_processing_brush_cursor()
+            self._update_brush_history_controls()
             self.statusBar().showMessage(
                 "Режим обработки фотографий"
             )
             target_text = "Обработка"
 
         elif mode == "print":
+            self._update_processing_brush_cursor()
             self._enter_print_layout()
             self.statusBar().showMessage("Раскладка на печатном листе")
             target_text = "Раскладка на печатном листе"
 
         else:
+            self._update_processing_brush_cursor()
             self.statusBar().showMessage(
                 "Режим выбора форматов"
             )
@@ -6731,7 +7024,7 @@ class PhotoStudio(QMainWindow):
             QMessageBox.warning(
                 self,
                 "Удаление фона",
-                "Сначала нажмите «Готово» в режиме разметки."
+                "Сначала откройте фотографию."
             )
             return
 
@@ -7171,16 +7464,17 @@ class PhotoStudio(QMainWindow):
             "Верхнее и нижнее поля применены."
         )
 
-    def create_working_copy(self, include_corner=True):
+    def create_working_copy(self, include_corner=True, *, source_pixmap=None, crop=None):
         # Рамка задана в координатах текущего изображения в рабочей области.
-        if (
-            not hasattr(self, "photo_view")
-            or self.photo_view.pixmap.isNull()
-        ):
+        if source_pixmap is None:
+            if not hasattr(self, "photo_view") or self.photo_view.pixmap.isNull():
+                return None
+            source_pixmap = self.photo_view.pixmap
+        elif source_pixmap.isNull():
             return None
 
-        source_pixmap = self.photo_view.pixmap
-        crop = self.photo_view.crop_rect
+        if crop is None:
+            crop = self.photo_view.crop_rect
 
         if crop.isEmpty() or crop.width() <= 0 or crop.height() <= 0:
             return None
@@ -7266,7 +7560,15 @@ class PhotoStudio(QMainWindow):
             QImage.Format.Format_Grayscale8
         ).copy()
 
-    def _make_protected_working_layers(self, working_pixmap, crop):
+    def _make_protected_working_layers(
+        self,
+        working_pixmap,
+        crop,
+        *,
+        source_size=None,
+        corner_settings=None,
+        update_protected_mask=True,
+    ):
         """Build the source, outside-white and protected-corner layers."""
         width = working_pixmap.width()
         height = working_pixmap.height()
@@ -7287,8 +7589,12 @@ class PhotoStudio(QMainWindow):
         crop_right = crop_left + width
         crop_bottom = crop_top + height
 
-        source_width = self.photo_view.pixmap.width()
-        source_height = self.photo_view.pixmap.height()
+        if source_size is not None:
+            source_width = source_size.width()
+            source_height = source_size.height()
+        else:
+            source_width = self.photo_view.pixmap.width()
+            source_height = self.photo_view.pixmap.height()
         source_left = max(0, crop_left)
         source_top = max(0, crop_top)
         source_right = min(source_width, crop_right)
@@ -7319,67 +7625,76 @@ class PhotoStudio(QMainWindow):
             },
         )
 
-        crop_in_result = QRectF(
-            crop.x() - crop_left,
-            crop.y() - crop_top,
-            crop.width(),
-            crop.height()
-        )
-        rasterized_corner = QImage(
-            width, height, QImage.Format.Format_RGBA8888
-        )
-        rasterized_corner.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(rasterized_corner)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        self.photo_view.draw_format_corner(painter, crop_in_result)
-        painter.end()
+        previous_corner = None
+        if corner_settings is not None:
+            previous_corner = self._capture_corner_settings()
+            self._apply_corner_settings(corner_settings)
+        try:
+            crop_in_result = QRectF(
+                crop.x() - crop_left,
+                crop.y() - crop_top,
+                crop.width(),
+                crop.height()
+            )
+            rasterized_corner = QImage(
+                width, height, QImage.Format.Format_RGBA8888
+            )
+            rasterized_corner.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(rasterized_corner)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            self.photo_view.draw_format_corner(painter, crop_in_result)
+            painter.end()
 
-        rasterized_corner = rasterized_corner.convertToFormat(
-            QImage.Format.Format_RGBA8888
-        )
-        corner_rows = np.frombuffer(
-            rasterized_corner.constBits(),
-            dtype=np.uint8,
-            count=rasterized_corner.sizeInBytes()
-        ).reshape(height, rasterized_corner.bytesPerLine())
-        corner_pixels = corner_rows[:, :width * 4].reshape(
-            height, width, 4
-        )
-        corner_mask = corner_pixels[:, :, 3].copy()
+            rasterized_corner = rasterized_corner.convertToFormat(
+                QImage.Format.Format_RGBA8888
+            )
+            corner_rows = np.frombuffer(
+                rasterized_corner.constBits(),
+                dtype=np.uint8,
+                count=rasterized_corner.sizeInBytes()
+            ).reshape(height, rasterized_corner.bytesPerLine())
+            corner_pixels = corner_rows[:, :width * 4].reshape(
+                height, width, 4
+            )
+            corner_mask = corner_pixels[:, :, 3].copy()
 
-        corner_image = QImage(
-            width, height, QImage.Format.Format_RGBA8888
-        )
-        corner_image.fill(QColor("#FFFFFF"))
-        corner_layer = PhotoLayer(
-            corner_image,
-            name="Защищённый белый уголок для штампа",
-            layer_id="protected-stamp-corner",
-            mask=self._grayscale_qimage_from_array(corner_mask),
-            metadata={
-                "role": "protected-stamp-corner",
-                "enabled": bool(self.photo_view.corner_enabled),
-                "width_mm": float(self.photo_view.corner_width_mm),
-                "height_mm": float(self.photo_view.corner_height_mm),
-                "format_width_mm": float(self.photo_view.format_width_mm),
-                "format_height_mm": float(self.photo_view.format_height_mm),
-                "corner_type": int(self.photo_view.corner_type),
-                "corner_shape": str(self.photo_view.corner_shape),
-                "position": (
-                    "left-bottom"
-                    if self.photo_view.corner_type == 4
-                    else "right-bottom"
-                ),
-                "frame_rect": (
-                    crop_in_result.x(),
-                    crop_in_result.y(),
-                    crop_in_result.width(),
-                    crop_in_result.height(),
-                ),
-            },
-        )
+            corner_image = QImage(
+                width, height, QImage.Format.Format_RGBA8888
+            )
+            corner_image.fill(QColor("#FFFFFF"))
+            corner_layer = PhotoLayer(
+                corner_image,
+                name="Защищённый белый уголок для штампа",
+                layer_id="protected-stamp-corner",
+                mask=self._grayscale_qimage_from_array(corner_mask),
+                metadata={
+                    "role": "protected-stamp-corner",
+                    "enabled": bool(self.photo_view.corner_enabled),
+                    "width_mm": float(self.photo_view.corner_width_mm),
+                    "height_mm": float(self.photo_view.corner_height_mm),
+                    "format_width_mm": float(self.photo_view.format_width_mm),
+                    "format_height_mm": float(self.photo_view.format_height_mm),
+                    "corner_type": int(self.photo_view.corner_type),
+                    "corner_shape": str(self.photo_view.corner_shape),
+                    "position": (
+                        "left-bottom"
+                        if self.photo_view.corner_type == 4
+                        else "right-bottom"
+                    ),
+                    "frame_rect": (
+                        crop_in_result.x(),
+                        crop_in_result.y(),
+                        crop_in_result.width(),
+                        crop_in_result.height(),
+                    ),
+                },
+            )
+        finally:
+            if previous_corner is not None:
+                self._apply_corner_settings(previous_corner)
 
-        self.background_protected_mask = corner_mask.copy()
+        if update_protected_mask:
+            self.background_protected_mask = corner_mask.copy()
         return [
             background_layer,
             PhotoLayer(
@@ -7391,22 +7706,186 @@ class PhotoStudio(QMainWindow):
             corner_layer,
         ]
 
-    def lock_composition(self):
-        # Сначала создаём копию по уже сформированной рамке.
-        working_pixmap = self.create_working_copy(include_corner=False)
+    # ------------------------------------------------------------------
+    # Разделение состояния обработки и геометрической разметки.
+    # ------------------------------------------------------------------
+    def _create_processing_document(self, pixmap, source_path):
+        """Создать полнокадровый рабочий документ сразу при открытии фото (без разметки)."""
+        source_image = pixmap.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+        width, height = source_image.width(), source_image.height()
+        bg_image = QImage(width, height, QImage.Format.Format_RGBA8888)
+        bg_image.fill(Qt.GlobalColor.transparent)
+        layers = [
+            PhotoLayer(
+                bg_image,
+                name="Фон",
+                layer_id="background-fill",
+                metadata={"role": "replaceable-background"},
+            ),
+            PhotoLayer(
+                source_image.copy(),
+                name="Фотография",
+                layer_id="working-image",
+            ),
+        ]
+        return PhotoDocument(
+            original_image=source_image,
+            canvas_size=QSize(width, height),
+            layers=layers,
+            composition_rect=QRectF(0, 0, width, height),
+            source_path=source_path,
+            metadata={},
+        )
 
-        if working_pixmap is None or working_pixmap.isNull():
-            QMessageBox.warning(
-                self,
-                "Создание рабочей копии",
-                "Не удалось создать рабочую копию фотографии."
-            )
-            return
-
+    def _capture_view_transform(self):
         view = self.photo_view
         view._update_image_geometry()
-        self.markup_state_before_lock = {
-            "pixmap": view.pixmap.copy(),
+        return {
+            "zoom": view.zoom,
+            "fit_scale": view.fit_scale,
+            "pan_offset": QPointF(view.pan_offset),
+            "auto_fit": view._auto_fit,
+            "view_metrics": view._view_metrics,
+        }
+
+    def _restore_view_transform(self, state):
+        if state is None:
+            return
+        view = self.photo_view
+        view.zoom = state["zoom"]
+        view.fit_scale = state["fit_scale"]
+        view.pan_offset = QPointF(state["pan_offset"])
+        view._auto_fit = state["auto_fit"]
+        view._view_metrics = state["view_metrics"]
+        view._update_image_geometry()
+        view.update()
+
+    def _capture_corner_settings(self):
+        view = self.photo_view
+        return {
+            "enabled": bool(view.corner_enabled),
+            "width_mm": float(view.corner_width_mm),
+            "height_mm": float(view.corner_height_mm),
+            "format_width_mm": float(view.format_width_mm),
+            "format_height_mm": float(getattr(view, "format_height_mm", 45.0)),
+            "aspect_ratio": float(getattr(view, "aspect_ratio", 35.0 / 45.0)),
+            "corner_type": int(view.corner_type),
+            "corner_shape": str(view.corner_shape),
+        }
+
+    def _apply_corner_settings(self, settings):
+        if not isinstance(settings, dict):
+            return
+        view = self.photo_view
+        view.corner_enabled = bool(settings.get("enabled", False))
+        view.corner_width_mm = float(settings.get("width_mm", 0.0))
+        view.corner_height_mm = float(settings.get("height_mm", 0.0))
+        view.format_width_mm = float(settings.get("format_width_mm", 35.0))
+        view.format_height_mm = float(settings.get("format_height_mm", 45.0))
+        if "aspect_ratio" in settings and settings["aspect_ratio"]:
+            view.aspect_ratio = float(settings["aspect_ratio"])
+        view.corner_type = int(settings.get("corner_type", 4))
+        view.corner_shape = str(settings.get("corner_shape", "Закруглённый срез"))
+
+    def _serialize_markup_state(self):
+        def _pt(point):
+            return [float(point.x()), float(point.y())] if point is not None else None
+
+        def _rect(rect):
+            if rect is None or rect.isEmpty():
+                return None
+            return [float(rect.x()), float(rect.y()), float(rect.width()), float(rect.height())]
+
+        view = self.photo_view
+        state_src = (
+            self.markup_state_before_lock
+            if getattr(view, "composition_locked", False) and self.markup_state_before_lock is not None
+            else None
+        )
+        if state_src is not None:
+            crop_rect = state_src.get("crop_rect")
+            left_eye = state_src.get("left_eye")
+            right_eye = state_src.get("right_eye")
+            head_top = state_src.get("head_top")
+            chin = state_src.get("chin")
+            face_rect = state_src.get("face_rect")
+            rotation_angle = float(state_src.get("rotation_angle", 0.0))
+            markup_ops = copy.deepcopy(state_src.get("markup_ops", []))
+            crop_ratio_locked = bool(state_src.get("crop_ratio_locked", False))
+            margin_fit_applied = bool(state_src.get("margin_fit_applied", False))
+            show_markup_points = bool(state_src.get("show_markup_points", True))
+            active_tool = str(state_src.get("active_tool", "move"))
+        else:
+            crop_rect = view.crop_rect
+            left_eye = view.left_eye
+            right_eye = view.right_eye
+            head_top = view.head_top
+            chin = view.chin
+            face_rect = view.face_rect
+            rotation_angle = float(view.rotation_angle)
+            markup_ops = copy.deepcopy(getattr(view, "_markup_ops", []))
+            crop_ratio_locked = bool(view.crop_ratio_locked)
+            margin_fit_applied = bool(view.margin_fit_applied)
+            show_markup_points = bool(view.show_markup_points)
+            active_tool = str(view.active_tool)
+
+        corner = (
+            copy.deepcopy(self._locked_markup_snapshot["corner"])
+            if getattr(view, "composition_locked", False) and self._locked_markup_snapshot is not None
+            else self._capture_corner_settings()
+        )
+        return {
+            "crop_rect": _rect(crop_rect),
+            "left_eye": _pt(left_eye),
+            "right_eye": _pt(right_eye),
+            "head_top": _pt(head_top),
+            "chin": _pt(chin),
+            "face_rect": _rect(face_rect),
+            "rotation_angle": rotation_angle,
+            "markup_ops": markup_ops,
+            "crop_ratio_locked": crop_ratio_locked,
+            "margin_fit_applied": margin_fit_applied,
+            "show_markup_points": show_markup_points,
+            "active_tool": active_tool,
+            "corner": corner,
+        }
+
+    def _apply_serialized_markup_state(self, state):
+        def _pt(raw):
+            if isinstance(raw, (list, tuple)) and len(raw) == 2:
+                return QPointF(float(raw[0]), float(raw[1]))
+            return None
+
+        def _rect(raw):
+            if isinstance(raw, (list, tuple)) and len(raw) == 4:
+                return QRectF(float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3]))
+            return None
+
+        view = self.photo_view
+        corner = state.get("corner")
+        if isinstance(corner, dict):
+            self._apply_corner_settings(corner)
+        rect = _rect(state.get("crop_rect"))
+        if rect is not None and not rect.isEmpty():
+            view.crop_rect = rect
+        view.left_eye = _pt(state.get("left_eye"))
+        view.right_eye = _pt(state.get("right_eye"))
+        view.head_top = _pt(state.get("head_top"))
+        view.chin = _pt(state.get("chin"))
+        view.face_rect = _rect(state.get("face_rect"))
+        view.rotation_angle = float(state.get("rotation_angle", 0.0))
+        raw_ops = state.get("markup_ops")
+        view._markup_ops = copy.deepcopy(raw_ops) if isinstance(raw_ops, list) else []
+        view.crop_ratio_locked = bool(state.get("crop_ratio_locked", False))
+        view.margin_fit_applied = bool(state.get("margin_fit_applied", False))
+        view.show_markup_points = bool(state.get("show_markup_points", True))
+        view.set_tool(str(state.get("active_tool", "move")))
+
+    def _snapshot_markup_view_state(self, prepared_pixmap):
+        view = self.photo_view
+        view._update_image_geometry()
+        return {
+            "pixmap": prepared_pixmap.copy(),
             "crop_rect": QRectF(view.crop_rect),
             "left_eye": QPointF(view.left_eye) if view.left_eye is not None else None,
             "right_eye": QPointF(view.right_eye) if view.right_eye is not None else None,
@@ -7414,6 +7893,7 @@ class PhotoStudio(QMainWindow):
             "chin": QPointF(view.chin) if view.chin is not None else None,
             "face_rect": QRectF(view.face_rect) if view.face_rect is not None else None,
             "rotation_angle": view.rotation_angle,
+            "markup_ops": copy.deepcopy(getattr(view, "_markup_ops", [])),
             "zoom": view.zoom,
             "fit_scale": view.fit_scale,
             "pan_offset": QPointF(view.pan_offset),
@@ -7425,65 +7905,462 @@ class PhotoStudio(QMainWindow):
             "active_tool": view.active_tool,
         }
 
-        composition_rect = QRectF(view.crop_rect)
-        self.photo_document = PhotoDocument(
+    def _set_markup_controls_enabled(self, enabled):
+        for widget_name in (
+            "left_eye_button",
+            "right_eye_button",
+            "head_top_button",
+            "chin_button",
+            "align_eyes_button",
+            "align_vertical_button",
+            "reset_marks_button",
+            "detect_button",
+            "apply_margins_button",
+            "lock_composition_button",
+        ):
+            widget = getattr(self, widget_name, None)
+            if widget is not None:
+                widget.setEnabled(bool(enabled))
+        is_gost = self.current_markup_type == "Разметка по трём точкам (ГОСТ)"
+        if hasattr(self, "top_margin_input"):
+            self.top_margin_input.setEnabled(bool(enabled))
+        if hasattr(self, "bottom_margin_input"):
+            self.bottom_margin_input.setEnabled(bool(enabled) and not is_gost)
+        if hasattr(self, "head_size_input"):
+            self.head_size_input.setEnabled(bool(enabled) and not is_gost)
+        if hasattr(self, "face_size_input"):
+            self.face_size_input.setEnabled(bool(enabled) and is_gost)
+
+    def _capture_processing_session(self, *, detach_feather=False):
+        """Сохранить состояние полнокадровой обработки, истории и редактора фона."""
+        if self.processing_document is None:
+            return None
+        controller = getattr(self, "processing_controller", None)
+        ctrl_session = None
+        if controller is not None and controller.document() is self.processing_document:
+            ctrl_session = controller.capture_session()
+        elif self._processing_session is not None:
+            ctrl_session = self._processing_session.get("controller")
+
+        feather = self.background_mask_feather
+        if detach_feather and feather is not None:
+            # Изолируем кэш размытия от последующего сброса на слоте композиции.
+            self.background_mask_feather = MaskFeather(feather.max_width_fraction)
+        raw_bg = getattr(self, "background_color", None)
+        bg_color = QColor(raw_bg) if raw_bg is not None else None
+        raw_repl = getattr(self, "background_replacement_color", None)
+        repl_color = QColor(raw_repl) if raw_repl is not None else QColor("#FFFFFF")
+        border_value = (
+            int(self.background_border_slider.value())
+            if hasattr(self, "background_border_slider")
+            else 0
+        )
+        session = {
+            "document": self.processing_document,
+            "controller": ctrl_session,
+            "background_source_pixmap": (
+                self.background_source_pixmap.copy()
+                if self.background_source_pixmap is not None and not self.background_source_pixmap.isNull()
+                else None
+            ),
+            "background_mask_edit": (
+                self.background_mask_edit.copy()
+                if self.background_mask_edit is not None
+                else None
+            ),
+            "background_feathered_mask": (
+                self.background_feathered_mask.copy()
+                if self.background_feathered_mask is not None
+                else None
+            ),
+            "background_mask_feather": feather,
+            "background_color": bg_color,
+            "background_replacement_color": repl_color,
+            "background_border_value": border_value,
+            "background_mask_layer_written": bool(self._background_mask_layer_written),
+        }
+        self._processing_session = session
+        return session
+
+    def _restore_processing_session(self, *, emit_preview=False):
+        """Восстановить полнокадровую обработку, единую историю и редактор фона."""
+        session = self._processing_session
+        if session is None or session.get("document") is None:
+            return False
+        self._invalidate_pending_brush_work()
+        proc_doc = session["document"]
+        self.processing_document = proc_doc
+        self.photo_document = proc_doc
+        self.background_protected_mask = None
+        self.background_source_pixmap = (
+            session["background_source_pixmap"].copy()
+            if session["background_source_pixmap"] is not None
+            else None
+        )
+        self.background_mask_edit = (
+            session["background_mask_edit"].copy()
+            if session["background_mask_edit"] is not None
+            else None
+        )
+        self.background_mask = self.background_mask_edit
+        self.background_feathered_mask = (
+            session["background_feathered_mask"].copy()
+            if session["background_feathered_mask"] is not None
+            else None
+        )
+        self.background_mask_feather = session.get("background_mask_feather") or MaskFeather()
+        self.background_color = (
+            QColor(session["background_color"])
+            if session["background_color"] is not None
+            else None
+        )
+        self.background_replacement_color = (
+            QColor(session["background_replacement_color"])
+            if session["background_replacement_color"] is not None
+            else QColor("#FFFFFF")
+        )
+        self._background_mask_layer_written = bool(session.get("background_mask_layer_written", False))
+        self._background_composite_cache = None
+        if hasattr(self, "background_border_preview_timer"):
+            self.background_border_preview_timer.stop()
+        if hasattr(self, "background_border_slider"):
+            border_value = int(session.get("background_border_value", 0))
+            self.background_border_slider.blockSignals(True)
+            self.background_border_slider.setValue(border_value)
+            self.background_border_slider.blockSignals(False)
+            self.background_border_label.setText(f"Граница: {border_value}%")
+        self._update_background_replacement_color_controls()
+        if self.background_feathered_mask is not None:
+            self.photo_view.set_editor_background_mask(self.background_feathered_mask.copy())
+        else:
+            self.photo_view.background_mask = None
+
+        controller = getattr(self, "processing_controller", None)
+        if controller is not None:
+            ctrl_session = session.get("controller")
+            if ctrl_session is not None and ctrl_session.get("document") is proc_doc:
+                controller.restore_session(ctrl_session, emit_preview=emit_preview)
+            else:
+                controller.set_document(proc_doc)
+        if getattr(self, "processing_section", None) is not None and controller is not None:
+            before_after = bool((session.get("controller") or {}).get("before_after", False))
+            self.processing_section.before_after_button.blockSignals(True)
+            self.processing_section.before_after_button.setChecked(before_after)
+            self.processing_section.before_after_button.blockSignals(False)
+        self._processing_preview_active = False
+        rendered = QPixmap.fromImage(self.composite_renderer.render(proc_doc))
+        self.working_pixmap = rendered.copy()
+        self.current_pixmap = rendered.copy()
+        self._update_brush_history_controls()
+        return True
+
+    def _flush_processing_for_markup(self, *, disable_brush=True):
+        """Применить отложенный предпросмотр/границу без сброса масок и истории."""
+        if (
+            hasattr(self, "background_border_preview_timer")
+            and self.background_border_preview_timer.isActive()
+        ):
+            self.background_border_preview_timer.stop()
+            try:
+                self._refresh_background_border_preview()
+            except Exception:
+                self.background_border_preview_timer.start()
+        controller = getattr(self, "processing_controller", None)
+        if controller is not None and controller.document() is self.processing_document:
+            if controller.has_pending():
+                controller.accept_pending_as_history()
+            if disable_brush:
+                controller.set_active_tool(None)
+        if disable_brush and getattr(self.photo_view, "background_brush_enabled", False):
+            self.set_background_brush_type(self.photo_view.background_brush_type, False)
+
+    def _render_markup_pixmap(self, *, ops=None):
+        """Свести полнокадровый документ обработки и повторить повороты разметки."""
+        if self.processing_document is None:
+            return self.photo_view.pixmap.copy()
+        base = QPixmap.fromImage(self.composite_renderer.render(self.processing_document))
+        active_ops = self.photo_view._markup_ops if ops is None else ops
+        return self.photo_view.apply_markup_ops(base, active_ops)
+
+    def _prepare_canvas_for_markup(self):
+        """Показать подготовленное изображение в режиме разметки без потери обработки."""
+        was_processing = self._canvas_view_kind == "processing"
+        if was_processing and not self.photo_view.pixmap.isNull():
+            self._processing_view_state = self._capture_view_transform()
+        self._flush_processing_for_markup(disable_brush=True)
+        self._capture_processing_session(detach_feather=False)
+        prepared = self._render_markup_pixmap()
+        self.photo_view.update_photo_pixels(prepared)
+        self._canvas_view_kind = "markup"
+        if was_processing and self._markup_view_state is not None:
+            self._restore_view_transform(self._markup_view_state)
+        self.current_pixmap = prepared.copy()
+        self.update_file_preview(prepared)
+
+    def _prepare_canvas_for_processing(self):
+        """Вернуть полнокадровый холст обработки после разметки, сохранив геометрию разметки."""
+        if not self.photo_view.pixmap.isNull():
+            self._markup_view_state = self._capture_view_transform()
+        controller = getattr(self, "processing_controller", None)
+        if controller is not None and controller.document() is self.processing_document:
+            rendered = QPixmap.fromImage(controller.current_render())
+        else:
+            rendered = QPixmap.fromImage(self.composite_renderer.render(self.processing_document))
+        self.photo_view.update_photo_pixels(rendered)
+        self._canvas_view_kind = "processing"
+        if self._processing_view_state is not None:
+            self._restore_view_transform(self._processing_view_state)
+        self.current_pixmap = rendered.copy()
+        self.working_pixmap = QPixmap.fromImage(
+            self.composite_renderer.render(self.processing_document)
+        )
+        self.update_file_preview(rendered)
+
+    def _has_post_lock_edits(self):
+        """True, если кадрированная композиция изменялась напрямую после фиксации."""
+        if self._restored_legacy_composition:
+            return True
+        comp = self.composition_document
+        if comp is None:
+            return False
+        if (
+            self._composition_initial_revision is not None
+            and comp.revision != self._composition_initial_revision
+        ):
+            return True
+        if (
+            self._composition_initial_fingerprint is not None
+            and self._background_document_fingerprint(comp) != self._composition_initial_fingerprint
+        ):
+            return True
+        controller = getattr(self, "processing_controller", None)
+        if controller is not None and controller.document() is comp and controller.has_pending():
+            return True
+        if self.photo_document is comp and (
+            self.background_mask_edit is not None
+            or self.background_source_pixmap is not None
+            or self._brush_work_pending()
+        ):
+            return True
+        return False
+
+    def _build_composition_document(
+        self,
+        prepared_pixmap,
+        crop_rect,
+        format_info,
+        corner_settings,
+        *,
+        update_protected_mask=True,
+    ):
+        working_pixmap = self.create_working_copy(
+            include_corner=False,
+            source_pixmap=prepared_pixmap,
+            crop=crop_rect,
+        )
+        if working_pixmap is None or working_pixmap.isNull():
+            return None
+        layers = self._make_protected_working_layers(
+            working_pixmap,
+            crop_rect,
+            source_size=prepared_pixmap.size(),
+            corner_settings=corner_settings,
+            update_protected_mask=update_protected_mask,
+        )
+        return PhotoDocument(
             original_image=self.original_pixmap.toImage(),
             canvas_size=working_pixmap.size(),
-            layers=self._make_protected_working_layers(
-                working_pixmap,
-                view.crop_rect,
-            ),
-            composition_rect=composition_rect,
+            layers=layers,
+            composition_rect=QRectF(crop_rect),
             source_path=self.current_photo_path,
-            # Сохраняем формат рамки в момент фиксации, а не выбранный позже.
-            metadata={"export_format": self.format_combo.currentData()},
+            metadata={"export_format": copy.deepcopy(format_info)},
         )
-        # Э5: подключаем контроллер обработки к документу (цель — working-image).
-        self.processing_controller.set_document(self.photo_document)
+
+    def _rebuild_locked_composition_if_stale(self):
+        """Пересобрать composition_document только если processing_document изменился."""
+        comp = self.composition_document
+        proc = self.processing_document
+        snap = self._locked_markup_snapshot
+        if proc is None or snap is None:
+            return comp
+        current_state = (proc.document_id, proc.revision)
+        if comp is not None and self._composition_source_state == current_state:
+            return comp
+        prepared = self._render_markup_pixmap(ops=snap.get("markup_ops", []))
+        rebuilt = self._build_composition_document(
+            prepared,
+            snap["crop_rect"],
+            snap.get("export_format"),
+            snap.get("corner"),
+            update_protected_mask=False,
+        )
+        if rebuilt is None:
+            return comp
+        self.composition_document = rebuilt
+        self._composition_initial_revision = rebuilt.revision
+        self._composition_initial_fingerprint = self._background_document_fingerprint(rebuilt)
+        self._composition_source_state = current_state
+        self._export_cache = None
+        self._forget_print_photo()
+        return rebuilt
+
+    def _enter_processing_from_locked(self):
+        """Вернуться из зафиксированной композиции к полнокадровому документу обработки."""
+        if not self._restore_processing_session(emit_preview=False):
+            return
+        controller = getattr(self, "processing_controller", None)
+        rendered = (
+            QPixmap.fromImage(controller.current_render())
+            if controller is not None and controller.document() is self.processing_document
+            else QPixmap.fromImage(self.composite_renderer.render(self.processing_document))
+        )
+        self.photo_view.update_photo_pixels(rendered)
+        if self._processing_view_state is not None:
+            self._restore_view_transform(self._processing_view_state)
+        else:
+            self.photo_view.fit_photo()
+        self._canvas_view_kind = "processing"
+        self._editing_processing_while_locked = True
+        self.current_pixmap = rendered.copy()
+        self.update_file_preview(rendered)
+        self._refresh_history_panel()
+
+    def _sync_output_composition_for_print(self):
+        """Синхронизировать зафиксированный документ перед открытием печатного листа."""
+        if not self.photo_view.pixmap.isNull() and self._canvas_view_kind == "processing":
+            self._processing_view_state = self._capture_view_transform()
+        if (
+            hasattr(self, "background_border_preview_timer")
+            and self.background_border_preview_timer.isActive()
+        ):
+            self.background_border_preview_timer.stop()
+            try:
+                self._refresh_background_border_preview()
+            except Exception:
+                self.background_border_preview_timer.start()
+        controller = getattr(self, "processing_controller", None)
+        if (
+            controller is not None
+            and controller.document() is self.processing_document
+            and controller.has_pending()
+        ):
+            controller.accept_pending_as_history()
+        self._capture_processing_session(detach_feather=True)
+        comp = self._rebuild_locked_composition_if_stale()
+        self.background_source_pixmap = None
+        self._set_background_mask_edit(None)
+        self.photo_view.background_mask = None
+        self.photo_document = comp
+        self._editing_processing_while_locked = False
+        if comp is not None and controller is not None:
+            controller.set_document(comp)
+            self._processing_preview_active = False
+
+    def lock_composition(self):
+        self.finish_background_brush()
+        if self._defer_until_brush_finished("lock-composition", self.lock_composition):
+            return
+
+        view = self.photo_view
+        if self.processing_document is not None:
+            if self._canvas_view_kind == "processing" and not view.pixmap.isNull():
+                self._processing_view_state = self._capture_view_transform()
+            self._flush_processing_for_markup(disable_brush=True)
+            self._capture_processing_session(detach_feather=True)
+            prepared_pixmap = self._render_markup_pixmap()
+            view.update_photo_pixels(prepared_pixmap)
+            if self._canvas_view_kind == "processing" and self._markup_view_state is not None:
+                self._restore_view_transform(self._markup_view_state)
+            self._canvas_view_kind = "markup"
+        else:
+            prepared_pixmap = view.pixmap.copy()
+
+        # Создаём кадрированную композицию по подготовленному изображению и рамке.
+        format_info = self.format_combo.currentData()
+        corner_settings = self._capture_corner_settings()
+        comp_doc = self._build_composition_document(
+            prepared_pixmap,
+            view.crop_rect,
+            format_info,
+            corner_settings,
+            update_protected_mask=True,
+        )
+        if comp_doc is None:
+            QMessageBox.warning(
+                self,
+                "Создание рабочей копии",
+                "Не удалось создать рабочую копию фотографии."
+            )
+            return
+
+        self.markup_state_before_lock = self._snapshot_markup_view_state(prepared_pixmap)
+        self._markup_view_state = self._capture_view_transform()
+        self._locked_markup_snapshot = {
+            "crop_rect": QRectF(view.crop_rect),
+            "markup_ops": copy.deepcopy(getattr(view, "_markup_ops", [])),
+            "export_format": copy.deepcopy(format_info),
+            "corner": copy.deepcopy(corner_settings),
+        }
+
+        self.composition_document = comp_doc
+        self._composition_initial_revision = comp_doc.revision
+        self._composition_initial_fingerprint = self._background_document_fingerprint(comp_doc)
+        self._composition_source_state = (
+            (self.processing_document.document_id, self.processing_document.revision)
+            if self.processing_document is not None
+            else None
+        )
+        self._combo_format_when_locked = copy.deepcopy(format_info)
+        self._editing_processing_while_locked = False
+        self._restored_legacy_composition = False
+        self.photo_document = comp_doc
+        # Подключаем контроллер к зафиксированному документу для совместимости
+        # с инструментами, вызываемыми напрямую после фиксации.
+        self.processing_controller.set_document(comp_doc)
         self._processing_preview_active = False
         self._export_size = None
         self._export_cache = None
         working_pixmap = QPixmap.fromImage(
-            self.composite_renderer.render(self.photo_document)
+            self.composite_renderer.render(comp_doc)
         )
 
-        state = self.markup_state_before_lock
         self.markup_saved_zoom = view.zoom
         self.markup_saved_pan_x = view.pan_offset.x()
         self.markup_saved_pan_y = view.pan_offset.y()
 
-        # Рабочая копия отдельна от исходника и становится предпросмотром.
+        # Готовая композиция становится предпросмотром зафиксированного результата.
         self.working_pixmap = working_pixmap.copy()
         self.current_pixmap = working_pixmap.copy()
         self.update_file_preview(self.working_pixmap)
 
-        # Готовая композиция — новая рабочая фотография: вписываем её целиком.
-        # Исходное положение разметки сохранено выше для «Вернуться».
         view.update_photo_pixels(working_pixmap.copy())
         view.fit_photo()
+        self._canvas_view_kind = "locked"
         self.background_source_pixmap = None
         self._set_background_mask_edit(None)
         view.background_mask = None
         view.composition_locked = True
+        view.set_markup_enabled(False)
+        view.set_processing_active(False)
         view.update()
 
-        self.left_eye_button.setEnabled(False)
-        self.right_eye_button.setEnabled(False)
-        self.head_top_button.setEnabled(False)
-        self.chin_button.setEnabled(False)
-        self.align_eyes_button.setEnabled(False)
-        self.align_vertical_button.setEnabled(False)
-        self.reset_marks_button.setEnabled(False)
-        self.detect_button.setEnabled(False)
-        self.top_margin_input.setEnabled(False)
-        self.bottom_margin_input.setEnabled(False)
-        self.apply_margins_button.setEnabled(False)
-        self.lock_composition_button.setEnabled(False)
+        self._set_markup_controls_enabled(False)
         self.unlock_composition_button.setEnabled(True)
 
-        self.change_mode("processing")
+        # Остаёмся на этапе разметки с предпросмотром зафиксированной композиции,
+        # чтобы пользователь мог сразу перейти к печати, экспорту или вернуться к правкам.
+        if hasattr(self, "processing_dock"):
+            self.processing_dock.hide()
+        self.markup_dock.show()
+        self.markup_dock.raise_()
+        if self.mode_combo.currentText() != "Разметка":
+            self.mode_combo.blockSignals(True)
+            self.mode_combo.setCurrentText("Разметка")
+            self.mode_combo.blockSignals(False)
+        self._sync_mode_actions("markup")
+        self._update_processing_brush_cursor()
         self.statusBar().showMessage(
-            "Рабочая копия создана. Исходная фотография не изменена."
+            "Композиция зафиксирована. Можно перейти к печати, экспорту или вернуться к разметке/обработке."
         )
 
     # ------------------------------------------------------------------
@@ -7537,6 +8414,13 @@ class PhotoStudio(QMainWindow):
             self.working_pixmap = pixmap.copy()
             self._background_composite_cache = None
             self.update_file_preview(pixmap)
+        if (
+            getattr(self.photo_view, "markup_enabled", False)
+            and not getattr(self.photo_view, "composition_locked", False)
+        ):
+            pixmap = self.photo_view.apply_markup_ops(
+                pixmap, getattr(self.photo_view, "_markup_ops", [])
+            )
         self.photo_view.update_photo_pixels(pixmap)
 
     def _refresh_processing_view(self):
@@ -7566,37 +8450,82 @@ class PhotoStudio(QMainWindow):
         self._background_composite_cache = None
         self._forget_print_photo()
 
-    def _has_unsaved_processing(self):
-        if self.photo_document is None:
+    @staticmethod
+    def _document_has_processing_edits(document):
+        if document is None:
             return False
-        controller = getattr(self, "processing_controller", None)
-        if controller is not None and controller.has_pending():
-            return True
-        if getattr(self, "_last_exported_doc_state", None) == (
-            self.photo_document.document_id,
-            self.photo_document.revision,
-        ):
-            return False
-        for layer in self.photo_document.layers:
+        for layer in document.layers:
             if layer.metadata.get("role") == "clothing":
                 return True
             if not is_neutral_recipe(layer.metadata.get(RECIPE_KEY)):
                 return True
         return False
 
-    def _confirm_discard_processing(self, title, text):
+    def _has_unsaved_processing(self, *, post_lock_only=False):
+        controller = getattr(self, "processing_controller", None)
+        if post_lock_only:
+            comp = self.composition_document
+            if comp is None:
+                return False
+            if controller is not None and controller.document() is comp and controller.has_pending():
+                return True
+            if getattr(self, "_last_exported_doc_state", None) == (
+                comp.document_id,
+                comp.revision,
+            ):
+                return False
+            return self._document_has_processing_edits(comp)
+
+        if self.photo_document is None and self.processing_document is None:
+            return False
+        if controller is not None and controller.has_pending():
+            return True
+
+        comp = self.composition_document
+        if comp is not None and self._has_post_lock_edits():
+            if getattr(self, "_last_exported_doc_state", None) != (
+                comp.document_id,
+                comp.revision,
+            ) and self._document_has_processing_edits(comp):
+                return True
+
+        proc = self.processing_document
+        if proc is not None:
+            if getattr(self, "_last_exported_processing_state", None) != (
+                proc.document_id,
+                proc.revision,
+            ) and self._document_has_processing_edits(proc):
+                return True
+            return False
+
+        doc = self.photo_document
+        if doc is None:
+            return False
+        if getattr(self, "_last_exported_doc_state", None) == (
+            doc.document_id,
+            doc.revision,
+        ):
+            return False
+        return self._document_has_processing_edits(doc)
+
+    def _confirm_discard_processing(self, title, text, *, post_lock_only=False):
         """Защита от потери несохранённой обработки.
 
         Возвращает True, если можно продолжить (нет обработки, результат
         сохранён или пользователь явно отказался), False — если отменить.
         """
-        if not self._has_unsaved_processing():
+        if not self._has_unsaved_processing(post_lock_only=post_lock_only):
             return True
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Question)
         box.setWindowTitle(title)
         box.setText(text)
-        save_btn = box.addButton("Сохранить результат", QMessageBox.ButtonRole.AcceptRole)
+        save_label = (
+            "Сохранить результат"
+            if self.photo_view.composition_locked
+            else "Сохранить проект"
+        )
+        save_btn = box.addButton(save_label, QMessageBox.ButtonRole.AcceptRole)
         box.addButton("Отменить", QMessageBox.ButtonRole.RejectRole)
         discard_btn = box.addButton(
             "Продолжить без сохранения", QMessageBox.ButtonRole.DestructiveRole
@@ -7604,9 +8533,13 @@ class PhotoStudio(QMainWindow):
         box.exec()
         clicked = box.clickedButton()
         if clicked is save_btn:
-            self._last_export_succeeded = False
-            self.export_composition()
-            return bool(getattr(self, "_last_export_succeeded", False))
+            if self.photo_view.composition_locked:
+                self._last_export_succeeded = False
+                self.export_composition()
+                return bool(getattr(self, "_last_export_succeeded", False))
+            self._last_project_save_succeeded = False
+            self.save_project()
+            return bool(getattr(self, "_last_project_save_succeeded", False))
         if clicked is discard_btn:
             return True
         return False
@@ -7640,7 +8573,7 @@ class PhotoStudio(QMainWindow):
         active = False
         radius = None
         softness = 0.0
-        if controller.document() is not None and view.composition_locked:
+        if controller.document() is not None and view.is_processing_active():
             tool = controller.active_tool()
             sec = controller.active_section()
             if tool == "warp_brush" and sec == "warp":
@@ -7679,7 +8612,7 @@ class PhotoStudio(QMainWindow):
         section = getattr(self, "processing_section", None)
         if controller is None or section is None or controller.document() is None:
             return False
-        if not self.photo_view.composition_locked:
+        if not self.photo_view.is_processing_active():
             return False
         sec_id = controller.active_section()
         tool_id = controller.active_tool()
@@ -7786,23 +8719,91 @@ class PhotoStudio(QMainWindow):
     def unlock_composition(self):
         self.finish_background_brush()
         if self._defer_until_brush_finished("unlock-composition", self.unlock_composition):
-            return
-        if not self._confirm_discard_processing(
-            "Вернуться к исходной фотографии",
-            "Подтверждённая обработка рабочей копии будет потеряна. "
-            "Сохранить результат перед возвратом?",
-        ):
-            return
+            return False
+        # Снятие фиксации сохраняет всю полнокадровую обработку (слои, рецепты,
+        # маски, историю). Подтверждение требуется только при правках, сделанных
+        # напрямую поверх кадрированной копии после фиксации (или в legacy-проекте).
+        if self._has_post_lock_edits():
+            if not self._confirm_discard_processing(
+                "Вернуться к разметке",
+                "Изменения, выполненные поверх зафиксированной кадрированной копии, "
+                "будут потеряны. Сохранить результат перед возвратом?",
+                post_lock_only=True,
+            ):
+                return False
+
+        prev_output = self.composition_document or self.photo_document
+        baseline_format = (
+            self._combo_format_when_locked
+            if self._combo_format_when_locked is not None
+            else (prev_output.metadata.get("export_format") if prev_output is not None else None)
+        )
         format_changed = (
-            self.photo_document is not None
-            and self.photo_document.metadata.get("export_format")
-            != self.format_combo.currentData()
+            prev_output is not None
+            and baseline_format != self.format_combo.currentData()
         )
         state = self.markup_state_before_lock
         view = self.photo_view
 
+        # Если пользователь уже редактировал полнокадровый документ в режиме
+        # «Обработка» при активной фиксации, фиксируем свежие правки в сессии.
+        if self._editing_processing_while_locked and self.processing_document is not None:
+            if self._canvas_view_kind == "processing" and not view.pixmap.isNull():
+                self._processing_view_state = self._capture_view_transform()
+            self._flush_processing_for_markup(disable_brush=True)
+            self._capture_processing_session(detach_feather=False)
+        elif self.processing_document is not None and self._processing_session is not None:
+            self._restore_processing_session(emit_preview=False)
+        elif hasattr(self, "original_pixmap") and not self.original_pixmap.isNull():
+            # Разблокировка legacy-проекта, сохранённого без полнокадрового документа.
+            self.processing_document = self._create_processing_document(
+                self.original_pixmap, self.current_photo_path
+            )
+            self.photo_document = self.processing_document
+            self.background_source_pixmap = None
+            self._set_background_mask_edit(None)
+            self.background_protected_mask = None
+            view.background_mask = None
+            if getattr(self, "processing_controller", None) is not None:
+                self.processing_controller.set_document(self.processing_document)
+            self._capture_processing_session(detach_feather=False)
+        else:
+            self.photo_document = None
+            self.working_pixmap = None
+            self.background_source_pixmap = None
+            self._set_background_mask_edit(None)
+            self.background_protected_mask = None
+            view.background_mask = None
+            if getattr(self, "processing_controller", None) is not None:
+                self.processing_controller.set_document(None)
+
+        self.markup_state_before_lock = None
+        self._locked_markup_snapshot = None
+        self.composition_document = None
+        self._composition_initial_revision = None
+        self._composition_initial_fingerprint = None
+        self._composition_source_state = None
+        self._combo_format_when_locked = None
+        self._editing_processing_while_locked = False
+        self._restored_legacy_composition = False
+        self._export_size = None
+        self._export_cache = None
+        self._forget_print_photo()
+        self._processing_preview_active = False
+
+        if view.background_brush_enabled:
+            self.set_background_brush_type(view.background_brush_type, False)
+        controller = getattr(self, "processing_controller", None)
+        if controller is not None:
+            controller.set_active_tool(None)
+
         if state is not None:
-            restored_pixmap = state["pixmap"].copy()
+            markup_ops = copy.deepcopy(state.get("markup_ops", []))
+            view._markup_ops = markup_ops
+            if self.processing_document is not None:
+                restored_pixmap = self._render_markup_pixmap(ops=markup_ops)
+            else:
+                restored_pixmap = state["pixmap"].copy()
             view.update_photo_pixels(restored_pixmap)
             self.current_pixmap = restored_pixmap.copy()
             view.crop_rect = QRectF(state["crop_rect"])
@@ -7822,23 +8823,10 @@ class PhotoStudio(QMainWindow):
             view.margin_fit_applied = state["margin_fit_applied"]
             view.show_markup_points = state["show_markup_points"]
             view.set_tool(state["active_tool"])
+            self._markup_view_state = self._capture_view_transform()
+            self._canvas_view_kind = "markup"
             self.update_file_preview(restored_pixmap)
 
-        self.markup_state_before_lock = None
-        self.photo_document = None
-        self._export_size = None
-        self._export_cache = None
-        self._processing_preview_active = False
-        if getattr(self, "processing_controller", None) is not None:
-            self.processing_controller.set_document(None)
-        if getattr(self, "processing_section", None) is not None:
-            self.processing_section.before_after_button.setChecked(False)
-        self.working_pixmap = None
-        self.background_source_pixmap = None
-        self._set_background_mask_edit(None)
-        self.background_protected_mask = None
-        view.background_mask = None
-        self.set_background_brush_type(view.background_brush_type, False)
         view.composition_locked = False
         if format_changed:
             # Новый выбор не менял зафиксированный документ. Применяем его
@@ -7846,24 +8834,15 @@ class PhotoStudio(QMainWindow):
             self.on_format_selected(self.format_combo.currentIndex())
         view.update()
 
-        self.left_eye_button.setEnabled(True)
-        self.right_eye_button.setEnabled(True)
-        self.head_top_button.setEnabled(True)
-        self.chin_button.setEnabled(True)
-        self.align_eyes_button.setEnabled(True)
-        self.align_vertical_button.setEnabled(True)
-        self.reset_marks_button.setEnabled(True)
-        self.detect_button.setEnabled(True)
-        self.top_margin_input.setEnabled(True)
-        self.bottom_margin_input.setEnabled(True)
-        self.apply_margins_button.setEnabled(True)
-        self.lock_composition_button.setEnabled(True)
+        self._set_markup_controls_enabled(True)
         self.unlock_composition_button.setEnabled(False)
 
         self.change_mode("markup")
+        self._refresh_history_panel()
         self.statusBar().showMessage(
-            "Предыдущая композиция восстановлена. Разметка снова доступна."
+            "Разметка снова доступна. Выполненная обработка сохранена."
         )
+        return True
     def reset_markup(self):
         self.photo_view.reset_marks()
 
@@ -8907,11 +9886,11 @@ class PhotoStudio(QMainWindow):
         self.load_folder_images(self.current_folder)
 
     def load_photo(self, path):
-        # Э5: защита подтверждённой обработки при открытии другого фото.
-        if self.photo_document is not None and self.photo_view.composition_locked:
+        # Защита несохранённой обработки при открытии другого фото (как до, так и после фиксации).
+        if self.photo_document is not None or self.processing_document is not None:
             if not self._confirm_discard_processing(
                 "Открыть другую фотографию",
-                "Текущая рабочая копия с обработкой будет закрыта. "
+                "Текущая обработка фотографии будет закрыта. "
                 "Сохранить результат перед открытием другой фотографии?",
             ):
                 return
@@ -8936,14 +9915,33 @@ class PhotoStudio(QMainWindow):
             )
             return
         with trace.stage("reset_state"):
+            prev_output = self.composition_document or self.photo_document
             format_changed = (
-                self.photo_document is not None
-                and self.photo_document.metadata.get("export_format")
+                self.photo_view.composition_locked
+                and prev_output is not None
+                and prev_output.metadata.get("export_format")
                 != self.format_combo.currentData()
             )
             self.photo_document = None
+            self.processing_document = None
+            self.composition_document = None
+            self._processing_session = None
+            self._locked_markup_snapshot = None
+            self._composition_initial_revision = None
+            self._composition_initial_fingerprint = None
+            self._composition_source_state = None
+            self._combo_format_when_locked = None
+            self._editing_processing_while_locked = False
+            self._restored_legacy_composition = False
+            self._processing_view_state = None
+            self._markup_view_state = None
+            self._canvas_view_kind = "processing"
+            self._last_exported_doc_state = None
+            self._last_exported_processing_state = None
+            self._background_mask_layer_written = False
             self._export_size = None
             self._export_cache = None
+            self._forget_print_photo()
             self._processing_preview_active = False
             if getattr(self, "processing_controller", None) is not None:
                 self.processing_controller.set_document(None)
@@ -8951,8 +9949,7 @@ class PhotoStudio(QMainWindow):
                 self.processing_section.before_after_button.setChecked(False)
             self.current_photo_path = path
             self.current_pixmap = pixmap
-            # Для новой фотографии рабочая копия ещё не создана.
-            self.working_pixmap = None
+            self.working_pixmap = pixmap.copy()
             self.markup_state_before_lock = None
 
             # Сбрасываем сохранённое положение предыдущей фотографии.
@@ -8987,50 +9984,37 @@ class PhotoStudio(QMainWindow):
             self.photo_view.set_photo(pixmap)
             if format_changed:
                 self.on_format_selected(self.format_combo.currentIndex())
+            # Сразу создаём полнокадровый рабочий документ: обработка доступна
+            # без предварительной разметки глаз, макушки или подбородка.
+            self.processing_document = self._create_processing_document(pixmap, path)
+            self.photo_document = self.processing_document
+            if getattr(self, "processing_controller", None) is not None:
+                self.processing_controller.set_document(self.processing_document)
+            self._capture_processing_session(detach_feather=False)
 
         with trace.stage("reset_controls"):
-            # Снимаем блокировки кнопок, оставшиеся от предыдущей фотографии.
-            for button in (
-                self.detect_button,
-                self.left_eye_button,
-                self.right_eye_button,
-                self.head_top_button,
-                self.chin_button,
-                self.align_eyes_button,
-                self.align_vertical_button,
-                self.reset_marks_button,
-                self.apply_margins_button,
-            ):
-                button.setEnabled(True)
-
-            is_gost = (
-                self.current_markup_type == "Разметка по трём точкам (ГОСТ)"
-            )
-            self.top_margin_input.setEnabled(True)
-            self.bottom_margin_input.setEnabled(not is_gost)
-            self.head_size_input.setEnabled(not is_gost)
-            self.face_size_input.setEnabled(is_gost)
+            # Снимаем блокировки кнопок разметки, оставшиеся от предыдущей фотографии.
+            self._set_markup_controls_enabled(True)
             self.margin_fit_status.setText("Поля ещё не применены")
             self.set_markup_tool("move")
 
-            # Для новой фотографии разрешаем разметку.
+            # Точки разметки остаются пустыми; пользователь перейдёт к ним позже
+            # (или сразу пропустит обработку для качественной фотографии).
             self.photo_view.composition_locked = False
             self.photo_view.show_markup_points = True
-        
-            # Восстанавливаем кнопки разметки для новой фотографии.
-            self.lock_composition_button.setEnabled(True)
             self.unlock_composition_button.setEnabled(False)
 
-        # Возвращаем интерфейс в режим разметки.
+        # Сразу переводим интерфейс в режим обработки фотографии.
         with trace.stage("switch_mode"):
-            self.change_mode("markup")
-        
+            self.change_mode("processing")
+
         with trace.stage("scale_preview"):
-            self.update_file_preview(pixmap)
+            self.update_file_preview(self.current_pixmap)
         trace.set_result(width=pixmap.width(), height=pixmap.height())
         self.statusBar().showMessage(
             f"Открыто: {os.path.basename(path)} "
-            f"({pixmap.width()} × {pixmap.height()} пикселей)"
+            f"({pixmap.width()} × {pixmap.height()} пикселей). "
+            "Можно приступать к обработке или сразу перейти к разметке."
         )
 
     def update_file_preview(self, pixmap):

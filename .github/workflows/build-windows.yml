@@ -70,6 +70,7 @@ jobs:
             tests/test_diagnostics.py `
             tests/test_engine_locality.py `
             tests/test_layer_mouse_interaction.py `
+            tests/test_processing_first_workflow.py `
             tests/test_recovery.py `
             tests/test_project_file.py `
             tests/test_psphoto.py -v 2>&1 | ForEach-Object { "$_" })

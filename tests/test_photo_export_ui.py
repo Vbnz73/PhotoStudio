@@ -517,7 +517,9 @@ class ExportUiTests(unittest.TestCase):
         self.assertEqual(self.window.photo_document.metadata["export_format"]["width"], 30)
         self.select_format("custom:export-test-format")
         self.window.load_photo(str(self.source_path))
-        self.assertIsNone(self.window.photo_document)
+        self.assertIsNotNone(self.window.photo_document)
+        self.assertIsNone(self.window.composition_document)
+        self.assertFalse(self.window.photo_view.composition_locked)
         self.assertEqual((self.window.photo_view.format_width_mm,
                           self.window.photo_view.format_height_mm), (35, 45))
 

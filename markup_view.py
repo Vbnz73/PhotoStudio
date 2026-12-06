@@ -85,8 +85,10 @@ class MarkupView(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.pixmap = QPixmap()
         self._next_photo_paint_trace = None
-        self.rotation_angle = 0.0        
+        self.rotation_angle = 0.0
+        self._markup_ops = []
         self.markup_enabled = False
+        self.processing_active = False
         self.composition_locked = False
         self.active_tool = "move"
         # Э5: обработчик штрихов пластики/ретуши и провайдер рамки выбранного слоя.
@@ -293,6 +295,8 @@ class MarkupView(QWidget):
         # Новая фотография начинает независимую сессию разметки.
         # Настройки выбранного формата (пропорции и уголок) сохраняются.
         self.rotation_angle = 0.0
+        self._markup_ops = []
+        self.processing_active = False
         self.composition_locked = False
         self.active_tool = "move"
         self.show_markup_points = True
@@ -490,6 +494,63 @@ class MarkupView(QWidget):
         # are refined off-thread and replace it as soon as the result arrives.
         return base_path
 
+    @staticmethod
+    def apply_markup_ops(pixmap, ops):
+        """Повторить геометрические операции этапа разметки поверх нового рендера."""
+        if pixmap is None or pixmap.isNull() or not ops:
+            return pixmap
+        result = pixmap
+        for op in ops:
+            if not op:
+                continue
+            kind = op[0]
+            if kind == "rotate_raw":
+                transform = QTransform()
+                transform.rotate(float(op[1]))
+                result = result.transformed(
+                    transform,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            elif kind == "rotate_white":
+                transform = QTransform()
+                transform.rotate(float(op[1]))
+                transformed = result.transformed(
+                    transform,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                rotated = QPixmap(transformed.size())
+                rotated.fill(QColor("white"))
+                painter = QPainter(rotated)
+                painter.drawPixmap(QPointF(0, 0), transformed)
+                painter.end()
+                result = rotated
+            elif kind == "rotate_and_pad_x":
+                rotation_delta = float(op[1])
+                new_width = int(op[2])
+                draw_x = float(op[3])
+                transform = QTransform()
+                transform.rotate(rotation_delta)
+                transformed = result.transformed(
+                    transform,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                rotated = QPixmap(transformed.size())
+                rotated.fill(QColor("white"))
+                painter = QPainter(rotated)
+                painter.drawPixmap(QPointF(0, 0), transformed)
+                painter.end()
+                canvas_width = max(
+                    new_width,
+                    int(math.ceil(draw_x + rotated.width())),
+                )
+                canvas = QPixmap(canvas_width, rotated.height())
+                canvas.fill(QColor("white"))
+                painter = QPainter(canvas)
+                painter.drawPixmap(QPointF(draw_x, 0), rotated)
+                painter.end()
+                result = canvas
+        return result
+
     def rotate_photo(self, angle):
         if self.pixmap.isNull():
             return
@@ -500,6 +561,7 @@ class MarkupView(QWidget):
             transform,
             Qt.TransformationMode.SmoothTransformation
         )
+        self._markup_ops.append(["rotate_raw", float(self.rotation_angle)])
         self.left_eye = None
         self.right_eye = None
         self.face_rect = None
@@ -587,6 +649,7 @@ class MarkupView(QWidget):
 
         self.pixmap = rotated_pixmap
         self.rotation_angle -= angle
+        self._markup_ops.append(["rotate_white", float(-angle)])
 
         # Кадр может выходить за пределы фотографии; не меняем его размер
         # и положение после выравнивания.
@@ -704,13 +767,29 @@ class MarkupView(QWidget):
 
         self.pixmap = canvas
         self.rotation_angle += rotation_delta
+        self._markup_ops.append([
+            "rotate_and_pad_x",
+            float(rotation_delta),
+            int(new_width),
+            float(draw_x),
+        ])
 
         self.update()
         return True
         
     def set_markup_enabled(self, enabled):
-        self.markup_enabled = enabled
+        self.markup_enabled = bool(enabled)
         self.update()
+
+    def set_processing_active(self, active):
+        self.processing_active = bool(active)
+        self.update()
+
+    def is_processing_active(self):
+        return (
+            not self.markup_enabled
+            and (bool(self.processing_active) or bool(self.composition_locked))
+        )
 
     def set_tool(self, tool):
         self.active_tool = tool
@@ -1006,16 +1085,17 @@ class MarkupView(QWidget):
         else:
             self._edge_outline_requested = None
 
-        if (self.composition_locked and self.processing_brush_cursor is not None
+        processing_ready = self.is_processing_active()
+        if (processing_ready and self.processing_brush_cursor is not None
                 and not self._space_down and self._service_visible()
                 and self._last_cursor_view_pos is not None):
             self._paint_processing_brush_cursor(painter, target)
 
-        if (self.composition_locked and self.alpha_overlay is not None
+        if (processing_ready and self.alpha_overlay is not None
                 and self._service_visible()):
             self._paint_alpha_overlay(painter, target)
 
-        if self.composition_locked and self.layer_overlay_provider is not None:
+        if processing_ready and self.layer_overlay_provider is not None:
             self.layer_overlay_provider(painter)
 
         if not self.markup_enabled or self.crop_rect.isEmpty():
@@ -1933,6 +2013,8 @@ class MarkupView(QWidget):
         if (
             event.button() == Qt.MouseButton.LeftButton
             and self.double_click_callback is not None
+            and self.markup_enabled
+            and not self.composition_locked
         ):
             self.double_click_callback()
             return

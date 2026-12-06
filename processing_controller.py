@@ -120,6 +120,51 @@ class ProcessingController(QObject):
         self.state_changed.emit()
         self._emit_preview()
 
+    def capture_session(self) -> Dict:
+        """Снять снимок сессии обработки вместе с полной историей документа."""
+        self.accept_pending_as_history()
+        entries, index = self._history.export_state()
+        return {
+            "document": self._document,
+            "active_layer": self._active_layer,
+            "active_section": self._active_section,
+            "before_after": bool(self._before_after),
+            "eraser_mode": self._eraser_mode,
+            "history_entries": entries,
+            "history_index": index,
+        }
+
+    def restore_session(self, session: Dict, *, emit_preview: bool = True) -> None:
+        """Восстановить ранее сохранённую сессию обработки без потери истории."""
+        self._document = session.get("document")
+        self._pending = {}
+        self._preview = None
+        self._preview_doc_key = None
+        self._active_tool = None
+        self._before_after = bool(session.get("before_after", False))
+        self._eraser_mode = session.get("eraser_mode", "erase")
+        section = session.get("active_section", "develop")
+        self._active_section = section if section in SECTIONS else "develop"
+        active_layer = session.get("active_layer")
+        if (
+            self._document is not None
+            and active_layer is not None
+            and any(layer.layer_id == active_layer for layer in self._document.layers)
+        ):
+            self._active_layer = active_layer
+        else:
+            self._active_layer = self._default_layer()
+        self._history.restore_state(
+            session.get("history_entries", []),
+            session.get("history_index", 0),
+            notify=False,
+        )
+        self._rebuild_preview()
+        self.state_changed.emit()
+        self.history_changed.emit()
+        if emit_preview:
+            self._emit_preview()
+
     # ---- единая история документа ---------------------------------------
     def history(self) -> DocumentHistory:
         return self._history
