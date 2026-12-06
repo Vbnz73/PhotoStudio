@@ -261,13 +261,16 @@ def run_isolated_smoke_test(
             cwd=str(tmp_path),
             env=env,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
         log_text = smoke_log.read_text(encoding="utf-8", errors="replace") if smoke_log.is_file() else ""
+        stdout_text = (proc.stdout or "").strip()
+        stderr_text = (proc.stderr or "").strip()
         combined = "\n".join(
-            part for part in (log_text.strip(), proc.stdout.strip(), proc.stderr.strip()) if part
+            part for part in (log_text.strip(), stdout_text, stderr_text) if part
         )
         ok = proc.returncode == 0 and "PHOTOSTUDIO_SMOKE_OK" in log_text
         return ok, f"returncode={proc.returncode}\n{combined}".strip()
