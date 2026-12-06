@@ -1,5 +1,20 @@
 import sys
 import os
+
+
+def _configure_stdio_utf8() -> None:
+    """Prevent UnicodeEncodeError when stdout/stderr use cp1252/cp866 on Windows."""
+    for name in ("stdout", "stderr", "__stdout__", "__stderr__"):
+        stream = getattr(sys, name, None)
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+_configure_stdio_utf8()
+
 import ctypes
 from ctypes import wintypes
 import shutil
