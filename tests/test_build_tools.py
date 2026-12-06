@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -260,6 +262,22 @@ class OnedirVerifierAndPackagerTests(unittest.TestCase):
             "actions/upload-artifact@v4",
         ):
             self.assertIn(needle, text)
+
+    def test_run_isolated_smoke_test_handles_none_stdio(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = _make_valid_onedir_bundle(Path(tmp))
+
+            def fake_run(cmd, **kwargs):
+                self.assertEqual(kwargs.get("encoding"), "utf-8")
+                self.assertEqual(kwargs.get("errors"), "replace")
+                log_path = Path(cmd[cmd.index("--smoke-log") + 1])
+                log_path.write_text("formats=70\nPHOTOSTUDIO_SMOKE_OK\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout=None, stderr=None)
+
+            with patch.object(verify_onedir_build.subprocess, "run", side_effect=fake_run):
+                ok, details = verify_onedir_build.run_isolated_smoke_test(bundle, in_place=True)
+            self.assertTrue(ok, details)
+            self.assertIn("PHOTOSTUDIO_SMOKE_OK", details)
 
 
 if __name__ == "__main__":

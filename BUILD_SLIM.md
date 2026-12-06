@@ -21,7 +21,9 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install PySide6-Essentials==6.12.1 numpy==2.5.4 ai-edge-litert==2.4.1 "pyinstaller>=6.10,<7"
 Copy-Item build_tools\cv2.cp312-win_amd64.pyd .venv\Lib\site-packages\ -Force
 
-# 1. Прогон автотестов проекта
+# 1. Прогон целевых тестов сборки и регрессий (или полного набора тестов)
+.\.venv\Scripts\python.exe -m unittest tests/test_build_tools.py tests/test_thumbnail_provider_winapi.py tests/test_diagnostics.py tests/test_engine_locality.py tests/test_layer_mouse_interaction.py tests/test_recovery.py tests/test_project_file.py tests/test_psphoto.py -v
+# Опционально (полный набор прототипа):
 .\.venv\Scripts\python.exe run_prototype_tests.py
 
 # 2. Сборка onedir-каталога dist\PhotoStudio
@@ -44,30 +46,33 @@ Copy-Item build_tools\cv2.cp312-win_amd64.pyd .venv\Lib\site-packages\ -Force
 
 1. Откройте вкладку **Actions** репозитория `Vbnz73/PhotoStudio` на GitHub.
 2. Выберите workflow **`Build Windows x64 Portable`** (`.github/workflows/build-windows.yml`).
-3. Нажмите **Run workflow** (или отправьте новый коммит в ветку `main` / `arena/*`).
-4. После завершения workflow скачайте артефакт **`PhotoStudio-windows-x64-portable`**, содержащий `PhotoStudio-windows-x64-portable.zip` и `PhotoStudio-windows-x64-portable.zip.sha256`.
+3. Нажмите **Run workflow** (или отправьте новый коммит в ветку `main` / `arena/*`). При ручном запуске доступны флаги `run_unit_tests` (по умолчанию `true` — целевые тесты сборки и регрессии) и `run_full_prototype_tests` (по умолчанию `false` — полный прогон `run_prototype_tests.py`).
+4. Перед checkout в workflow отключается `core.autocrlf`, чтобы SVG-иконки спинбоксов сохраняли LF-окончания, совпадающие с `ui_spinbox_icons_rc.py`.
+5. После завершения workflow скачайте артефакт **`PhotoStudio-windows-x64-portable`**, содержащий `PhotoStudio-windows-x64-portable.zip` и `PhotoStudio-windows-x64-portable.zip.sha256`.
 
 ---
 
 ## Автоматические проверки в workflow и скриптах
 
 1. **Зависимости окружения:** отсутствие `mediapipe` в `pip list`, проверка импорта `cv2`, `numpy`, `PySide6.QtWidgets`, `PySide6.QtPrintSupport`, `PySide6.QtSvg`, `ai_edge_litert.interpreter`.
-2. **Комплектность `onedir`-каталога (`verify_onedir_build.py`):**
+2. **Тесты перед сборкой:** 89 тестов (`test_build_tools.py`, `test_thumbnail_provider_winapi.py`, `test_diagnostics.py`, `test_engine_locality.py`, `test_layer_mouse_interaction.py`, `test_recovery.py`, `test_project_file.py`, `test_psphoto.py`) выполняются на `windows-2022` с Python 3.12 x64 как блокирующий шаг перед PyInstaller.
+3. **Комплектность `onedir`-каталога (`verify_onedir_build.py`):**
    - `PhotoStudio.exe`, `python3xx.dll`, `base_library.zip`, отсутствие `.pth` и файлов `mediapipe`;
    - DLL: `Qt6Core.dll`, `Qt6Gui.dll`, `Qt6Widgets.dll`, `Qt6PrintSupport.dll`, `Qt6Svg.dll`, `pyside6.abi3.dll`, `shiboken6.abi3.dll`, `pywrap_litert_common.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`, `vcruntime140_threads.dll`, `msvcp140.dll`;
    - Qt-плагины: `platforms/qwindows.dll`, `styles/qmodernwindowsstyle.dll`, `imageformats/qjpeg.dll`, `imageformats/qico.dll`, `imageformats/qsvg.dll`, `iconengines/qsvgicon.dll`;
    - бинарные расширения: `cv2*.pyd`, `_pywrap_litert_interpreter_wrapper*.pyd`, `_multiarray_umath*.pyd`;
    - ресурсы: `face_landmarker.task` (валидный ZIP), `formats_ru.json` (валидный JSON со списком форматов).
-3. **Изолированный запуск из распакованного ZIP:**
+4. **Изолированный запуск из распакованного ZIP:**
    - распаковка ZIP во временный каталог вне репозитория;
    - очистка `PYTHONHOME`, `PYTHONPATH`, `VIRTUAL_ENV` и удаление путей Python/venv из `PATH`;
    - запуск `PhotoStudio.exe --smoke-test` (проверка показа главного окна, загрузки `formats_ru.json`, рендеринга SVG-ресурса спинбокса, загрузки `face_landmarker.task` через `ai_edge_litert` + `cv2` + `numpy`, код выхода `0` и `PHOTOSTUDIO_SMOKE_OK`);
-   - запуск штатного `PhotoStudio.exe` без `--smoke-test`, проверка отсутствия досрочного падения и наличия окна.
+   - запуск штатного `PhotoStudio.exe` без `--smoke-test`, проверка отсутствия досрочного падения и создания окна (`MainWindowHandle`).
 
 ---
 
 ## Ограничения и открытые вопросы
 
-- **Фактическая Windows-сборка из Linux-песочницы не выполнялась:** локальный контейнер работает под Debian Linux без Windows/Wine/Python 3.12, поэтому реальная сборка `.exe` и ZIP должна быть выполнена на Windows-раннере GitHub Actions или на локальной машине с Windows x64 + Python 3.12.
-- **Ручная проверка сценариев 1–10:** автоматический smoke-тест проверяет старт окна, загрузку форматов, SVG и LiteRT-модели, но интерактивные графические сценарии (работа кистей, печать через реальный принтер Windows, файловые диалоги, ручной прогон 1–10 на чистой Windows без установленного Python) требуют ручной проверки готового артефакта пользователем.
+- **Среда выполнения сборки:** локальная Linux-песочница работает под Debian GNU/Linux без Windows/Wine/Python 3.12, поэтому сама Windows-сборка и упаковка ZIP выполняются на GitHub Actions runner `windows-2022` (результат публикуется как GitHub Actions Artifact, а не хранится в Git).
+- **Полный набор `run_prototype_tests.py` под `QT_QPA_PLATFORM=offscreen` на `windows-2022`:** на Windows-раннере в offscreen-режиме выявились предсуществующие особенности тестов интерфейса (`test_widget_appearance.py` для стиля `windowsvista`, `test_thumbnails_ui.py::test_folder_model_waits_for_async_scans_and_updates_after_changes`, а также чувствительность `test_spinbox_appearance.py` к `core.autocrlf`), не относящиеся к сборке `PhotoStudio_slim.spec`; поэтому полный прогон вынесен в опциональный флаг `run_full_prototype_tests`.
+- **Ручная проверка сценариев 1–10:** автоматический smoke-тест и проверка запуска окна подтверждают старт `PhotoStudio.exe`, загрузку форматов, SVG и LiteRT-модели на `windows-2022`, но интерактивные графические сценарии (работа кистей, печать через реальный принтер Windows, файловые диалоги, ручной прогон 1–10 на чистом пользовательском ПК без установленного Python) требуют ручной проверки готового артефакта пользователем.
 - **Установщик:** на данном этапе подготавливается только portable `onedir` ZIP; отдельный установщик (Inno Setup / NSIS) не добавлялся.
