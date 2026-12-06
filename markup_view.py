@@ -124,6 +124,8 @@ class MarkupView(QWidget):
         # подписи, направляющие, контур кисти). Экспорт от этого не зависит:
         # служебные элементы в него не входят никогда.
         self.service_elements_visible = True
+        self.layer_overlay_visible = True
+        self._interactive_preview_pixmap = None
         self._last_cursor_view_pos = None
         self.face_rect = None
         self.dragging = False
@@ -331,6 +333,7 @@ class MarkupView(QWidget):
         self.background_brush_dragging = False
         self.background_brush_last_pos = None
         self.background_mask = None
+        self._interactive_preview_pixmap = None
         self._edge_outline_requested = None
         self._edge_outline_cache.clear()
 
@@ -353,8 +356,16 @@ class MarkupView(QWidget):
     def update_photo_pixels(self, pixmap):
         # Обновляем только пиксели фотографии; координаты документа и
         # пользовательское положение области просмотра не изменяются.
+        self._interactive_preview_pixmap = None
         self.pixmap = pixmap
         self._update_image_geometry()
+        self.update()
+
+    def set_interactive_preview(self, pixmap):
+        """Временный уменьшенный предпросмотр без изменения координат холста."""
+        self._interactive_preview_pixmap = (
+            pixmap if (pixmap is not None and not pixmap.isNull()) else None
+        )
         self.update()
 
     def eventFilter(self, obj, event):
@@ -783,6 +794,7 @@ class MarkupView(QWidget):
 
     def set_processing_active(self, active):
         self.processing_active = bool(active)
+        self.layer_overlay_visible = bool(active)
         self.update()
 
     def is_processing_active(self):
@@ -1049,10 +1061,15 @@ class MarkupView(QWidget):
         self._update_image_geometry()
         target = self.image_rect
 
+        display_pixmap = (
+            self._interactive_preview_pixmap
+            if self._interactive_preview_pixmap is not None
+            else self.pixmap
+        )
         painter.drawPixmap(
             target,
-            self.pixmap,
-            QRectF(self.pixmap.rect())
+            display_pixmap,
+            QRectF(display_pixmap.rect())
         )
 
         # Отображаем удалённые участки фотографии красным цветом.

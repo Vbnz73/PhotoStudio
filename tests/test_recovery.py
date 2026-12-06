@@ -237,6 +237,7 @@ class RecoveryWindowTests(unittest.TestCase):
         self.controller.erase_stroke(120, 150, 130, 150, 15, 0.5)
         self.controller.end_gesture()
         self.window._refresh_history_panel()
+        self.assertTrue(self.window.wait_for_recovery_snapshot())
 
     def test_snapshot_written_after_history_change(self):
         self.assertFalse(recovery.snapshot_path(self.window.recovery_dir).is_file())
@@ -329,6 +330,7 @@ class RecoveryWindowTests(unittest.TestCase):
         self.controller.erase_stroke(60, 80, 70, 80, 10, 0.5)
         self.controller.end_gesture()
         self.window._refresh_history_panel()
+        self.assertTrue(self.window.wait_for_recovery_snapshot())
 
         raw = recovery.read_snapshot(self.window.recovery_dir)
         self.assertIsNotNone(raw)
@@ -376,6 +378,7 @@ class RecoveryWindowTests(unittest.TestCase):
                                      layer_id=self.controller.active_layer())
         self.controller.end_gesture()
         self.window._refresh_history_panel()
+        self.assertTrue(self.window.wait_for_recovery_snapshot())
 
         raw = recovery.read_snapshot(self.window.recovery_dir)
         self.assertEqual(raw["canvas_size"], [180, 220])
@@ -409,6 +412,7 @@ class RecoveryWindowTests(unittest.TestCase):
                                      layer_id=self.controller.active_layer())
         self.controller.end_gesture()
         self.window._refresh_history_panel()
+        self.assertTrue(self.window.wait_for_recovery_snapshot())
 
         raw = recovery.read_snapshot(self.window.recovery_dir)
         raw.pop("composition_rect", None)

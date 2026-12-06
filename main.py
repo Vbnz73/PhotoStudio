@@ -27,6 +27,7 @@ import numpy as np
 import xml.etree.ElementTree as ET
 import copy
 import uuid
+import weakref
 import concurrent.futures.thread
 from collections import OrderedDict, deque
 concurrent.futures.ThreadPoolExecutor = concurrent.futures.thread.ThreadPoolExecutor
@@ -46,7 +47,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QMenu,
     QStatusBar,
     QSizePolicy, QScrollArea, QStackedWidget, QAbstractSpinBox,
-    QTextEdit, QPlainTextEdit,
+    QGridLayout, QTextEdit, QPlainTextEdit,
 )
 from PySide6.QtGui import (
     QAction, QPixmap, QImage, QPainter, QPen, QColor, QPainterPath,
@@ -96,7 +97,7 @@ from print_physical import assess_print, create_printer, print_to_printer, print
 from PySide6.QtPrintSupport import QPrintDialog
 from mask_feather import MaskFeather
 from background_brush import brush_footprint
-from background_editor import BrushSession
+from background_editor import BrushSession, _history_regions as _brush_history_regions
 from brush_geometry import brush_diameter
 from diagnostics import PhotoDiagnostics
 from ui_appearance import THEMES, ShortcutsDialog, apply_theme, themed_icon
@@ -2856,6 +2857,60 @@ class _ProcessingScrollArea(QScrollArea):
         super().ensureWidgetVisible(childWidget, xmargin, ymargin)
 
 
+class _BackgroundMaskStep:
+    """Обратимый шаг единой истории для мазка кисти фона.
+
+    Хранит только изменённые тайлы *исходной* (нерастушёванной) редактируемой
+    маски ``background_mask_edit``. При отмене/повторе обновляет сырую маску и
+    локально пересчитывает производную растушёванную маску слоя ``working-image``
+    с учётом текущей настройки «Граница», не загрязняя исходную маску.
+    """
+
+    def __init__(self, window, document_id: str, tiles):
+        self._window_ref = weakref.ref(window)
+        self.document_id = str(document_id)
+        self.tiles = tuple(
+            (
+                int(x),
+                int(y),
+                np.ascontiguousarray(before, dtype=np.uint8),
+                np.ascontiguousarray(after, dtype=np.uint8),
+            )
+            for x, y, before, after in tiles
+        )
+
+    def _apply(self, host, *, redo: bool) -> None:
+        window = self._window_ref()
+        if (
+            window is not None
+            and window.photo_document is not None
+            and window.photo_document.document_id == self.document_id
+            and window.background_mask_edit is not None
+        ):
+            update_pixmap = bool(getattr(window, "_local_brush_history_repaint", False))
+            window._apply_background_mask_tiles(
+                self.tiles, redo=redo, update_pixmap=update_pixmap
+            )
+            return
+        # Резервный путь (если редактор фона уже не привязан к документу).
+        for x, y, before, after in self.tiles:
+            patch = after if redo else before
+            host.write_mask_region(
+                "working-image",
+                (x, y, patch.shape[1], patch.shape[0]),
+                patch,
+            )
+
+    def undo(self, host) -> None:
+        self._apply(host, redo=False)
+
+    def redo(self, host) -> None:
+        self._apply(host, redo=True)
+
+    def bytes_used(self) -> int:
+        return sum(int(before.nbytes + after.nbytes) for _, _, before, after in self.tiles)
+
+
 class _ProjectDocumentView:
     """Немутирующая обёртка PhotoDocument с актуальными метаданными разметки.
 
@@ -2863,10 +2918,11 @@ class _ProjectDocumentView:
     растров и без увеличения ревизии рабочего документа обработки.
     """
 
-    def __init__(self, document, *, composition_rect, metadata):
+    def __init__(self, document, *, composition_rect, metadata, deferred_bg_raw_mask=None):
         self._document = document
         self.composition_rect = QRectF(composition_rect)
         self.metadata = metadata
+        self._deferred_bg_raw_mask = deferred_bg_raw_mask
 
     def __getattr__(self, name):
         return getattr(self._document, name)
@@ -2891,8 +2947,12 @@ class PhotoStudio(QMainWindow):
             or Path.home() / ".photostudio"
         )
         self._recovery_throttle = recovery.AutosaveThrottle(20.0)
+        self._recovery_writer = recovery.BackgroundSnapshotWriter(fast_png=True)
         self._recovery_restoring = False
         self._recovery_pending = False
+        self._markup_render_cache = None
+        self._local_brush_history_repaint = False
+        self._last_pixmap_layer_fingerprint = None
         self.setWindowTitle("Фото на документы — PhotoStudio")
 
         geometry = self.settings.value("window_geometry")
@@ -3347,6 +3407,12 @@ class PhotoStudio(QMainWindow):
         if self._recovery_is_active():
             self._recovery_throttle.reset()
             self._schedule_recovery_snapshot(force=True)
+        writer = getattr(self, "_recovery_writer", None)
+        if writer is not None:
+            writer.shutdown()
+        controller = getattr(self, "processing_controller", None)
+        if controller is not None and hasattr(controller, "shutdown_preview_worker"):
+            controller.shutdown_preview_worker()
         self.settings.setValue("window_geometry", self.saveGeometry())
         self.settings.setValue("dock_state", self.saveState())
         self.settings.setValue("current_mode", self.mode_combo.currentText())
@@ -3737,13 +3803,13 @@ class PhotoStudio(QMainWindow):
         else:
             suggested_path = ""
         default_filter = (
-            EXPORT_JPEG_FILTER
-            if self._export_cache is not None and self._export_cache["format"] == "jpeg"
-            else EXPORT_PNG_FILTER
+            EXPORT_PNG_FILTER
+            if self._export_cache is not None and self._export_cache["format"] == "png"
+            else EXPORT_JPEG_FILTER
         )
         path, selected_filter = QFileDialog.getSaveFileName(
             self, "Экспорт композиции", suggested_path,
-            f"{EXPORT_PNG_FILTER};;{EXPORT_JPEG_FILTER}",
+            f"{EXPORT_JPEG_FILTER};;{EXPORT_PNG_FILTER}",
             default_filter, QFileDialog.Option.DontConfirmOverwrite,
         )
         if not path:
@@ -4111,13 +4177,13 @@ class PhotoStudio(QMainWindow):
             suggested_path = os.path.join(os.path.dirname(source_path), name)
         path, selected_filter = QFileDialog.getSaveFileName(
             self, "Сохранить печатный лист", suggested_path,
-            f"{EXPORT_PNG_FILTER};;{EXPORT_JPEG_FILTER}",
-            EXPORT_PNG_FILTER, QFileDialog.Option.DontConfirmOverwrite,
+            f"{EXPORT_JPEG_FILTER};;{EXPORT_PNG_FILTER}",
+            EXPORT_JPEG_FILTER, QFileDialog.Option.DontConfirmOverwrite,
         )
         if not path:
             return
         try:
-            path, image_format = _export_target_path(path, selected_filter or EXPORT_PNG_FILTER)
+            path, image_format = _export_target_path(path, selected_filter or EXPORT_JPEG_FILTER)
         except ValueError as error:
             QMessageBox.warning(self, "Печатный лист", str(error))
             return
@@ -4588,53 +4654,41 @@ class PhotoStudio(QMainWindow):
 
         markup_layout.addLayout(markup_row3)
 
-        # Подгонка верхнего и нижнего полей.
-        margin_row = QHBoxLayout()
+        # Подгонка верхнего/нижнего полей и размеров головы/лицевой части.
+        # Компактная сетка и ограниченная ширина spinbox (при сохранении
+        # полного диапазона 0.0..999999.9) не дают полям обрезать подписи
+        # и кнопку «Применить» даже в узкой боковой панели «Разметка».
+        margin_grid = QGridLayout()
+        margin_grid.setHorizontalSpacing(8)
+        margin_grid.setVerticalSpacing(4)
 
         self.top_margin_label = QLabel("Верхнее поле, мм:")
-        margin_row.addWidget(self.top_margin_label)
-
         self.top_margin_input = QDoubleSpinBox()
         self.top_margin_input.setRange(0.0, 999999.9)
         self.top_margin_input.setDecimals(1)
         self.top_margin_input.setSingleStep(0.1)
         self.top_margin_input.setValue(3.0)
-        margin_row.addWidget(self.top_margin_input)
 
         self.bottom_margin_label = QLabel("Нижнее поле, мм:")
-        margin_row.addWidget(self.bottom_margin_label)
-
         self.bottom_margin_input = QDoubleSpinBox()
         self.bottom_margin_input.setRange(0.0, 999999.9)
         self.bottom_margin_input.setDecimals(1)
         self.bottom_margin_input.setSingleStep(0.1)
         self.bottom_margin_input.setValue(3.0)
-        margin_row.addWidget(self.bottom_margin_input)
 
         self.apply_margins_button = QPushButton("Применить")
         self.apply_margins_button.clicked.connect(
             self.apply_face_margins
         )
-        margin_row.addWidget(self.apply_margins_button)
-
-        markup_layout.addLayout(margin_row)
-
-        # Размер головы и лицевой части.
-        size_row = QHBoxLayout()
 
         self.head_size_label = QLabel("Размер головы, мм:")
-        size_row.addWidget(self.head_size_label)
-
         self.head_size_input = QDoubleSpinBox()
         self.head_size_input.setRange(0.0, 999999.9)
         self.head_size_input.setDecimals(1)
         self.head_size_input.setSingleStep(0.1)
         self.head_size_input.setValue(0.0)
-        size_row.addWidget(self.head_size_input)
 
         self.face_size_label = QLabel("Лицевая часть, мм:")
-        size_row.addWidget(self.face_size_label)
-
         self.face_size_input = QDoubleSpinBox()
         self.face_size_input.setRange(0.0, 999999.9)
         self.face_size_input.setDecimals(1)
@@ -4646,14 +4700,27 @@ class PhotoStudio(QMainWindow):
         self.bottom_margin_input.valueChanged.connect(
             self.recalculate_markup_head_size
         )
-
         self.top_margin_input.valueChanged.connect(
             self.recalculate_markup_head_size
         )
 
-        size_row.addWidget(self.face_size_input)
+        margin_grid.addWidget(self.top_margin_label, 0, 0)
+        margin_grid.addWidget(self.top_margin_input, 0, 1)
+        margin_grid.addWidget(
+            self.apply_margins_button, 0, 2, 2, 1, Qt.AlignmentFlag.AlignVCenter
+        )
+        margin_grid.addWidget(self.bottom_margin_label, 1, 0)
+        margin_grid.addWidget(self.bottom_margin_input, 1, 1)
+        margin_grid.addWidget(self.head_size_label, 2, 0)
+        margin_grid.addWidget(self.head_size_input, 2, 1)
+        margin_grid.addWidget(self.face_size_label, 3, 0)
+        margin_grid.addWidget(self.face_size_input, 3, 1)
+        margin_grid.setColumnStretch(0, 0)
+        margin_grid.setColumnStretch(1, 0)
+        margin_grid.setColumnStretch(2, 0)
+        margin_grid.setColumnStretch(3, 1)
 
-        markup_layout.addLayout(size_row)
+        markup_layout.addLayout(margin_grid)
 
         self.margin_fit_status = QLabel("Поля ещё не применены")
         markup_layout.addWidget(self.margin_fit_status)
@@ -4694,10 +4761,29 @@ class PhotoStudio(QMainWindow):
         )
         self.markup_group.setSizePolicy(group_policy)
 
-        # Убираем ограничения ширины у кнопок и подписей.
+        # Убираем ограничения ширины у кнопок и подписей, но сохраняем
+        # полную читаемость подписей полей и кнопки «Применить».
+        keep_full_labels = {
+            self.top_margin_label,
+            self.bottom_margin_label,
+            self.head_size_label,
+            self.face_size_label,
+        }
         for widget in self.markup_group.findChildren(QWidget):
 
-            if isinstance(widget, (QPushButton, QLabel)):
+            if widget is self.apply_margins_button:
+                widget.setSizePolicy(
+                    QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed
+                )
+                widget.setMinimumWidth(widget.sizeHint().width())
+                widget.setToolTip(widget.text())
+            elif widget in keep_full_labels:
+                widget.setSizePolicy(
+                    QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred
+                )
+                widget.setMinimumWidth(widget.sizeHint().width())
+                widget.setToolTip(widget.text())
+            elif isinstance(widget, (QPushButton, QLabel)):
                 widget.setMinimumWidth(0)
 
                 widget_policy = widget.sizePolicy()
@@ -4710,8 +4796,12 @@ class PhotoStudio(QMainWindow):
                 widget.setToolTip(widget.text())
 
             elif isinstance(widget, QDoubleSpinBox):
-                # Сохраняем минимальную удобную ширину полей.
-                widget.setMinimumWidth(55)
+                # Широкий диапазон 0..999999.9 не должен раздувать поле ввода.
+                widget.setMinimumWidth(64)
+                widget.setMaximumWidth(84)
+                widget.setSizePolicy(
+                    QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
+                )
 
 
         self.markup_dock = QDockWidget("Разметка", self)
@@ -4993,6 +5083,9 @@ class PhotoStudio(QMainWindow):
         self.processing_section.background_layout.addWidget(background_group)
         self.processing_section.background_placeholder.hide()
         self.processing_section.preview_ready.connect(self._show_processing_preview)
+        self.processing_section.interactive_preview_ready.connect(
+            self._show_interactive_processing_preview
+        )
         self.processing_section.clothing_changed.connect(self._on_clothing_changed)
         self.processing_controller.committed.connect(self._on_processing_committed)
         # Контур кисти должен появляться/исчезать синхронно с включением
@@ -5230,6 +5323,21 @@ class PhotoStudio(QMainWindow):
                                count=mask.sizeInBytes())
         rows = pixels.reshape(mask.height(), mask.bytesPerLine())
         gray = rows[:, :mask.width()]
+        # Если маска слоя совпадает с актуальной производной (растушёванной)
+        # маской, исходная редактируемая маска не менялась — нельзя
+        # перезаписывать её растушёванными значениями.
+        derived = self.background_feathered_mask
+        if derived is not None and derived.shape == gray.shape:
+            if np.array_equal(gray, derived):
+                return
+            # Внешний шаг (например, вкладка «Резинка») изменил часть маски слоя:
+            # переносим в исходную маску только реально изменённые пиксели, не
+            # перезаписывая нетронутые растушёванные края.
+            changed = gray != derived
+            updated_raw = self.background_mask_edit.copy()
+            updated_raw[changed] = gray[changed]
+            self._apply_history_mask_entry(updated_raw, reset_history=False)
+            return
         if np.array_equal(gray, self.background_mask_edit):
             return
         self._apply_history_mask_entry(gray.copy(), reset_history=False)
@@ -5253,18 +5361,174 @@ class PhotoStudio(QMainWindow):
         return document.revision > 0 or self._has_unsaved_processing()
 
     def _schedule_recovery_snapshot(self, force: bool = False):
-        """Автoсохранение после значащего изменения (с троттлингом).
+        """Автосохранение после значащего изменения (с троттлингом).
 
         Не пишет на каждый штрих: снимок делается не чаще раза в 20 секунд,
-        а ``force`` используется при закрытии окна и экспорте.
+        а ``force`` используется при закрытии окна. Обычные снимки кодируются
+        и записываются в фоновом потоке, не блокируя интерфейс.
         """
         if not self._recovery_is_active():
             return
         if not self._recovery_throttle.should_save(force=force):
             return
-        self._write_recovery_snapshot()
+        self._write_recovery_snapshot(sync=bool(force))
 
-    def _project_snapshot_target(self, *, commit_pending: bool = False):
+    def _serialize_background_editor_state(self, target_doc, *, encode_raw_mask: bool):
+        """Собрать метаданные редактора фона для проекта/снимка восстановления."""
+        use_live = (
+            self.photo_document is target_doc
+            and (
+                target_doc is not self.processing_document
+                or self._canvas_view_kind == "processing"
+                or self._processing_session is None
+                or self._processing_session.get("document") is not target_doc
+            )
+        )
+        session = self._processing_session if not use_live else None
+        if session is not None and session.get("document") is target_doc:
+            raw_mask = session.get("background_mask_edit")
+            border = int(session.get("background_border_value", 0))
+            repl_color = session.get("background_replacement_color")
+            src_color = session.get("background_color")
+        else:
+            raw_mask = self.background_mask_edit if self.photo_document is target_doc else None
+            border = (
+                int(self.background_border_slider.value())
+                if hasattr(self, "background_border_slider") and self.photo_document is target_doc
+                else 0
+            )
+            repl_color = getattr(self, "background_replacement_color", None)
+            src_color = getattr(self, "background_color", None)
+
+        bg_meta = {"has_mask": raw_mask is not None, "border": max(0, min(100, border))}
+        if isinstance(repl_color, QColor) and repl_color.isValid():
+            bg_meta["replacement_color"] = repl_color.name(QColor.NameFormat.HexArgb)
+        else:
+            try:
+                bg_layer = target_doc.get_layer("background-fill")
+                if not bg_layer._image.isNull():
+                    c = bg_layer._image.pixelColor(0, 0)
+                    if c.isValid():
+                        bg_meta["replacement_color"] = c.name(QColor.NameFormat.HexArgb)
+            except (KeyError, ValueError):
+                pass
+        if isinstance(src_color, QColor) and src_color.isValid():
+            bg_meta["source_color"] = src_color.name(QColor.NameFormat.HexArgb)
+
+        deferred_raw = None
+        if raw_mask is not None and bg_meta["border"] > 0:
+            raw_qimg = self._grayscale_qimage_from_array(raw_mask)
+            if encode_raw_mask:
+                bg_meta["raw_mask_png"] = recovery._encode_image(raw_qimg, fast=True).hex()
+            else:
+                deferred_raw = raw_qimg
+        return bg_meta, deferred_raw
+
+    def _restore_background_editor_state_from_document(self, document):
+        """Восстановить исходник, редактируемую маску и цвет фона из документа.
+
+        Не создаёт фиктивную маску и не запускает удаление фона автоматически:
+        редактируемая маска подключается только если она реально сохранена или
+        в слое ``working-image`` уже есть прозрачность.
+        """
+        meta = document.metadata or {}
+        bg_meta = meta.get("background_editor")
+        if not isinstance(bg_meta, dict):
+            bg_meta = {}
+
+        # 1. Текущий цвет заливки фона.
+        restored_repl = None
+        repl_name = bg_meta.get("replacement_color")
+        if isinstance(repl_name, str) and repl_name:
+            candidate = QColor(repl_name)
+            if candidate.isValid():
+                restored_repl = candidate
+        if restored_repl is None:
+            try:
+                bg_layer = document.get_layer("background-fill")
+                if not bg_layer._image.isNull():
+                    candidate = bg_layer._image.pixelColor(0, 0)
+                    if candidate.isValid():
+                        restored_repl = candidate
+            except (KeyError, ValueError):
+                pass
+        if restored_repl is not None:
+            self.background_replacement_color = restored_repl
+            self._update_background_replacement_color_controls()
+
+        src_name = bg_meta.get("source_color")
+        if isinstance(src_name, str) and src_name:
+            candidate = QColor(src_name)
+            if candidate.isValid():
+                self.background_color = candidate
+
+        # 2. Исходное изображение и редактируемая маска (если маска реально есть).
+        try:
+            working = document.get_layer("working-image")
+        except (KeyError, ValueError):
+            self.background_source_pixmap = None
+            self.photo_view.background_mask = None
+            self._set_background_mask_edit(None)
+            return
+
+        gray_qimg = working._mask.convertToFormat(QImage.Format.Format_Grayscale8)
+        if gray_qimg.isNull() or gray_qimg.width() <= 0 or gray_qimg.height() <= 0:
+            self.background_source_pixmap = None
+            self.photo_view.background_mask = None
+            self._set_background_mask_edit(None)
+            return
+        rows = np.frombuffer(
+            gray_qimg.constBits(), dtype=np.uint8, count=gray_qimg.sizeInBytes()
+        ).reshape(gray_qimg.height(), gray_qimg.bytesPerLine())
+        layer_mask = rows[:, :gray_qimg.width()].copy()
+
+        raw_mask = None
+        restored_border = 0
+        raw_hex = bg_meta.get("raw_mask_png")
+        if isinstance(raw_hex, str) and raw_hex:
+            try:
+                raw_img = QImage.fromData(bytes.fromhex(raw_hex), "PNG")
+                if not raw_img.isNull():
+                    raw_gray = raw_img.convertToFormat(QImage.Format.Format_Grayscale8)
+                    if (raw_gray.height(), raw_gray.width()) == layer_mask.shape:
+                        r_rows = np.frombuffer(
+                            raw_gray.constBits(), dtype=np.uint8, count=raw_gray.sizeInBytes()
+                        ).reshape(raw_gray.height(), raw_gray.bytesPerLine())
+                        raw_mask = r_rows[:, :raw_gray.width()].copy()
+                        restored_border = max(0, min(100, int(bg_meta.get("border", 0))))
+            except (ValueError, TypeError):
+                raw_mask = None
+                restored_border = 0
+
+        has_real_mask = (
+            raw_mask is not None
+            or bool(bg_meta.get("has_mask", False))
+            or bool(np.any(layer_mask < 255))
+        )
+        if not has_real_mask:
+            self.background_source_pixmap = None
+            self.photo_view.background_mask = None
+            self._set_background_mask_edit(None)
+            return
+
+        self.background_source_pixmap = QPixmap.fromImage(working._image)
+        self._set_background_mask_edit(raw_mask if raw_mask is not None else layer_mask)
+        if hasattr(self, "background_border_slider"):
+            self.background_border_slider.blockSignals(True)
+            self.background_border_slider.setValue(restored_border)
+            self.background_border_slider.blockSignals(False)
+            if hasattr(self, "background_border_label"):
+                self.background_border_label.setText(f"Граница: {restored_border}%")
+        if raw_mask is not None and restored_border > 0:
+            self.background_feathered_mask = self._get_background_feathered_mask()
+        else:
+            # Для старых проектов без отдельной сырой маски сохраняем точную
+            # маску слоя и border=0, чтобы не размывать край повторно.
+            self.background_feathered_mask = layer_mask.copy()
+        self.photo_view.set_editor_background_mask(self.background_feathered_mask.copy())
+        self._background_mask_layer_written = True
+
+    def _project_snapshot_target(self, *, commit_pending: bool = False, encode_raw_mask: bool = True):
         """Выбрать документ и метаданные активного слоя для проекта/автосохранения."""
         controller = getattr(self, "processing_controller", None)
         if self.photo_view.composition_locked and self._has_post_lock_edits():
@@ -5273,7 +5537,18 @@ class PhotoStudio(QMainWindow):
                 return None, None, "develop"
             active_layer = controller.active_layer() if controller is not None else None
             section = controller.active_section() if controller is not None else "develop"
-            return doc, active_layer, section
+            bg_meta, deferred_raw = self._serialize_background_editor_state(
+                doc, encode_raw_mask=encode_raw_mask
+            )
+            metadata = copy.deepcopy(doc.metadata or {})
+            metadata["background_editor"] = bg_meta
+            wrapped = _ProjectDocumentView(
+                doc,
+                composition_rect=doc.composition_rect,
+                metadata=metadata,
+                deferred_bg_raw_mask=deferred_raw,
+            )
+            return wrapped, active_layer, section
 
         proc_doc = self.processing_document
         if proc_doc is None:
@@ -5282,7 +5557,18 @@ class PhotoStudio(QMainWindow):
                 return None, None, "develop"
             active_layer = controller.active_layer() if controller is not None else None
             section = controller.active_section() if controller is not None else "develop"
-            return doc, active_layer, section
+            bg_meta, deferred_raw = self._serialize_background_editor_state(
+                doc, encode_raw_mask=encode_raw_mask
+            )
+            metadata = copy.deepcopy(doc.metadata or {})
+            metadata["background_editor"] = bg_meta
+            wrapped = _ProjectDocumentView(
+                doc,
+                composition_rect=doc.composition_rect,
+                metadata=metadata,
+                deferred_bg_raw_mask=deferred_raw,
+            )
+            return wrapped, active_layer, section
 
         if (
             commit_pending
@@ -5306,10 +5592,15 @@ class PhotoStudio(QMainWindow):
         metadata["composition_locked"] = is_locked
         metadata["export_format"] = export_format
         metadata["markup_state"] = markup_state
+        bg_meta, deferred_raw = self._serialize_background_editor_state(
+            proc_doc, encode_raw_mask=encode_raw_mask
+        )
+        metadata["background_editor"] = bg_meta
         snapshot_doc = _ProjectDocumentView(
             proc_doc,
             composition_rect=crop_rect,
             metadata=metadata,
+            deferred_bg_raw_mask=deferred_raw,
         )
         if controller is not None and controller.document() is proc_doc:
             active_layer = controller.active_layer()
@@ -5323,26 +5614,53 @@ class PhotoStudio(QMainWindow):
             section = "develop"
         return snapshot_doc, active_layer, section
 
-    def _write_recovery_snapshot(self):
-        document, active_layer, section = self._project_snapshot_target(commit_pending=False)
+    def _write_recovery_snapshot(self, *, sync: bool = False):
+        document, active_layer, section = self._project_snapshot_target(
+            commit_pending=False, encode_raw_mask=False
+        )
         if document is None:
             return
         try:
-            payload = recovery.serialize_snapshot(
+            snapshot_input = recovery.capture_snapshot_input(
                 document,
                 source_path=getattr(self, "current_photo_path", None),
                 active_layer=active_layer,
                 section=section,
             )
-            recovery.write_snapshot(self.recovery_dir, payload)
         except (OSError, ValueError, RuntimeError):
-            # Сбой автoсохранения не должен мешать основной работе.
             self.diagnostics.event("recovery.write_failed")
             return
-        self.diagnostics.event("recovery.snapshot", bytes=len(payload["layers"]))
+        target_dir = Path(self.recovery_dir)
+        diag = self.diagnostics
+        on_done = lambda count: diag.event("recovery.snapshot", bytes=count)
+        on_error = lambda _err: diag.event("recovery.write_failed")
+        writer = getattr(self, "_recovery_writer", None)
+        if writer is None:
+            try:
+                payload = recovery.serialize_snapshot_input(snapshot_input, fast=True)
+                recovery.write_snapshot(target_dir, payload)
+                on_done(len(payload["layers"]))
+            except (OSError, ValueError, RuntimeError) as err:
+                on_error(err)
+            return
+        if sync:
+            writer.write_sync(target_dir, snapshot_input, on_done=on_done, on_error=on_error)
+        else:
+            writer.submit(target_dir, snapshot_input, on_done=on_done, on_error=on_error)
+
+    def wait_for_recovery_snapshot(self, timeout: float = 30.0) -> bool:
+        """Дождаться завершения фоновой записи recovery-снимка."""
+        writer = getattr(self, "_recovery_writer", None)
+        if writer is None:
+            return True
+        return writer.flush(timeout=timeout)
 
     def _clear_recovery_snapshot(self):
-        recovery.remove_snapshot(self.recovery_dir)
+        writer = getattr(self, "_recovery_writer", None)
+        if writer is not None:
+            writer.clear(self.recovery_dir)
+        else:
+            recovery.remove_snapshot(self.recovery_dir)
         self._recovery_throttle.reset()
 
     # ---- этап 8: сохранение и переоткрытие проекта ---------------------
@@ -5622,6 +5940,8 @@ class PhotoStudio(QMainWindow):
             self._editing_processing_while_locked = False
             self._restored_legacy_composition = False
             self._background_mask_layer_written = False
+            self._markup_render_cache = None
+            self._last_pixmap_layer_fingerprint = None
 
             meta = document.metadata or {}
             if meta.get("workflow_version") == 2:
@@ -5634,10 +5954,9 @@ class PhotoStudio(QMainWindow):
                     self._apply_serialized_markup_state(markup_state)
                 elif not rect.isEmpty():
                     self.photo_view.crop_rect = QRectF(rect)
-                self.photo_view.background_mask = None
-                self._set_background_mask_edit(None)
                 self.processing_document = document
                 self.photo_document = document
+                self._restore_background_editor_state_from_document(document)
                 self.processing_controller.load_recovered_document(
                     document,
                     active_layer=options.get("active_layer"),
@@ -5685,6 +6004,7 @@ class PhotoStudio(QMainWindow):
                     self._set_markup_controls_enabled(True)
                     if hasattr(self, "unlock_composition_button"):
                         self.unlock_composition_button.setEnabled(False)
+                self._last_pixmap_layer_fingerprint = BrushSession.fingerprint(document)
                 self.photo_view.update_photo_pixels(rendered)
                 self.photo_view.fit_photo()
                 self._canvas_view_kind = "processing"
@@ -5720,11 +6040,10 @@ class PhotoStudio(QMainWindow):
             self.photo_view.set_photo(pixmap)
             self.photo_view.crop_rect = rect
             self.photo_view.composition_locked = True
-            self.photo_view.background_mask = None
-            self._set_background_mask_edit(None)
             self.processing_document = None
             self.composition_document = document
             self.photo_document = document
+            self._restore_background_editor_state_from_document(document)
             self._restored_legacy_composition = True
             self._composition_initial_revision = document.revision
             self._composition_initial_fingerprint = self._background_document_fingerprint(document)
@@ -5734,6 +6053,7 @@ class PhotoStudio(QMainWindow):
                 active_layer=options.get("active_layer"),
                 section=options.get("section"),
             )
+            self._last_pixmap_layer_fingerprint = BrushSession.fingerprint(document)
             self.photo_view.update_photo_pixels(rendered)
             self.photo_view.fit_photo()
             self._canvas_view_kind = "processing"
@@ -6066,6 +6386,37 @@ class PhotoStudio(QMainWindow):
                     self.background_feathered_mask.copy()
                 )
                 self.photo_view.update()
+        elif self.photo_document is not None:
+            # Если слой background-fill уже есть (например, после восстановления
+            # проекта или частичного стирания/сдвига слоя), обновляем заливку
+            # напрямую без повторного запуска «Удалить фон».
+            try:
+                bg_layer = self.photo_document.get_layer("background-fill")
+            except (KeyError, ValueError):
+                bg_layer = None
+            if bg_layer is not None and not bg_layer._image.isNull():
+                fill_image = QImage(
+                    bg_layer._image.width(),
+                    bg_layer._image.height(),
+                    QImage.Format.Format_RGBA8888,
+                )
+                fill_image.fill(color)
+                self.photo_document.replace_layer_image("background-fill", fill_image)
+                self._background_composite_cache = None
+                self._markup_render_cache = None
+                rendered = self.composite_renderer.render(self.photo_document)
+                result_pixmap = QPixmap.fromImage(rendered)
+                result_pixmap = self._sync_controller_after_background_change(
+                    result_pixmap
+                )
+                self._last_pixmap_layer_fingerprint = BrushSession.fingerprint(
+                    self.photo_document
+                )
+                self.current_pixmap = result_pixmap
+                self.working_pixmap = QPixmap(result_pixmap)
+                self.photo_view.update_photo_pixels(result_pixmap)
+                self.update_file_preview(result_pixmap)
+                self.photo_view.update()
 
         self.statusBar().showMessage(
             f"Цвет замены фона: "
@@ -6153,6 +6504,11 @@ class PhotoStudio(QMainWindow):
             self.background_mask_feather, self.background_border_slider.value(),
             self.photo_document,
         )
+        if (
+            self._last_pixmap_layer_fingerprint is not None
+            and self._last_pixmap_layer_fingerprint != self._brush_session.layer_fingerprint
+        ):
+            self._brush_session._force_composite_refresh = True
         return self._brush_session
 
     def queue_background_brush(self, start_pos, end_pos, brush_type, brush_size, brush_softness):
@@ -6223,17 +6579,169 @@ class PhotoStudio(QMainWindow):
         self._enqueue_brush_job(job)
         return True
 
+    def _target_history_entry(self, redo: bool):
+        controller = getattr(self, "processing_controller", None)
+        if controller is None:
+            return None
+        history = controller.history()
+        entries = history.entries()
+        position = history.index() if redo else history.index() - 1
+        if position < 0 or position >= len(entries):
+            return None
+        return entries[position]
+
+    def _can_local_brush_history_repaint(self) -> bool:
+        document = getattr(self, "photo_document", None)
+        controller = getattr(self, "processing_controller", None)
+        if (
+            document is None
+            or controller is None
+            or controller.document() is not document
+            or controller.has_pending()
+            or getattr(controller, "_before_after", False)
+            or self.background_mask_edit is None
+            or self.current_pixmap.isNull()
+            or self.current_pixmap.size() != document.canvas_size
+            or getattr(self.photo_view, "markup_enabled", False)
+        ):
+            return False
+        try:
+            working = document.get_layer("working-image")
+        except (KeyError, ValueError):
+            return False
+        recipe = working._metadata.get(RECIPE_KEY)
+        if recipe and (
+            not is_neutral_geometry(recipe.get("geometry"))
+            or not is_neutral_warp(recipe.get("warp"))
+            or not is_neutral_retouch(recipe.get("retouch"))
+        ):
+            return False
+        if (
+            self._last_pixmap_layer_fingerprint is not None
+            and self._last_pixmap_layer_fingerprint != BrushSession.fingerprint(document)
+        ):
+            return False
+        return True
+
+    def _apply_background_mask_tiles(self, tiles, *, redo: bool, update_pixmap: bool = False):
+        """Применить тайлы исходной маски и локально обновить производную feather-маску."""
+        raw = self.background_mask_edit
+        document = self.photo_document
+        if raw is None or document is None or not tiles:
+            return
+        height, width = raw.shape
+        session = getattr(self, "_brush_session", None)
+        for x, y, before, after in tiles:
+            patch = after if redo else before
+            ph, pw = patch.shape
+            raw[y:y + ph, x:x + pw] = patch
+            if session is not None and session.mask.shape == raw.shape:
+                session.mask[y:y + ph, x:x + pw] = patch
+        self.background_mask = raw
+        if session is not None:
+            session._protection_checked = False
+
+        border = (
+            int(self.background_border_slider.value())
+            if hasattr(self, "background_border_slider")
+            else 0
+        )
+        if session is not None:
+            session.border = border
+        protected = self.background_protected_mask
+        feather = self.background_mask_feather
+        full_rect = (0, 0, width, height)
+
+        if self.background_feathered_mask is None or self.background_feathered_mask.shape != raw.shape:
+            if border and not feather.ready:
+                feather.prepare(raw, protected)
+            self.background_feathered_mask = feather.apply(raw, border, protected)
+            regions = [full_rect]
+            already_prepared = True
+        else:
+            regions = _brush_history_regions(tiles)
+            already_prepared = False
+
+        painted_any = False
+        painter = None
+        if update_pixmap:
+            painter = QPainter(self.current_pixmap)
+            if not painter.isActive():
+                painter = None
+            else:
+                painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        try:
+            for rect in regions:
+                if already_prepared:
+                    dirty = full_rect
+                    feathered = self.background_feathered_mask
+                else:
+                    if feather.ready:
+                        feather_dirty = feather.update_region(raw, rect, protected)
+                    else:
+                        feather.reset()
+                        feather_dirty = None
+                    if border and feather_dirty is None:
+                        feather.prepare(raw, protected)
+                        feather_dirty = full_rect
+                    dirty = feather_dirty if border else rect
+                    dx, dy, dw, dh = dirty
+                    if dw <= 0 or dh <= 0:
+                        continue
+                    feathered = feather.apply_region(raw, border, dirty, protected)
+                    self.background_feathered_mask[dy:dy + dh, dx:dx + dw] = feathered
+                dx, dy, dw, dh = dirty
+                if dw <= 0 or dh <= 0:
+                    continue
+                document.replace_layer_mask_region(
+                    "working-image", QRect(dx, dy, dw, dh), feathered
+                )
+                if not self.photo_view.has_background_mask():
+                    self.photo_view.set_editor_background_mask(
+                        self.background_feathered_mask.copy()
+                    )
+                else:
+                    self.photo_view.update_background_mask_region(dirty, feathered)
+                if painter is not None:
+                    patch_img = self.composite_renderer.render_region(
+                        document, QRect(dx, dy, dw, dh)
+                    )
+                    painter.drawImage(dx, dy, patch_img)
+                    painted_any = True
+                if dirty == full_rect:
+                    break
+        finally:
+            if painter is not None:
+                painter.end()
+
+        self._background_composite_cache = None
+        self._markup_render_cache = None
+        if painted_any:
+            self.working_pixmap = self.current_pixmap
+            self.photo_view.update_photo_pixels(self.current_pixmap)
+            self._brush_preview_timer.start()
+
     def _finish_history_job(self, job):
         controller = getattr(self, "processing_controller", None)
         if controller is None or controller.document() is not self.photo_document:
             return
         redo = bool(job.get("redo"))
-        native = self._history_entry_is_brush(redo)
-        if redo:
-            moved = controller.redo()
+        entry = self._target_history_entry(redo)
+        native = bool(entry is not None and getattr(entry, "is_brush", False))
+        is_bg_brush = bool(entry is not None and getattr(entry, "is_background_brush", False))
+        if is_bg_brush and self._can_local_brush_history_repaint():
+            history = controller.history()
+            self._local_brush_history_repaint = True
+            controller.begin_local_history_update()
+            try:
+                moved = history.redo() if redo else history.undo()
+            finally:
+                controller.end_local_history_update()
+                self._local_brush_history_repaint = False
         else:
-            moved = controller.undo()
-        self._sync_editor_after_history()
+            moved = controller.redo() if redo else controller.undo()
+            if not is_bg_brush:
+                self._sync_editor_after_history()
         self._mirror_brush_stack_after_history(redo, moved, native)
         self._update_brush_history_controls()
 
@@ -6333,9 +6841,12 @@ class PhotoStudio(QMainWindow):
     def _record_brush_entry(self, job, tiles):
         """Записать завершённый жест кисти в единую историю документа.
 
-        ``tiles`` — список ``(x, y, до, после)`` областей маски. Каждая
-        область становится дельтой ``MaskRegionStep``: хранятся только
-        изменённые прямоугольники, а не копия многомегапиксельной маски.
+        ``tiles`` — список ``(x, y, до, после)`` областей *исходной*
+        (нерастушёванной) редактируемой маски. Шаг ``_BackgroundMaskStep``
+        записывается без повторного ``redo()``, потому что мазок уже применён
+        к маске, слою (с учётом «Границы») и ``current_pixmap`` во время
+        обработки патчей — это исключает перезапись растушёванной маски
+        жёсткими тайлами и лишний полнокадровый рендер.
         """
         if not tiles:
             return None
@@ -6345,16 +6856,19 @@ class PhotoStudio(QMainWindow):
             return None
         if controller.document() is not document:
             return None
-        from document_history import MaskRegionStep
         self._background_mask_layer_written = True
-        steps = [
-            MaskRegionStep("working-image", (x, y, before.shape[1], before.shape[0]),
-                           before, after)
-            for x, y, before, after in tiles
-        ]
-        entry = controller.history().apply("Кисть фона", steps)
+        step = _BackgroundMaskStep(self, document.document_id, tiles)
+        history = controller.history()
+        controller.begin_local_history_update()
+        try:
+            history.begin("Кисть фона")
+            history.record(step)
+            entry = history.commit()
+        finally:
+            controller.end_local_history_update()
         if entry is not None:
             entry.is_brush = True
+            entry.is_background_brush = True
         job["history_entry"] = entry
         return entry
 
@@ -6466,13 +6980,12 @@ class PhotoStudio(QMainWindow):
         region = np.s_[y:y + height, x:x + width]
         document = self.photo_document
         previous_mask = self.background_mask_edit[region].copy()
-        previous_feather = None
-        if self.background_feathered_mask is not None:
-            previous_feather = self.background_feathered_mask[region].copy()
+        if self.background_feathered_mask is None:
+            self._get_background_feathered_mask()
+        previous_feather = self.background_feathered_mask[region].copy()
         self.background_mask_edit[region] = patch["mask"]
         self.background_mask = self.background_mask_edit
-        if self.background_feathered_mask is not None:
-            self.background_feathered_mask[region] = patch["feathered"]
+        self.background_feathered_mask[region] = patch["feathered"]
         if not self.photo_view.has_background_mask():
             self.photo_view.set_editor_background_mask(self.background_feathered_mask.copy())
         else:
@@ -6504,6 +7017,7 @@ class PhotoStudio(QMainWindow):
                     else previous_mask
                 )
             raise
+        self._last_pixmap_layer_fingerprint = BrushSession.fingerprint(document)
         self._background_composite_cache = None
         # All three references intentionally share this private, mutable pixmap.
         # The immutable source and document layers remain separate.
@@ -6780,6 +7294,7 @@ class PhotoStudio(QMainWindow):
         )
 
     def _remember_background_composite(self, document, image, render_mask):
+        self._last_pixmap_layer_fingerprint = BrushSession.fingerprint(document)
         self._background_composite_cache = {
             "document": document,
             "layers": self._background_document_fingerprint(document),
@@ -8074,13 +8589,44 @@ class PhotoStudio(QMainWindow):
         if disable_brush and getattr(self.photo_view, "background_brush_enabled", False):
             self.set_background_brush_type(self.photo_view.background_brush_type, False)
 
+    @staticmethod
+    def _markup_ops_cache_key(ops):
+        if not ops:
+            return ""
+        return json.dumps(ops, sort_keys=True, separators=(",", ":"))
+
+    def _markup_render_cache_key(self, document, ops):
+        return (
+            document.document_id,
+            document.revision,
+            self._background_document_fingerprint(document),
+            self._markup_ops_cache_key(ops),
+        )
+
+    def _cached_markup_pixmap(self, *, ops=None):
+        if self.processing_document is None:
+            return None
+        active_ops = self.photo_view._markup_ops if ops is None else ops
+        key = self._markup_render_cache_key(self.processing_document, active_ops)
+        cached = getattr(self, "_markup_render_cache", None)
+        if cached is not None and cached["key"] == key:
+            return QPixmap(cached["pixmap"])
+        return None
+
     def _render_markup_pixmap(self, *, ops=None):
         """Свести полнокадровый документ обработки и повторить повороты разметки."""
         if self.processing_document is None:
             return self.photo_view.pixmap.copy()
-        base = QPixmap.fromImage(self.composite_renderer.render(self.processing_document))
+        doc = self.processing_document
         active_ops = self.photo_view._markup_ops if ops is None else ops
-        return self.photo_view.apply_markup_ops(base, active_ops)
+        key = self._markup_render_cache_key(doc, active_ops)
+        cached = getattr(self, "_markup_render_cache", None)
+        if cached is not None and cached["key"] == key:
+            return QPixmap(cached["pixmap"])
+        base = QPixmap.fromImage(self.composite_renderer.render(doc))
+        result = self.photo_view.apply_markup_ops(base, active_ops)
+        self._markup_render_cache = {"key": key, "pixmap": result}
+        return QPixmap(result)
 
     def _prepare_canvas_for_markup(self):
         """Показать подготовленное изображение в режиме разметки без потери обработки."""
@@ -8089,12 +8635,21 @@ class PhotoStudio(QMainWindow):
             self._processing_view_state = self._capture_view_transform()
         self._flush_processing_for_markup(disable_brush=True)
         self._capture_processing_session(detach_feather=False)
-        prepared = self._render_markup_pixmap()
+        cached = self._cached_markup_pixmap()
+        if (
+            cached is not None
+            and self._canvas_view_kind == "markup"
+            and not self.photo_view.pixmap.isNull()
+            and self.photo_view.pixmap.cacheKey() == cached.cacheKey()
+        ):
+            # Холст уже показывает актуальный рендер разметки для этого документа.
+            return
+        prepared = cached if cached is not None else self._render_markup_pixmap()
         self.photo_view.update_photo_pixels(prepared)
         self._canvas_view_kind = "markup"
         if was_processing and self._markup_view_state is not None:
             self._restore_view_transform(self._markup_view_state)
-        self.current_pixmap = prepared.copy()
+        self.current_pixmap = QPixmap(prepared)
         self.update_file_preview(prepared)
 
     def _prepare_canvas_for_processing(self):
@@ -8102,6 +8657,11 @@ class PhotoStudio(QMainWindow):
         if not self.photo_view.pixmap.isNull():
             self._markup_view_state = self._capture_view_transform()
         controller = getattr(self, "processing_controller", None)
+        has_pending = (
+            controller is not None
+            and controller.document() is self.processing_document
+            and controller.has_pending()
+        )
         if controller is not None and controller.document() is self.processing_document:
             rendered = QPixmap.fromImage(controller.current_render())
         else:
@@ -8110,10 +8670,13 @@ class PhotoStudio(QMainWindow):
         self._canvas_view_kind = "processing"
         if self._processing_view_state is not None:
             self._restore_view_transform(self._processing_view_state)
-        self.current_pixmap = rendered.copy()
-        self.working_pixmap = QPixmap.fromImage(
-            self.composite_renderer.render(self.processing_document)
-        )
+        self.current_pixmap = QPixmap(rendered)
+        if has_pending:
+            self.working_pixmap = QPixmap.fromImage(
+                self.composite_renderer.render(self.processing_document)
+            )
+        else:
+            self.working_pixmap = QPixmap(rendered)
         self.update_file_preview(rendered)
 
     def _has_post_lock_edits(self):
@@ -8267,8 +8830,17 @@ class PhotoStudio(QMainWindow):
                 self._processing_view_state = self._capture_view_transform()
             self._flush_processing_for_markup(disable_brush=True)
             self._capture_processing_session(detach_feather=True)
-            prepared_pixmap = self._render_markup_pixmap()
-            view.update_photo_pixels(prepared_pixmap)
+            cached = self._cached_markup_pixmap()
+            if (
+                cached is not None
+                and self._canvas_view_kind == "markup"
+                and not view.pixmap.isNull()
+                and view.pixmap.cacheKey() == cached.cacheKey()
+            ):
+                prepared_pixmap = cached
+            else:
+                prepared_pixmap = cached if cached is not None else self._render_markup_pixmap()
+                view.update_photo_pixels(prepared_pixmap)
             if self._canvas_view_kind == "processing" and self._markup_view_state is not None:
                 self._restore_view_transform(self._markup_view_state)
             self._canvas_view_kind = "markup"
@@ -8413,6 +8985,7 @@ class PhotoStudio(QMainWindow):
             self.current_pixmap = pixmap
             self.working_pixmap = pixmap.copy()
             self._background_composite_cache = None
+            self._last_pixmap_layer_fingerprint = BrushSession.fingerprint(self.photo_document)
             self.update_file_preview(pixmap)
         if (
             getattr(self.photo_view, "markup_enabled", False)
@@ -8422,6 +8995,20 @@ class PhotoStudio(QMainWindow):
                 pixmap, getattr(self.photo_view, "_markup_ops", [])
             )
         self.photo_view.update_photo_pixels(pixmap)
+
+    def _show_interactive_processing_preview(self, image):
+        """Показывает быстрый уменьшенный предпросмотр во время движения ползунка."""
+        if image is None or image.isNull():
+            return
+        pixmap = QPixmap.fromImage(image)
+        if (
+            getattr(self.photo_view, "markup_enabled", False)
+            and not getattr(self.photo_view, "composition_locked", False)
+        ):
+            pixmap = self.photo_view.apply_markup_ops(
+                pixmap, getattr(self.photo_view, "_markup_ops", [])
+            )
+        self.photo_view.set_interactive_preview(pixmap)
 
     def _refresh_processing_view(self):
         """Перерисовывает центр с учётом и документа, и активного предпросмотра."""
@@ -9939,6 +10526,8 @@ class PhotoStudio(QMainWindow):
             self._last_exported_doc_state = None
             self._last_exported_processing_state = None
             self._background_mask_layer_written = False
+            self._markup_render_cache = None
+            self._last_pixmap_layer_fingerprint = None
             self._export_size = None
             self._export_cache = None
             self._forget_print_photo()

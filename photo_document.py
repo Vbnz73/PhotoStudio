@@ -494,6 +494,27 @@ class CompositeRenderer:
         # layer_id -> (key, masked_rgba_image); key выявляет изменения базы,
         # рецепта и маски. Одна запись на слой ограничивает память.
         self._layer_cache = {}
+        self._pre_develop_cache = {}
+
+    def _pre_develop_layer(self, layer: PhotoLayer, recipe: Optional[Dict]) -> QImage:
+        """Кэшированная стадия до проявки: маска + геометрия + пластика + ретушь."""
+        pre_recipe = None
+        if recipe:
+            pre_recipe = {
+                key: value for key, value in recipe.items() if key != "develop"
+            }
+        pre_key = (
+            layer._image.cacheKey(),
+            recipe_fingerprint(pre_recipe),
+            layer._mask.cacheKey(),
+        )
+        entry = self._pre_develop_cache.get(layer.layer_id)
+        if entry is not None and entry[0] == pre_key:
+            return entry[1]
+        masked = self._masked_image(layer._image, layer._mask)
+        pre_image = apply_recipe(masked, pre_recipe) if pre_recipe else masked
+        self._pre_develop_cache[layer.layer_id] = (pre_key, pre_image)
+        return pre_image
 
     def _processed_layer(self, layer: PhotoLayer) -> QImage:
         recipe = layer._metadata.get(RECIPE_KEY)
@@ -508,8 +529,13 @@ class CompositeRenderer:
         # Сначала объединяем базовое изображение и маску прозрачности слоя,
         # чтобы геометрические преобразования (перемещение, масштаб, поворот)
         # и пластика переносили маску вместе с пикселями слоя.
-        masked = self._masked_image(layer._image, layer._mask)
-        processed = apply_recipe(masked, recipe) if recipe else masked
+        if recipe and recipe.get("develop"):
+            from develop_engine import apply_develop
+            pre_image = self._pre_develop_layer(layer, recipe)
+            processed = apply_develop(pre_image, recipe.get("develop"))
+        else:
+            masked = self._masked_image(layer._image, layer._mask)
+            processed = apply_recipe(masked, recipe) if recipe else masked
         self._layer_cache[layer.layer_id] = (key, processed)
         return processed
 

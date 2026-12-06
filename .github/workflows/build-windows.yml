@@ -73,7 +73,11 @@ jobs:
             tests/test_processing_first_workflow.py `
             tests/test_recovery.py `
             tests/test_project_file.py `
-            tests/test_psphoto.py -v 2>&1 | ForEach-Object { "$_" })
+            tests/test_psphoto.py `
+            tests/test_mask_feather_region.py `
+            tests/test_p0_remediation.py `
+            tests/test_p1_develop_preview.py `
+            tests/test_p2_ui_fixes.py -v 2>&1 | ForEach-Object { "$_" })
           $rc = $LASTEXITCODE
           $out | ForEach-Object { Write-Host $_ }
           if ($rc -ne 0) {

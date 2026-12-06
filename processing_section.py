@@ -86,6 +86,7 @@ class ProcessingSection(QWidget):
     """Панель обработки с единым управлением слоями и шестью разделами."""
 
     preview_ready = Signal(QImage)
+    interactive_preview_ready = Signal(QImage)
     clothing_changed = Signal()
 
     def __init__(self, controller: ProcessingController,
@@ -222,11 +223,17 @@ class ProcessingSection(QWidget):
 
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self.controller.preview_changed.connect(self._on_preview_changed)
+        self.controller.interactive_preview_changed.connect(
+            self._on_interactive_preview_changed
+        )
         self.controller.state_changed.connect(self._sync_from_controller)
         self._sync_from_controller()
 
     def _on_preview_changed(self, image: QImage) -> None:
         self.preview_ready.emit(image)
+
+    def _on_interactive_preview_changed(self, image: QImage) -> None:
+        self.interactive_preview_ready.emit(image)
 
     # ---- построение вкладок ----------------------------------------------
     def _scroll(self, inner: QWidget) -> QScrollArea:
@@ -254,6 +261,8 @@ class ProcessingSection(QWidget):
             slider.setProperty("develop_key", key)
             spin.setProperty("develop_key", key)
             reset.setProperty("develop_key", key)
+            slider.sliderPressed.connect(self._on_develop_slider_pressed)
+            slider.sliderReleased.connect(self._on_develop_slider_released)
             slider.valueChanged.connect(self._on_develop_slider_sender)
             spin.valueChanged.connect(self._on_develop_spin_sender)
             reset.clicked.connect(self._on_develop_reset_sender)
@@ -478,6 +487,14 @@ class ProcessingSection(QWidget):
     def _on_geometry_sender(self, value):
         self._on_geometry(self.sender().property("geometry_key"), value)
 
+    def _on_develop_slider_pressed(self):
+        if self._updating:
+            return
+        self.controller.begin_interactive_preview()
+
+    def _on_develop_slider_released(self):
+        self.controller.end_interactive_preview()
+
     def _on_develop_slider(self, key, value):
         if self._updating:
             return
@@ -485,7 +502,13 @@ class ProcessingSection(QWidget):
         spin.blockSignals(True)
         spin.setValue(value)
         spin.blockSignals(False)
-        self.dispatcher.develop_param(key, value)
+        dragging = slider.isSliderDown()
+        self.dispatcher.develop_param(
+            key,
+            value,
+            interactive=True if dragging else None,
+            coalesce_large=not dragging,
+        )
 
     def _on_develop_spin(self, key, value):
         if self._updating:

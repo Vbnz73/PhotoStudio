@@ -179,6 +179,7 @@ class ProjectWindowTests(unittest.TestCase):
         self.controller.erase_stroke(120, 150, 130, 150, 15, 0.5)
         self.controller.end_gesture()
         self.window._refresh_history_panel()
+        self.assertTrue(self.window.wait_for_recovery_snapshot())
 
     def test_save_and_reopen_keeps_processing(self):
         self._edit()

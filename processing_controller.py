@@ -19,13 +19,14 @@ metadata слоёв документа (базовое изображение н
 """
 
 from copy import deepcopy
+import threading
 from typing import Dict, List, Optional
 
 import numpy as np
-from PySide6.QtCore import QObject, Signal
-from PySide6.QtGui import QImage
+from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QImage, QPainter
 
-from develop_engine import neutral_develop
+from develop_engine import apply_develop, is_neutral_develop, neutral_develop
 from document_history import (
     LABELS,
     DocumentHistory,
@@ -38,8 +39,12 @@ from layer_recipe import (
     RECIPE_KEY,
     SCALE_MAX,
     SCALE_MIN,
+    apply_recipe,
     default_recipe,
+    is_neutral_geometry,
+    is_neutral_retouch,
     neutral_geometry,
+    recipe_fingerprint,
 )
 from photo_document import CompositeRenderer, PhotoDocument, PhotoLayer
 from tool_compat import (
@@ -62,7 +67,7 @@ from tool_compat import (
     sections_for_layer,
 )
 from tool_compat import is_protected as _is_protected
-from warp_engine import empty_warp
+from warp_engine import empty_warp, is_neutral_warp
 
 
 def is_protected(layer) -> bool:
@@ -85,7 +90,12 @@ def _mask_array(mask) -> np.ndarray:
 class ProcessingController(QObject):
     """Управляет единым выбором слоя, его геометрией и сессиями обработки."""
 
+    INTERACTIVE_PREVIEW_MAX_SIDE = 1280
+    INTERACTIVE_SETTLE_MS = 120
+
     preview_changed = Signal(QImage)
+    interactive_preview_changed = Signal(QImage)
+    _interactive_render_ready = Signal(int, object)
     state_changed = Signal()
     committed = Signal()
     history_changed = Signal()
@@ -96,6 +106,7 @@ class ProcessingController(QObject):
         self._renderer = CompositeRenderer()
         self._preview: Optional[PhotoDocument] = None
         self._preview_doc_key = None
+        self._preview_stale = False
         self._pending: Dict[str, Dict] = {}
         self._active_layer: Optional[str] = None
         self._active_section: str = "develop"
@@ -106,12 +117,287 @@ class ProcessingController(QObject):
         self._history = DocumentHistory(self)
         self._history.add_listener(self._on_history_changed)
         self._gesture_depth = 0
+        self._suppress_history_preview = 0
+        # Интерактивный уменьшенный предпросмотр для ползунков проявки:
+        # один слот (коалесценция без очереди) + номер поколения (отсев устаревших).
+        self._interactive_active = False
+        self._interactive_dirty = False
+        self._interactive_gen = 0
+        self._interactive_lock = threading.Lock()
+        self._interactive_cond = threading.Condition(self._interactive_lock)
+        self._interactive_pending_task = None
+        self._interactive_busy = False
+        self._interactive_closing = False
+        self._interactive_thread: Optional[threading.Thread] = None
+        self._interactive_proxy_cache: Dict[str, tuple] = {}
+        self._interactive_render_ready.connect(
+            self._on_interactive_render_ready,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self._settle_timer = QTimer(self)
+        self._settle_timer.setSingleShot(True)
+        self._settle_timer.setInterval(self.INTERACTIVE_SETTLE_MS)
+        self._settle_timer.timeout.connect(self._flush_interactive_to_full)
+
+    # ---- интерактивный предпросмотр проявки ------------------------------
+    def begin_interactive_preview(self) -> None:
+        """Начать интерактивное перетаскивание ползунка (уменьшенный предпросмотр)."""
+        self._interactive_active = True
+        self._settle_timer.stop()
+
+    def end_interactive_preview(self) -> None:
+        """Завершить перетаскивание и выполнить точный полноразмерный пересчёт."""
+        self._interactive_active = False
+        self._settle_timer.stop()
+        if self._interactive_dirty:
+            self._flush_interactive_to_full()
+
+    def cancel_interactive_preview(self, *, clear_cache: bool = False) -> None:
+        """Отменить ожидающий интерактивный предпросмотр и отбросить устаревшие кадры."""
+        self._settle_timer.stop()
+        self._interactive_dirty = False
+        with self._interactive_cond:
+            self._interactive_gen += 1
+            self._interactive_pending_task = None
+            if clear_cache:
+                self._interactive_proxy_cache.clear()
+
+    def wait_for_interactive_preview(self, timeout: float = 5.0) -> bool:
+        """Дождаться завершения текущего фонового кадра предпросмотра (для тестов)."""
+        with self._interactive_cond:
+            if self._interactive_thread is None:
+                return True
+            import time
+            deadline = time.monotonic() + float(timeout)
+            while self._interactive_pending_task is not None or self._interactive_busy:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._interactive_cond.wait(remaining)
+            return True
+
+    def shutdown_preview_worker(self, timeout: float = 2.0) -> None:
+        """Корректно остановить фоновый поток интерактивного предпросмотра."""
+        self._settle_timer.stop()
+        self._interactive_active = False
+        self._interactive_dirty = False
+        with self._interactive_cond:
+            self._interactive_gen += 1
+            self._interactive_pending_task = None
+            self._interactive_closing = True
+            self._interactive_proxy_cache.clear()
+            thread = self._interactive_thread
+            self._interactive_cond.notify_all()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        with self._interactive_cond:
+            if self._interactive_thread is thread and (thread is None or not thread.is_alive()):
+                self._interactive_thread = None
+
+    def _is_interactive_gen_current(self, gen: int) -> bool:
+        with self._interactive_lock:
+            return (not self._interactive_closing) and (gen == self._interactive_gen)
+
+    def _compute_proxy_size(self, canvas_size: QSize) -> QSize:
+        width = max(1, int(canvas_size.width()))
+        height = max(1, int(canvas_size.height()))
+        max_side = max(width, height)
+        if max_side <= self.INTERACTIVE_PREVIEW_MAX_SIDE:
+            return QSize(width, height)
+        scale = self.INTERACTIVE_PREVIEW_MAX_SIDE / float(max_side)
+        return QSize(max(1, int(round(width * scale))), max(1, int(round(height * scale))))
+
+    def _submit_interactive_preview(self) -> None:
+        if self._document is None or self._before_after:
+            return
+        proxy_size = self._compute_proxy_size(self._document.canvas_size)
+        layer_specs = []
+        for layer in self._document.layers:
+            if not layer.visible or layer.opacity <= 0:
+                continue
+            lid = layer.layer_id
+            committed = layer._metadata.get(RECIPE_KEY)
+            if lid in self._pending:
+                effective = deepcopy(self._pending[lid])
+                effective["geometry"] = self._committed_geometry(lid)
+            else:
+                effective = deepcopy(committed) if committed else None
+            pre_recipe = None
+            dev_params = None
+            if effective:
+                dev = effective.get("develop")
+                if dev and not is_neutral_develop(dev):
+                    dev_params = dict(dev)
+                geom = effective.get("geometry")
+                warp = effective.get("warp")
+                retouch = effective.get("retouch")
+                if not (
+                    is_neutral_geometry(geom)
+                    and is_neutral_warp(warp)
+                    and is_neutral_retouch(retouch)
+                ):
+                    pre_recipe = {
+                        key: value for key, value in effective.items() if key != "develop"
+                    }
+            pre_key = recipe_fingerprint(pre_recipe) if pre_recipe else ""
+            # QImage использует атомарный счётчик ссылок (CoW), поэтому
+            # поверхностная копия выполняется за O(1) и не блокирует GUI-поток.
+            layer_specs.append((
+                lid,
+                float(layer.opacity),
+                layer._image.cacheKey(),
+                layer._mask.cacheKey(),
+                QImage(layer._image),
+                QImage(layer._mask),
+                pre_recipe,
+                pre_key,
+                dev_params,
+            ))
+        with self._interactive_cond:
+            if self._interactive_closing:
+                return
+            self._interactive_gen += 1
+            gen = self._interactive_gen
+            self._interactive_pending_task = (gen, proxy_size, layer_specs)
+            if self._interactive_thread is None or not self._interactive_thread.is_alive():
+                thread = threading.Thread(
+                    target=self._interactive_worker_loop,
+                    name="photostudio-develop-preview",
+                    daemon=True,
+                )
+                self._interactive_thread = thread
+                thread.start()
+            self._interactive_cond.notify()
+
+    def _interactive_worker_loop(self) -> None:
+        while True:
+            with self._interactive_cond:
+                while self._interactive_pending_task is None and not self._interactive_closing:
+                    self._interactive_cond.wait()
+                if self._interactive_closing:
+                    return
+                task = self._interactive_pending_task
+                self._interactive_pending_task = None
+                self._interactive_busy = True
+            try:
+                gen, proxy_size, layer_specs = task
+                image = self._render_interactive_task(gen, proxy_size, layer_specs)
+                if image is not None and self._is_interactive_gen_current(gen):
+                    try:
+                        self._interactive_render_ready.emit(gen, image)
+                    except RuntimeError:
+                        return
+            except Exception:
+                pass
+            finally:
+                with self._interactive_cond:
+                    self._interactive_busy = False
+                    self._interactive_cond.notify_all()
+
+    def _render_interactive_task(
+        self, gen: int, proxy_size: QSize, layer_specs: list
+    ) -> Optional[QImage]:
+        pw, ph = proxy_size.width(), proxy_size.height()
+        result = QImage(proxy_size, QImage.Format.Format_ARGB32_Premultiplied)
+        result.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(result)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        try:
+            for (
+                lid,
+                opacity,
+                img_key,
+                mask_key,
+                raw_img,
+                raw_mask,
+                pre_recipe,
+                pre_key,
+                dev_params,
+            ) in layer_specs:
+                if not self._is_interactive_gen_current(gen):
+                    return None
+                cache_key = (img_key, mask_key, pre_key, pw, ph)
+                with self._interactive_lock:
+                    cached = self._interactive_proxy_cache.get(lid)
+                if cached is not None and cached[0] == cache_key:
+                    base_img = cached[1]
+                else:
+                    if pre_recipe is None:
+                        small_img = raw_img
+                        if small_img.size() != proxy_size:
+                            small_img = small_img.scaled(
+                                proxy_size,
+                                Qt.AspectRatioMode.IgnoreAspectRatio,
+                                Qt.TransformationMode.SmoothTransformation,
+                            )
+                        small_mask = raw_mask
+                        if small_mask.size() != proxy_size:
+                            small_mask = small_mask.scaled(
+                                proxy_size,
+                                Qt.AspectRatioMode.IgnoreAspectRatio,
+                                Qt.TransformationMode.SmoothTransformation,
+                            )
+                        base_img = CompositeRenderer._masked_image(small_img, small_mask)
+                    else:
+                        masked_full = CompositeRenderer._masked_image(raw_img, raw_mask)
+                        pre_full = apply_recipe(masked_full, pre_recipe)
+                        if pre_full.size() != proxy_size:
+                            base_img = pre_full.scaled(
+                                proxy_size,
+                                Qt.AspectRatioMode.IgnoreAspectRatio,
+                                Qt.TransformationMode.SmoothTransformation,
+                            )
+                        else:
+                            base_img = pre_full
+                    if not self._is_interactive_gen_current(gen):
+                        return None
+                    with self._interactive_lock:
+                        if not self._interactive_closing:
+                            self._interactive_proxy_cache[lid] = (cache_key, base_img)
+                if dev_params:
+                    processed = apply_develop(base_img, dev_params)
+                else:
+                    processed = base_img
+                if not self._is_interactive_gen_current(gen):
+                    return None
+                premul = processed.convertToFormat(
+                    QImage.Format.Format_ARGB32_Premultiplied
+                )
+                painter.setOpacity(opacity)
+                painter.drawImage(0, 0, premul)
+        finally:
+            painter.end()
+        return result
+
+    def _on_interactive_render_ready(self, gen: int, image) -> None:
+        if (
+            gen != self._interactive_gen
+            or self._document is None
+            or self._before_after
+            or not self._interactive_dirty
+            or image is None
+        ):
+            return
+        self.interactive_preview_changed.emit(image)
+
+    def _flush_interactive_to_full(self) -> None:
+        self._settle_timer.stop()
+        if self._document is None:
+            self._interactive_dirty = False
+            return
+        self.cancel_interactive_preview(clear_cache=False)
+        self._rebuild_preview()
+        self._emit_preview()
+        self.state_changed.emit()
 
     # ---- документ и состояние -------------------------------------------
     def set_document(self, document: Optional[PhotoDocument]) -> None:
+        self.cancel_interactive_preview(clear_cache=True)
+        self._interactive_active = False
         self._document = document
         self._pending = {}
         self._preview_doc_key = None
+        self._preview_stale = False
         self._before_after = False
         self._active_tool = None
         self._active_layer = self._default_layer()
@@ -136,10 +422,13 @@ class ProcessingController(QObject):
 
     def restore_session(self, session: Dict, *, emit_preview: bool = True) -> None:
         """Восстановить ранее сохранённую сессию обработки без потери истории."""
+        self.cancel_interactive_preview(clear_cache=True)
+        self._interactive_active = False
         self._document = session.get("document")
         self._pending = {}
         self._preview = None
         self._preview_doc_key = None
+        self._preview_stale = False
         self._active_tool = None
         self._before_after = bool(session.get("before_after", False))
         self._eraser_mode = session.get("eraser_mode", "erase")
@@ -169,7 +458,22 @@ class ProcessingController(QObject):
     def history(self) -> DocumentHistory:
         return self._history
 
+    def begin_local_history_update(self) -> None:
+        """Временно отключить полный пересчёт предпросмотра при уведомлениях истории."""
+        self._suppress_history_preview += 1
+
+    def end_local_history_update(self) -> None:
+        if self._suppress_history_preview > 0:
+            self._suppress_history_preview -= 1
+
     def _on_history_changed(self, _history=None) -> None:
+        if self._suppress_history_preview:
+            self._preview_doc_key = None
+            if not self._pending:
+                self._preview = self._document
+            self.state_changed.emit()
+            self.history_changed.emit()
+            return
         self._rebuild_preview()
         self._emit_preview()
         self.state_changed.emit()
@@ -177,22 +481,43 @@ class ProcessingController(QObject):
 
     def undo(self) -> bool:
         """Отменить последний пункт истории документа."""
+        self.cancel_interactive_preview(clear_cache=False)
+        self._interactive_active = False
         self.accept_pending_as_history()
-        changed = self._history.undo()
-        self._after_history_change()
+        self.begin_local_history_update()
+        try:
+            changed = self._history.undo()
+        finally:
+            self.end_local_history_update()
+        if changed:
+            self._after_history_change()
         return changed
 
     def redo(self) -> bool:
         """Повторить отменённый пункт истории документа."""
-        changed = self._history.redo()
-        self._after_history_change()
+        self.cancel_interactive_preview(clear_cache=False)
+        self._interactive_active = False
+        self.begin_local_history_update()
+        try:
+            changed = self._history.redo()
+        finally:
+            self.end_local_history_update()
+        if changed:
+            self._after_history_change()
         return changed
 
     def jump_to_history(self, index: int) -> bool:
         """Перейти к любому состоянию истории (0 — исходное)."""
+        self.cancel_interactive_preview(clear_cache=False)
+        self._interactive_active = False
         self.accept_pending_as_history()
-        changed = self._history.jump_to(index)
-        self._after_history_change()
+        self.begin_local_history_update()
+        try:
+            changed = self._history.jump_to(index)
+        finally:
+            self.end_local_history_update()
+        if changed:
+            self._after_history_change()
         return changed
 
     def _after_history_change(self) -> None:
@@ -369,7 +694,7 @@ class ProcessingController(QObject):
             return None
         if self._before_after or not self._pending:
             return self._document
-        if self._preview is None:
+        if self._preview is None or self._preview_stale:
             self._rebuild_preview()
         return self._preview
 
@@ -395,6 +720,7 @@ class ProcessingController(QObject):
             self._active_layer = self._default_layer()
         elif self._active_layer is None:
             self._active_layer = self._default_layer()
+        self.cancel_interactive_preview(clear_cache=True)
         self._preview_doc_key = None
         self._rebuild_preview()
         self.state_changed.emit()
@@ -414,9 +740,12 @@ class ProcessingController(QObject):
         пользователь продолжает с того же места. История начинается заново —
         действия прошлого запуска отменить нельзя.
         """
+        self.cancel_interactive_preview(clear_cache=True)
+        self._interactive_active = False
         self._document = document
         self._pending = {}
         self._preview_doc_key = None
+        self._preview_stale = False
         self._before_after = False
         self._active_tool = None
         self._history.clear()
@@ -649,6 +978,7 @@ class ProcessingController(QObject):
         Флаг нужен внешним вызовам (кисть фона), которые меняют документ
         напрямую и обязаны обновить изображение, не дублируя логику показа.
         """
+        self._preview_stale = False
         if self._document is None:
             self._preview = None
             self._preview_doc_key = None
@@ -681,23 +1011,52 @@ class ProcessingController(QObject):
         self.preview_changed.emit(self._renderer.render(source))
 
     def _touch(self) -> None:
+        self.cancel_interactive_preview(clear_cache=False)
         self._rebuild_preview()
         self._emit_preview()
         self.state_changed.emit()
 
     # ---- проявка (Э3) ----------------------------------------------------
-    def set_develop_param(self, name: str, value: int) -> None:
+    def set_develop_param(
+        self,
+        name: str,
+        value: int,
+        *,
+        interactive: Optional[bool] = None,
+        coalesce_large: bool = False,
+    ) -> None:
         """Изменить параметр проявки.
 
-        Один и тот же ползунок в пределах открытого жеста сливается в один
-        пункт истории; без открытого жеста каждая правка — отдельный пункт,
-        но соседние правки одного параметра всё равно уплотняются.
+        При ``interactive=True`` (или активном жесте ползунка) либо при
+        ``coalesce_large=True`` на крупном фото обновляет ``_pending``
+        немедленно и запускает коалесцированный уменьшенный предпросмотр в
+        фоне, не блокируя GUI-поток и не создавая очередь. Финальный
+        полноразмерный пересчёт выполняется на ``end_interactive_preview()``,
+        по таймеру стабилизации, на «Принять» и при экспорте.
         """
         if not self._can_apply_image_processing(self._active_layer):
             return
+        had_pending = bool(self._pending)
         recipe = self._ensure_pending(self._active_layer)
         develop = recipe.setdefault("develop", neutral_develop())
         develop[name] = int(value)
+
+        use_interactive = (
+            self._interactive_active if interactive is None else bool(interactive)
+        )
+        canvas = self._document.canvas_size
+        is_large = (
+            max(canvas.width(), canvas.height()) > self.INTERACTIVE_PREVIEW_MAX_SIDE
+        )
+        if use_interactive or (coalesce_large and is_large):
+            self._preview_stale = True
+            self._interactive_dirty = True
+            self._submit_interactive_preview()
+            if not had_pending:
+                self.state_changed.emit()
+            if not self._interactive_active:
+                self._settle_timer.start()
+            return
         self._touch()
 
     def reset_develop(self) -> None:
@@ -866,6 +1225,8 @@ class ProcessingController(QObject):
             return
         if self._gesture_depth:
             self.end_gesture()
+        self.cancel_interactive_preview(clear_cache=False)
+        self._interactive_active = False
         self.accept_pending_as_history()
         self._rebuild_preview()
         self._emit_preview()
@@ -874,6 +1235,8 @@ class ProcessingController(QObject):
 
     def cancel(self) -> None:
         """Отбросить незавершённую проявку/пластику/ретушь без сброса геометрии слоёв."""
+        self.cancel_interactive_preview(clear_cache=False)
+        self._interactive_active = False
         self._pending = {}
         self._rebuild_preview()
         self._emit_preview()
@@ -881,6 +1244,8 @@ class ProcessingController(QObject):
 
     def set_before_after(self, enabled: bool) -> None:
         self._before_after = bool(enabled)
+        if self._before_after:
+            self.cancel_interactive_preview(clear_cache=False)
         self._emit_preview()
 
     def reset_photo_processing(self) -> None:

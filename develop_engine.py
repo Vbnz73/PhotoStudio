@@ -74,57 +74,102 @@ def apply_develop(image: QImage, params: Optional[Dict[str, int]]) -> QImage:
     """Применить проявку к изображению, сохраняя альфа-канал.
 
     Нейтральные параметры возвращают исходное изображение без копии
-    (точная identity). Альфа-канал не изменяется никогда.
+    (точная identity). Альфа-канал не изменяется никогда. Исходное
+    изображение не изменяется на месте.
     """
     if is_neutral_develop(params):
         return image
     values = _clamp_params(params)
-    pixels = qimage_to_rgba(image)
-    rgb = pixels[:, :, :3].astype(np.float32)
+    rgba = image.convertToFormat(QImage.Format.Format_RGBA8888)
+    width, height = rgba.width(), rgba.height()
+    out_img = QImage(width, height, QImage.Format.Format_RGBA8888)
+    src_rows = np.frombuffer(
+        rgba.constBits(), dtype=np.uint8, count=rgba.sizeInBytes()
+    ).reshape(height, rgba.bytesPerLine())[:, : width * 4].reshape(height, width, 4)
+    dst_rows = np.frombuffer(
+        out_img.bits(), dtype=np.uint8, count=out_img.sizeInBytes()
+    ).reshape(height, out_img.bytesPerLine())[:, : width * 4].reshape(height, width, 4)
 
-    # Баланс белого (температура): тёплый +R/-B, холодный -R/+B.
     wb = values["white_balance"]
+    exposure = values["exposure"]
+    brightness = values["brightness"]
+    contrast = values["contrast"]
+    highlights = values["highlights"]
+    shadows = values["shadows"]
+    saturation = values["saturation"]
+
+    # Точные поканальные LUT (256 значений float32) для независимых операций:
+    # баланс белого -> экспозиция -> яркость -> контраст.
+    ramp = np.arange(256, dtype=np.float32)
+    luts = [ramp.copy(), ramp.copy(), ramp.copy()]
     if wb != 0.0:
         t = wb / 100.0
-        rgb[:, :, 0] *= (1.0 + 0.25 * t)
-        rgb[:, :, 2] *= (1.0 - 0.25 * t)
-
-    # Экспозиция: множитель в ступенях (±2 стопа при ±100).
-    exposure = values["exposure"]
+        luts[0] *= np.float32(1.0 + 0.25 * t)
+        luts[2] *= np.float32(1.0 - 0.25 * t)
     if exposure != 0.0:
-        rgb *= float(2.0 ** (exposure / 50.0))
-
-    # Яркость: аддитивное смещение.
-    brightness = values["brightness"]
+        mult = np.float32(2.0 ** (exposure / 50.0))
+        for ch in luts:
+            ch *= mult
     if brightness != 0.0:
-        rgb += brightness * 2.55
-
-    # Контраст вокруг средней точки 128.
-    contrast = values["contrast"]
+        add = np.float32(brightness * 2.55)
+        for ch in luts:
+            ch += add
     if contrast != 0.0:
-        factor = 1.0 + contrast / 100.0
-        rgb = (rgb - 128.0) * factor + 128.0
+        factor = np.float32(1.0 + contrast / 100.0)
+        for idx in range(3):
+            luts[idx] = (luts[idx] - np.float32(128.0)) * factor + np.float32(128.0)
 
-    # Света/тени: коррекция, взвешенная по яркости.
-    luminance = (
-        0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
-    )
-    highlights = values["highlights"]
+    # Когда света, тени и насыщенность равны 0, luminance не требуется вовсе:
+    # применяем готовые uint8-таблицы напрямую без выделения float32-буферов.
+    if highlights == 0.0 and shadows == 0.0 and saturation == 0.0:
+        u8_luts = [np.clip(np.rint(ch), 0, 255).astype(np.uint8) for ch in luts]
+        dst_rows[:, :, 0] = u8_luts[0][src_rows[:, :, 0]]
+        dst_rows[:, :, 1] = u8_luts[1][src_rows[:, :, 1]]
+        dst_rows[:, :, 2] = u8_luts[2][src_rows[:, :, 2]]
+        dst_rows[:, :, 3] = src_rows[:, :, 3]
+        return out_img
+
+    # Общий путь с luminance: выполняем LUT-выборку сразу в три плоских буфера
+    # float32 и переиспользуем временный массив для весов светов/теней.
+    r = luts[0][src_rows[:, :, 0]]
+    g = luts[1][src_rows[:, :, 1]]
+    b = luts[2][src_rows[:, :, 2]]
+
+    luminance = np.empty((height, width), dtype=np.float32)
+    tmp = np.empty((height, width), dtype=np.float32)
+    np.multiply(r, np.float32(0.299), out=luminance)
+    np.multiply(g, np.float32(0.587), out=tmp)
+    luminance += tmp
+    np.multiply(b, np.float32(0.114), out=tmp)
+    luminance += tmp
+
     if highlights != 0.0:
-        weight = np.clip((luminance - 128.0) / 127.0, 0.0, 1.0)
-        rgb += (highlights * 2.55) * weight[:, :, None]
-    shadows = values["shadows"]
+        np.subtract(luminance, np.float32(128.0), out=tmp)
+        tmp /= np.float32(127.0)
+        np.clip(tmp, np.float32(0.0), np.float32(1.0), out=tmp)
+        tmp *= np.float32(highlights * 2.55)
+        r += tmp
+        g += tmp
+        b += tmp
     if shadows != 0.0:
-        weight = np.clip((128.0 - luminance) / 128.0, 0.0, 1.0)
-        rgb += (shadows * 2.55) * weight[:, :, None]
-
-    # Насыщенность относительно яркости.
-    saturation = values["saturation"]
+        np.subtract(np.float32(128.0), luminance, out=tmp)
+        tmp /= np.float32(128.0)
+        np.clip(tmp, np.float32(0.0), np.float32(1.0), out=tmp)
+        tmp *= np.float32(shadows * 2.55)
+        r += tmp
+        g += tmp
+        b += tmp
     if saturation != 0.0:
-        factor = 1.0 + saturation / 100.0
-        gray = luminance[:, :, None]
-        rgb = gray + (rgb - gray) * factor
+        factor = np.float32(1.0 + saturation / 100.0)
+        for ch in (r, g, b):
+            ch -= luminance
+            ch *= factor
+            ch += luminance
 
-    pixels[:, :, :3] = np.clip(np.rint(rgb), 0, 255).astype(np.uint8)
-    # Альфа (pixels[:, :, 3]) остаётся нетронутой.
-    return rgba_to_qimage(pixels)
+    for idx, ch in enumerate((r, g, b)):
+        np.rint(ch, out=ch)
+        np.clip(ch, np.float32(0.0), np.float32(255.0), out=ch)
+        dst_rows[:, :, idx] = ch
+    # Альфа (src_rows[:, :, 3]) остаётся нетронутой.
+    dst_rows[:, :, 3] = src_rows[:, :, 3]
+    return out_img

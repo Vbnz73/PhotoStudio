@@ -442,6 +442,10 @@ class CanvasLayerManipulator(QObject):
     def paint_overlay(self, painter: QPainter) -> None:
         if not self._is_processing_canvas_ready() or self._is_brush_active():
             return
+        # На зафиксированной композиции в режиме «Разметка» голубую рамку слоя
+        # и маркер поворота скрываем; при активном режиме «Обработка» показываем.
+        if not getattr(self.view, "layer_overlay_visible", True):
+            return
         # Ctrl+H: рамка, углы, маркер поворота и подписи — служебные элементы.
         if not getattr(self.view, "service_elements_visible", True):
             return

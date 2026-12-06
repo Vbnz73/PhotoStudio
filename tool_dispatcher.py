@@ -17,8 +17,20 @@ class ToolDispatcher:
     def __init__(self, controller: ProcessingController):
         self._controller = controller
 
-    def develop_param(self, name: str, value: int) -> None:
-        self._controller.set_develop_param(name, value)
+    def develop_param(
+        self,
+        name: str,
+        value: int,
+        *,
+        interactive: Optional[bool] = None,
+        coalesce_large: bool = False,
+    ) -> None:
+        self._controller.set_develop_param(
+            name,
+            value,
+            interactive=interactive,
+            coalesce_large=coalesce_large,
+        )
 
     def geometry(self, dx=None, dy=None, scale=None, rotation=None) -> None:
         self._controller.set_geometry(dx=dx, dy=dy, scale=scale, rotation=rotation)
