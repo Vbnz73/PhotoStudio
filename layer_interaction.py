@@ -308,12 +308,25 @@ class CanvasLayerManipulator(QObject):
             pass
         elif section == "retouch" and tool == "smooth_brush":
             pass
+        elif section == "eraser" and tool == "eraser_brush":
+            pass
         else:
             return False
         layer_id = self.controller.active_layer()
         if layer_id is None:
             return False
-        layer = self.controller.document().get_layer(layer_id)
+        doc = self.controller.document()
+        if doc is None:
+            return False
+        try:
+            layer = doc.get_layer(layer_id)
+        except (KeyError, ValueError):
+            return False
+        if section == "eraser":
+            can_erase = getattr(self.controller, "can_erase", None)
+            if callable(can_erase):
+                return bool(can_erase(layer_id))
+            return not _is_protected(layer)
         return not _is_protected(layer) and _layer_role(layer) != BACKGROUND_ROLE
 
     def _layer_stack_index(self, doc: PhotoDocument, layer_id: str) -> int:
@@ -482,7 +495,7 @@ class CanvasLayerManipulator(QObject):
         if getattr(self.view, "background_brush_enabled", False):
             return False
 
-        # 3. Кисти пластики и ретуши (когда пользователь явно включил кисть).
+        # 3. Кисти пластики, ретуши и резинки (когда пользователь явно включил кисть).
         if self.stroke_handler is not None:
             if etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
                 if self._is_stroke_tool_enabled() and self.stroke_handler(True, event, "start"):
@@ -592,7 +605,10 @@ class CanvasLayerManipulator(QObject):
         pos = event.position()
         if self._drag_mode is None or self._drag_layer_id is None:
             # Подсказка курсора над маркерами трансформации.
-            if not getattr(self.view, "_space_down", False):
+            if (
+                not getattr(self.view, "_space_down", False)
+                and not self._is_brush_active()
+            ):
                 handle = self._hit_test_handle(pos)
                 if handle == "rotate":
                     self.view.setCursor(Qt.CursorShape.CrossCursor)

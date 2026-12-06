@@ -25,49 +25,56 @@ import tempfile
 import time
 import types
 import unittest
+from typing import Optional
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import numpy as np
-from PySide6.QtCore import QPoint, QPointF, QRectF, QSettings, QSize, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QWheelEvent
-from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
-
-if sys.platform != "win32" and "main" not in sys.modules:
-    _orig_thumb = sys.modules.get("thumbnail_provider")
-    _thumb_stub = types.ModuleType("thumbnail_provider")
-    _thumb_stub.get_thumbnail = lambda *args, **kwargs: None
-    sys.modules["thumbnail_provider"] = _thumb_stub
-    try:
-        import main as studio
-    finally:
-        if _orig_thumb is None:
-            sys.modules.pop("thumbnail_provider", None)
-        else:
-            sys.modules["thumbnail_provider"] = _orig_thumb
+try:
+    import numpy as np
+    from PySide6.QtCore import QPoint, QPointF, QRectF, QSettings, QSize, Qt
+    from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QWheelEvent
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+except ImportError as error:  # pragma: no cover
+    DEPENDENCY_ERROR = f"{type(error).__name__}: {error}"
+    np = QPoint = QPointF = QRectF = QSettings = QSize = Qt = None
+    QColor = QImage = QPainter = QPixmap = QWheelEvent = QTest = QApplication = None
 else:
-    import main as studio
+    DEPENDENCY_ERROR = None
+    if sys.platform != "win32" and "main" not in sys.modules:
+        _orig_thumb = sys.modules.get("thumbnail_provider")
+        _thumb_stub = types.ModuleType("thumbnail_provider")
+        _thumb_stub.get_thumbnail = lambda *args, **kwargs: None
+        sys.modules["thumbnail_provider"] = _thumb_stub
+        try:
+            import main as studio
+        finally:
+            if _orig_thumb is None:
+                sys.modules.pop("thumbnail_provider", None)
+            else:
+                sys.modules["thumbnail_provider"] = _orig_thumb
+    else:
+        import main as studio
 
-from clothing_catalog import ClothingCatalog
-from layer_interaction import (
-    CanvasLayerManipulator,
-    document_to_view,
-    hit_test_layer,
-    layer_quad_in_document,
-    view_to_document,
-)
-from markup_view import MarkupView
-from photo_document import CompositeRenderer, PhotoDocument, PhotoLayer
-from processing_controller import ProcessingController, layer_role
-from processing_section import ProcessingSection
+    from clothing_catalog import ClothingCatalog
+    from layer_interaction import (
+        CanvasLayerManipulator,
+        document_to_view,
+        hit_test_layer,
+        layer_quad_in_document,
+        view_to_document,
+    )
+    from markup_view import MarkupView
+    from photo_document import CompositeRenderer, PhotoDocument, PhotoLayer
+    from processing_controller import ProcessingController, layer_role
+    from processing_section import ProcessingSection
 
 
 ALL_SECTIONS = ("develop", "background", "retouch", "warp", "clothing")
 
 
-def _ensure_app() -> QApplication:
+def _ensure_app():
     app = QApplication.instance()
     if app is None:
         app = QApplication([])
@@ -77,10 +84,14 @@ def _ensure_app() -> QApplication:
 def _make_portrait_image(
     width: int = 240,
     height: int = 300,
-    bg_color: QColor = QColor(235, 240, 245, 255),
-    body_color: QColor = QColor(195, 130, 105, 255),
-) -> QImage:
+    bg_color: Optional["QColor"] = None,
+    body_color: Optional["QColor"] = None,
+):
     """Портрет на однородном фоне: голова и плечи в центре, фон по краям."""
+    if bg_color is None:
+        bg_color = QColor(235, 240, 245, 255)
+    if body_color is None:
+        body_color = QColor(195, 130, 105, 255)
     image = QImage(width, height, QImage.Format.Format_ARGB32)
     image.fill(bg_color)
     painter = QPainter(image)
@@ -92,7 +103,7 @@ def _make_portrait_image(
     return image
 
 
-def _make_portrait_mask(width: int = 240, height: int = 300) -> QImage:
+def _make_portrait_mask(width: int = 240, height: int = 300):
     """Маска портрета: 255 на фигуре, 0 на удалённом фоне вокруг неё."""
     mask = QImage(width, height, QImage.Format.Format_Grayscale8)
     mask.fill(0)
@@ -109,13 +120,15 @@ def _save_collar_suit_png(
     path: str,
     width: int = 240,
     height: int = 300,
-    suit_color: QColor = QColor(25, 65, 160, 255),
-) -> QImage:
+    suit_color: Optional["QColor"] = None,
+):
     """PNG-костюм с прозрачным верхом, прозрачным V-вырезом на шее и прозрачными полями.
 
     Непрозрачная ткань: x=[50..190], y=[175..295], КРОМЕ прозрачного выреза
     горловины x=[100..140], y=[175..225]. Всё за пределами — alpha=0.
     """
+    if suit_color is None:
+        suit_color = QColor(25, 65, 160, 255)
     img = QImage(width, height, QImage.Format.Format_ARGB32)
     img.fill(QColor(0, 0, 0, 0))
     for y in range(175, 295):
@@ -131,9 +144,11 @@ def _save_badge_png(
     path: str,
     width: int = 240,
     height: int = 300,
-    color: QColor = QColor(210, 40, 55, 255),
-) -> QImage:
+    color: Optional["QColor"] = None,
+):
     """Второй PNG-слой (значок): непрозрачный квадрат x=[145..180], y=[200..235]."""
+    if color is None:
+        color = QColor(210, 40, 55, 255)
     img = QImage(width, height, QImage.Format.Format_ARGB32)
     img.fill(QColor(0, 0, 0, 0))
     for y in range(200, 235):
@@ -248,6 +263,8 @@ class CombinedCanvasRig:
         self.tmp.cleanup()
 
 
+@unittest.skipIf(DEPENDENCY_ERROR is not None,
+                 f"Недоступны Qt/NumPy: {DEPENDENCY_ERROR}")
 class MandatoryTenScenariosTests(unittest.TestCase):
     """Проверка всех 10 обязательных кейсов на общем документе с фоном, маской и PNG."""
 
@@ -540,6 +557,8 @@ class MandatoryTenScenariosTests(unittest.TestCase):
         self.assertEqual(_qimage_bytes(self.rig.doc.get_layer(self.rig.clothing_id).image), orig_cloth_bytes)
 
 
+@unittest.skipIf(DEPENDENCY_ERROR is not None,
+                 f"Недоступны Qt/NumPy: {DEPENDENCY_ERROR}")
 class UnifiedPanelHandlesAndFullWindowWorkflowTests(unittest.TestCase):
     """Проверка совместимости инструментов, зума/ручек и полного окна PhotoStudio."""
 
@@ -963,6 +982,167 @@ class UnifiedPanelHandlesAndFullWindowWorkflowTests(unittest.TestCase):
                 window.close()
                 window.deleteLater()
                 app.processEvents()
+            tmp.cleanup()
+
+
+@unittest.skipIf(DEPENDENCY_ERROR is not None,
+                 f"Недоступны Qt/NumPy: {DEPENDENCY_ERROR}")
+class EraserAndStrokeRoutingTests(unittest.TestCase):
+    """Регрессия: eraser_brush рисует маску слоя, а не перетаскивает слой."""
+
+    def _open_locked_window(self, tmp):
+        app = _ensure_app()
+        photo_path = os.path.join(tmp.name, "portrait.png")
+        portrait = _make_portrait_image(240, 300)
+        self.assertTrue(portrait.save(photo_path, "PNG"))
+        settings = QSettings(
+            os.path.join(tmp.name, "settings.ini"),
+            QSettings.Format.IniFormat,
+        )
+        with patch.dict(
+            os.environ, {"APPDATA": tmp.name, "LOCALAPPDATA": tmp.name}
+        ), patch.object(studio, "QSettings", return_value=settings):
+            window = studio.PhotoStudio()
+        window.recovery_dir = studio.Path(tmp.name) / "recovery"
+        window.resize(1200, 780)
+        window.show()
+        app.processEvents()
+        window.load_photo(photo_path)
+        window.photo_view.crop_rect = QRectF(0, 0, 240, 300)
+        window.lock_composition()
+        app.processEvents()
+        return app, window
+
+    def test_eraser_brush_erases_mask_without_moving_photo_layer(self):
+        tmp = tempfile.TemporaryDirectory()
+        window = None
+        try:
+            app, window = self._open_locked_window(tmp)
+            ctrl = window.processing_controller
+            sec = window.processing_section
+            sec.tabs.setCurrentIndex(5)  # Резинка
+            app.processEvents()
+            self.assertEqual(ctrl.active_section(), "eraser")
+            self.assertFalse(sec.eraser_brush_button.isChecked())
+
+            # Пока резинка выключена, перетаскивание двигает слой.
+            _drag_on_view(window.photo_view, (120.0, 140.0), (134.0, 148.0))
+            moved = dict(ctrl.layer_geometry("working-image"))
+            self.assertAlmostEqual(moved["dx"], 14.0, delta=0.8)
+            self.assertEqual(ctrl.layer_alpha_at("working-image", 125, 144), 255)
+
+            # Включаем eraser_brush: _is_stroke_tool_enabled -> True, слой не двигается.
+            sec.eraser_brush_button.click()
+            app.processEvents()
+            self.assertTrue(sec.eraser_brush_button.isChecked())
+            self.assertEqual(ctrl.active_tool(), "eraser_brush")
+            self.assertTrue(window.layer_manipulator._is_stroke_tool_enabled())
+            self.assertTrue(window.layer_manipulator._is_brush_active())
+
+            _drag_on_view(window.photo_view, (110.0, 140.0), (135.0, 140.0))
+            self.assertEqual(ctrl.layer_geometry("working-image"), moved)
+            self.assertEqual(ctrl.layer_alpha_at("working-image", 122, 140), 0)
+            self.assertEqual(ctrl.history().labels()[-1], "Резинка")
+
+            # Отмена восстанавливает альфу слоя, не трогая геометрию.
+            self.assertTrue(ctrl.undo())
+            self.assertEqual(ctrl.layer_alpha_at("working-image", 122, 140), 255)
+            self.assertEqual(ctrl.layer_geometry("working-image"), moved)
+        finally:
+            if window is not None:
+                window.background_border_preview_timer.stop()
+                window.photo_document = None
+                window.processing_controller.set_document(None)
+                window.close()
+                window.deleteLater()
+                _ensure_app().processEvents()
+            tmp.cleanup()
+
+    def test_eraser_brush_works_on_background_and_clothing_while_warp_retouch_respect_matrix(self):
+        tmp = tempfile.TemporaryDirectory()
+        window = None
+        try:
+            app, window = self._open_locked_window(tmp)
+            ctrl = window.processing_controller
+            sec = window.processing_section
+
+            suit_path = os.path.join(tmp.name, "suit.png")
+            _save_collar_suit_png(suit_path)
+            suit_item = window.clothing_catalog.add_png(suit_path, name="Пиджак")
+            clothing_id = sec.place_clothing(suit_item["id"])
+            app.processEvents()
+
+            # 1. На слое «Фон» резинка работает и не двигает слой; пластика/ретушь на фоне выключены.
+            ctrl.set_active_layer("background-fill")
+            ctrl.set_active_section("warp")
+            ctrl.set_active_tool("warp_brush")
+            self.assertFalse(window.layer_manipulator._is_stroke_tool_enabled())
+            ctrl.set_active_section("retouch")
+            ctrl.set_active_tool("smooth_brush")
+            self.assertFalse(window.layer_manipulator._is_stroke_tool_enabled())
+
+            sec.tabs.setCurrentIndex(5)  # Резинка
+            app.processEvents()
+            sec.eraser_brush_button.click()
+            app.processEvents()
+            self.assertTrue(window.layer_manipulator._is_stroke_tool_enabled())
+            bg_geom_before = dict(ctrl.layer_geometry("background-fill"))
+            _drag_on_view(window.photo_view, (25.0, 30.0), (45.0, 30.0))
+            self.assertEqual(ctrl.layer_geometry("background-fill"), bg_geom_before)
+            self.assertEqual(ctrl.layer_alpha_at("background-fill", 35, 30), 0)
+
+            # 2. На слое «Одежда» резинка тоже стирает альфу, не сдвигая одежду.
+            ctrl.set_active_layer(clothing_id)
+            app.processEvents()
+            self.assertTrue(window.layer_manipulator._is_stroke_tool_enabled())
+            cloth_geom_before = dict(ctrl.layer_geometry(clothing_id))
+            _drag_on_view(window.photo_view, (70.0, 220.0), (95.0, 220.0))
+            self.assertEqual(ctrl.layer_geometry(clothing_id), cloth_geom_before)
+            self.assertEqual(ctrl.layer_alpha_at(clothing_id, 82, 220), 0)
+
+            # 3. Защищённый слой или устаревший layer_id не вызывают KeyError и не включают кисть.
+            ctrl._active_layer = "protected-stamp-corner"
+            self.assertFalse(window.layer_manipulator._is_stroke_tool_enabled())
+            ctrl._active_layer = "missing-layer-id"
+            self.assertFalse(window.layer_manipulator._is_stroke_tool_enabled())
+        finally:
+            if window is not None:
+                window.background_border_preview_timer.stop()
+                window.photo_document = None
+                window.processing_controller.set_document(None)
+                window.close()
+                window.deleteLater()
+                _ensure_app().processEvents()
+            tmp.cleanup()
+
+    def test_space_pan_keeps_priority_over_eraser_brush(self):
+        tmp = tempfile.TemporaryDirectory()
+        window = None
+        try:
+            app, window = self._open_locked_window(tmp)
+            ctrl = window.processing_controller
+            sec = window.processing_section
+            sec.tabs.setCurrentIndex(5)
+            app.processEvents()
+            sec.eraser_brush_button.click()
+            app.processEvents()
+
+            window.photo_view.set_space_pan(True)
+            _drag_on_view(window.photo_view, (120.0, 150.0), (140.0, 165.0))
+            window.photo_view.set_space_pan(False)
+            self.assertEqual(ctrl.layer_alpha_at("working-image", 130, 157), 255)
+            self.assertEqual(
+                ctrl.layer_geometry("working-image"),
+                {"dx": 0.0, "dy": 0.0, "scale": 1.0, "rotation": 0.0},
+            )
+        finally:
+            if window is not None:
+                window.background_border_preview_timer.stop()
+                window.photo_document = None
+                window.processing_controller.set_document(None)
+                window.close()
+                window.deleteLater()
+                _ensure_app().processEvents()
             tmp.cleanup()
 
 

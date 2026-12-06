@@ -5354,10 +5354,6 @@ class PhotoStudio(QMainWindow):
             if canvas.isNull():
                 raise ValueError("Повреждён кадр снимка")
             canvas = canvas.convertToFormat(QImage.Format.Format_RGBA8888)
-            if snapshot.composition_rect:
-                composition = QRectF(*snapshot.composition_rect)
-            else:
-                composition = QRectF(0, 0, canvas.width(), canvas.height())
             layers = [
                 PhotoLayer(
                     entry["image"],
@@ -5370,11 +5366,25 @@ class PhotoStudio(QMainWindow):
                 )
                 for entry in snapshot.layers
             ]
+            canvas_width = getattr(snapshot, "canvas_width", None)
+            canvas_height = getattr(snapshot, "canvas_height", None)
+            if canvas_width is not None and canvas_height is not None:
+                canvas_size = QSize(int(canvas_width), int(canvas_height))
+            elif layers:
+                canvas_size = layers[0].image.size()
+            else:
+                canvas_size = QSize(int(canvas.width()), int(canvas.height()))
+            if snapshot.composition_rect:
+                composition = QRectF(*snapshot.composition_rect)
+            else:
+                composition = QRectF(
+                    0, 0, canvas_size.width(), canvas_size.height()
+                )
             # Metadata композиции (формат экспорта и т.п.) берём из снимка.
             metadata = dict(getattr(snapshot, "metadata", None) or {})
             document = PhotoDocument(
                 original_image=canvas,
-                canvas_size=QSize(int(canvas.width()), int(canvas.height())),
+                canvas_size=canvas_size,
                 layers=layers,
                 composition_rect=composition,
                 source_path=source,
@@ -5405,18 +5415,60 @@ class PhotoStudio(QMainWindow):
         """
         self._recovery_restoring = True
         try:
+            options = options or {}
             canvas = document.original_image
             if canvas.isNull():
                 raise ValueError("Повреждён кадр документа")
             canvas = canvas.convertToFormat(QImage.Format.Format_RGBA8888)
             source = document.source_path
             rect = QRectF(document.composition_rect)
+            if rect.isEmpty():
+                rect = QRectF(
+                    0, 0,
+                    document.canvas_size.width(),
+                    document.canvas_size.height(),
+                )
             pixmap = QPixmap.fromImage(canvas)
+            rendered = QPixmap.fromImage(self.composite_renderer.render(document))
+            if rendered.isNull():
+                raise ValueError("Повреждён кадр документа")
+            corner_mask = None
+            for layer in document.layers:
+                role = (layer.metadata or {}).get("role")
+                if layer.layer_id == "protected-stamp-corner" or role == "protected-stamp-corner":
+                    if layer.mask is not None and not layer.mask.isNull():
+                        gray = layer.mask.convertToFormat(QImage.Format.Format_Grayscale8)
+                        if not gray.isNull() and gray.width() > 0 and gray.height() > 0:
+                            rows = np.frombuffer(
+                                gray.constBits(), dtype=np.uint8, count=gray.sizeInBytes()
+                            ).reshape(gray.height(), gray.bytesPerLine())
+                            corner_mask = rows[:, :gray.width()].copy()
+                    break
             self.current_photo_path = source
-            self.current_pixmap = pixmap
+            self.current_pixmap = rendered.copy()
             self.original_pixmap = pixmap.copy()
-            self.working_pixmap = QPixmap.fromImage(canvas)
+            self.working_pixmap = rendered.copy()
             self.background_source_pixmap = None
+            self.background_protected_mask = corner_mask
+            self.markup_state_before_lock = {
+                "pixmap": pixmap.copy(),
+                "crop_rect": QRectF(rect),
+                "left_eye": None,
+                "right_eye": None,
+                "head_top": None,
+                "chin": None,
+                "face_rect": None,
+                "rotation_angle": 0.0,
+                "zoom": 1.0,
+                "fit_scale": None,
+                "pan_offset": QPointF(0, 0),
+                "auto_fit": True,
+                "view_metrics": None,
+                "crop_ratio_locked": False,
+                "margin_fit_applied": False,
+                "show_markup_points": True,
+                "active_tool": "move",
+            }
             self._export_size = None
             self._export_cache = None
             self.photo_view.set_photo(pixmap)
@@ -5430,8 +5482,27 @@ class PhotoStudio(QMainWindow):
                 active_layer=options.get("active_layer"),
                 section=options.get("section"),
             )
-            self.photo_view.update_photo_pixels(
-                QPixmap.fromImage(self.composite_renderer.render(document)))
+            self.photo_view.update_photo_pixels(rendered)
+            self.photo_view.fit_photo()
+            for widget_name in (
+                "left_eye_button",
+                "right_eye_button",
+                "head_top_button",
+                "chin_button",
+                "align_eyes_button",
+                "align_vertical_button",
+                "reset_marks_button",
+                "detect_button",
+                "top_margin_input",
+                "bottom_margin_input",
+                "apply_margins_button",
+                "lock_composition_button",
+            ):
+                widget = getattr(self, widget_name, None)
+                if widget is not None:
+                    widget.setEnabled(False)
+            if hasattr(self, "unlock_composition_button"):
+                self.unlock_composition_button.setEnabled(True)
             self.change_mode("processing")
             self.update_file_preview(self.working_pixmap)
             self._refresh_history_panel()

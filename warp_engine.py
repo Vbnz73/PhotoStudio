@@ -71,8 +71,12 @@ def _affected_region(strokes, protection, width, height):
 
 
 def _bilinear_sample(src, mx, my):
-    """Bilinear-выборка из src (H×W×4) по координатам mx,my с краевым clamp."""
+    """Bilinear-выборка из src (H×W×4) по локальным координатам mx,my с краевым clamp."""
     height, width = src.shape[:2]
+    if height <= 0 or width <= 0:
+        return src.astype(np.float32)
+    mx = np.clip(mx, 0.0, float(width - 1))
+    my = np.clip(my, 0.0, float(height - 1))
     x0 = np.floor(mx).astype(np.int64)
     y0 = np.floor(my).astype(np.int64)
     x1 = np.clip(x0 + 1, 0, width - 1)
@@ -156,11 +160,32 @@ class WarpEngine:
             disp_x[min_y:max_y, min_x:max_x][inside] = 0.0
             disp_y[min_y:max_y, min_x:max_x][inside] = 0.0
 
+        if not (np.any(disp_x) or np.any(disp_y)):
+            return image
+
         # Инверсная выборка: чтобы сдвинуть содержимое в направлении (ux,uy),
-        # берём пиксели из (x - disp_x, y - disp_y).
+        # берём пиксели из (x - disp_x, y - disp_y) в локальных координатах
+        # вырезанного патча-источника.
         mx = xx - disp_x
         my = yy - disp_y
-        sampled = _bilinear_sample(pixels.astype(np.float32), mx, my)
+        src_left = min(left, max(0, int(np.floor(float(mx.min())))))
+        src_top = min(top, max(0, int(np.floor(float(my.min())))))
+        src_right = max(right, min(width, int(np.ceil(float(mx.max()))) + 1))
+        src_bottom = max(bottom, min(height, int(np.ceil(float(my.max()))) + 1))
+        if (src_left, src_top, src_right, src_bottom) == (left, top, right, bottom):
+            src_pixels = pixels
+        elif (src_left, src_top, src_right, src_bottom) == (0, 0, width, height):
+            src_pixels = qimage_to_rgba(image)
+        else:
+            src_pixels = qimage_to_rgba(
+                image.copy(src_left, src_top, src_right - src_left,
+                           src_bottom - src_top)
+            )
+        sampled = _bilinear_sample(
+            src_pixels.astype(np.float32),
+            mx - src_left,
+            my - src_top,
+        )
         out = np.clip(np.rint(sampled), 0, 255).astype(np.uint8)
         # Пиксели с нулевым смещением остаются точно исходными.
         zero = (disp_x == 0.0) & (disp_y == 0.0)

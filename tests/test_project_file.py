@@ -254,6 +254,57 @@ class ProjectWindowTests(unittest.TestCase):
         self.assertEqual(self.window.save_project_action.shortcut().toString(),
                          "Ctrl+S")
 
+    def test_save_and_reopen_cropped_pstudio_project(self):
+        """Кадрированный проект .pstudio открывается без ValueError с исходной геометрией."""
+        self.window.unlock_composition()
+        self.app.processEvents()
+        self.window.photo_view.crop_rect = QRectF(30, 40, 140, 180)
+        self.window.lock_composition()
+        self.app.processEvents()
+
+        self.controller.begin_gesture("Перемещение")
+        self.controller.set_geometry(dx=9, dy=4,
+                                     layer_id=self.controller.active_layer())
+        self.controller.end_gesture()
+        self.controller.set_active_section("eraser")
+        self.controller.begin_gesture("Резинка")
+        self.controller.erase_stroke(70, 90, 80, 90, 12, 0.5)
+        self.controller.end_gesture()
+
+        geometry = dict(self.controller.layer_geometry())
+        with patch.object(studio.QFileDialog, "getSaveFileName",
+                          return_value=(str(self.project), "")):
+            with redirect_stdout(io.StringIO()):
+                self.window.save_project()
+
+        with redirect_stdout(io.StringIO()):
+            second = studio.PhotoStudio()
+        second.recovery_dir = self.root / "session_cropped"
+        second.show()
+        self.app.processEvents()
+        with patch.object(studio.QFileDialog, "getOpenFileName",
+                          return_value=(str(self.project), "")):
+            with redirect_stdout(io.StringIO()):
+                second.open_project()
+        self.app.processEvents()
+
+        restored = second.processing_controller
+        self.assertIsNotNone(second.photo_document)
+        self.assertEqual(second.photo_document.canvas_size, QSize(140, 180))
+        self.assertEqual(second.photo_document.original_image.size(), QSize(240, 300))
+        self.assertEqual(second.photo_document.composition_rect,
+                         QRectF(30, 40, 140, 180))
+        self.assertEqual(second.photo_view.crop_rect, QRectF(30, 40, 140, 180))
+        self.assertEqual(second.working_pixmap.size(), QSize(140, 180))
+        self.assertEqual(second.current_pixmap.size(), QSize(140, 180))
+        self.assertEqual(second.photo_view.pixmap.size(), QSize(140, 180))
+        self.assertEqual(second.original_pixmap.size(), QSize(240, 300))
+        self.assertEqual(restored.layer_geometry(), geometry)
+        self.assertEqual(restored.layer_alpha_at("working-image", 75, 90), 0)
+        self.assertEqual(restored.active_section(), "eraser")
+        second.close()
+        self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

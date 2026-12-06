@@ -311,6 +311,150 @@ class RecoveryWindowTests(unittest.TestCase):
         self.assertIs(self.window.photo_document, before)
         self.assertTrue(self._warnings)
 
+    def test_restore_cropped_session_keeps_canvas_and_composition_geometry(self):
+        """Кадрированный снимок (canvas_size != original_image.size()) восстанавливается без ValueError."""
+        self.window.unlock_composition()
+        self.app.processEvents()
+        self.window.photo_view.crop_rect = QRectF(40, 50, 120, 160)
+        self.window.lock_composition()
+        self.app.processEvents()
+        self.window._recovery_throttle.reset()
+
+        self.controller.begin_gesture("Перемещение")
+        self.controller.set_geometry(dx=6, dy=-4,
+                                     layer_id=self.controller.active_layer())
+        self.controller.end_gesture()
+        self.controller.set_active_section("eraser")
+        self.controller.begin_gesture("Резинка")
+        self.controller.erase_stroke(60, 80, 70, 80, 10, 0.5)
+        self.controller.end_gesture()
+        self.window._refresh_history_panel()
+
+        raw = recovery.read_snapshot(self.window.recovery_dir)
+        self.assertIsNotNone(raw)
+        self.assertEqual(raw["canvas_size"], [120, 160])
+
+        with redirect_stdout(io.StringIO()):
+            second = studio.PhotoStudio()
+        second.recovery_dir = self.window.recovery_dir
+        second.show()
+        self.app.processEvents()
+        with patch.object(QMessageBox, "question",
+                          staticmethod(lambda *args, **kwargs:
+                                       QMessageBox.StandardButton.Yes)):
+            with redirect_stdout(io.StringIO()):
+                second._maybe_offer_recovery()
+        self.app.processEvents()
+
+        self.assertIsNotNone(second.photo_document)
+        self.assertTrue(second.photo_view.composition_locked)
+        self.assertEqual(second.photo_document.canvas_size, QSize(120, 160))
+        self.assertEqual(second.photo_document.original_image.size(), QSize(240, 300))
+        self.assertEqual(second.photo_document.composition_rect,
+                         QRectF(40, 50, 120, 160))
+        self.assertEqual(second.photo_view.crop_rect, QRectF(40, 50, 120, 160))
+        self.assertEqual(second.working_pixmap.size(), QSize(120, 160))
+        self.assertEqual(second.current_pixmap.size(), QSize(120, 160))
+        self.assertEqual(second.photo_view.pixmap.size(), QSize(120, 160))
+        self.assertEqual(second.original_pixmap.size(), QSize(240, 300))
+        self.assertEqual(second.processing_controller.layer_geometry()["dx"], 6.0)
+        self.assertEqual(second.processing_controller.layer_alpha_at(
+            "working-image", 65, 80), 0)
+        second.close()
+        self.app.processEvents()
+
+    def test_restore_padded_crop_extending_outside_original(self):
+        """Рамка, выходящая за границы оригинала (белые поля), тоже восстанавливается."""
+        self.window.unlock_composition()
+        self.app.processEvents()
+        self.window.photo_view.crop_rect = QRectF(-20, -10, 180, 220)
+        self.window.lock_composition()
+        self.app.processEvents()
+        self.window._recovery_throttle.reset()
+        self.controller.begin_gesture("Перемещение")
+        self.controller.set_geometry(dx=3, dy=2,
+                                     layer_id=self.controller.active_layer())
+        self.controller.end_gesture()
+        self.window._refresh_history_panel()
+
+        raw = recovery.read_snapshot(self.window.recovery_dir)
+        self.assertEqual(raw["canvas_size"], [180, 220])
+        with redirect_stdout(io.StringIO()):
+            second = studio.PhotoStudio()
+        second.recovery_dir = self.window.recovery_dir
+        second.show()
+        self.app.processEvents()
+        with patch.object(QMessageBox, "question",
+                          staticmethod(lambda *args, **kwargs:
+                                       QMessageBox.StandardButton.Yes)):
+            with redirect_stdout(io.StringIO()):
+                second._maybe_offer_recovery()
+        self.app.processEvents()
+        self.assertEqual(second.photo_document.canvas_size, QSize(180, 220))
+        self.assertEqual(second.photo_document.original_image.size(), QSize(240, 300))
+        self.assertEqual(second.photo_document.composition_rect,
+                         QRectF(-20, -10, 180, 220))
+        second.close()
+        self.app.processEvents()
+
+    def test_missing_composition_rect_falls_back_to_canvas_size(self):
+        self.window.unlock_composition()
+        self.app.processEvents()
+        self.window.photo_view.crop_rect = QRectF(40, 50, 120, 160)
+        self.window.lock_composition()
+        self.app.processEvents()
+        self.window._recovery_throttle.reset()
+        self.controller.begin_gesture("Перемещение")
+        self.controller.set_geometry(dx=2, dy=0,
+                                     layer_id=self.controller.active_layer())
+        self.controller.end_gesture()
+        self.window._refresh_history_panel()
+
+        raw = recovery.read_snapshot(self.window.recovery_dir)
+        raw.pop("composition_rect", None)
+        self.assertTrue(self.window._load_document_from_payload(raw))
+        self.assertEqual(self.window.photo_document.canvas_size, QSize(120, 160))
+        self.assertEqual(self.window.photo_document.composition_rect,
+                         QRectF(0, 0, 120, 160))
+
+    def test_mismatched_canvas_size_rejects_cleanly_without_losing_document(self):
+        self._make_edits()
+        before = self.window.photo_document
+        raw = recovery.read_snapshot(self.window.recovery_dir)
+        raw["canvas_size"] = [10, 10]
+        self.assertFalse(self.window._load_document_from_payload(raw))
+        self.assertIs(self.window.photo_document, before)
+        self.assertTrue(self._warnings)
+
+
+class RecoveryFormatHeadlessTests(unittest.TestCase):
+    """Проверки модуля recovery без Qt/NumPy (атомарность, версии, троттлинг)."""
+
+    def test_headless_write_read_and_throttle(self):
+        import recovery as rec
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = {
+                "version": rec.FORMAT_VERSION,
+                "saved_at": 123.0,
+                "source_path": "/tmp/demo_photo.jpg",
+                "canvas_size": [120, 160],
+                "layers": [{"layer_id": "working-image"}],
+            }
+            target = rec.write_snapshot(root, payload)
+            self.assertTrue(target.is_file())
+            self.assertFalse(target.with_suffix(".tmp").exists())
+            loaded = rec.read_snapshot(root)
+            self.assertEqual(loaded["canvas_size"], [120, 160])
+            self.assertIn("demo_photo.jpg", rec.describe_snapshot(loaded))
+            loaded["version"] = 999
+            rec.write_snapshot(root, loaded)
+            self.assertIsNone(rec.read_snapshot(root))
+            throttle = rec.AutosaveThrottle(15.0)
+            self.assertTrue(throttle.should_save(now=10.0))
+            self.assertFalse(throttle.should_save(now=20.0))
+            self.assertTrue(throttle.should_save(now=25.0))
+
 
 if __name__ == "__main__":
     unittest.main()
