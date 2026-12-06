@@ -52,7 +52,7 @@ def rgba(image):
     rows = np.frombuffer(converted.constBits(), dtype=np.uint8,
                          count=converted.sizeInBytes())
     return rows.reshape(height, converted.bytesPerLine())[:, :width * 4].reshape(
-        height, width, 4)
+        height, width, 4).copy()
 
 
 @unittest.skipIf(DEPENDENCY_ERROR is not None,
