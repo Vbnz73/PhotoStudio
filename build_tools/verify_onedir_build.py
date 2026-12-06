@@ -273,7 +273,18 @@ def run_isolated_smoke_test(
         return ok, f"returncode={proc.returncode}\n{combined}".strip()
 
 
+def _configure_stdio_utf8() -> None:
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    _configure_stdio_utf8()
     parser = argparse.ArgumentParser(
         description="Проверка комплектности и автономности portable-сборки PhotoStudio."
     )

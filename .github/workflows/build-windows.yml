@@ -93,7 +93,7 @@ jobs:
             exit $rc
           }
           $ranLine = ($out | Select-String -Pattern "^Ran \d+ tests" | Select-Object -Last 1).Line
-          $statusLine = ($out | Select-Object -Last 1)
+          $statusLine = ($out | Select-String -Pattern "^(OK|FAILED)" | Select-Object -Last 1).Line
           Write-Host "::notice title=Targeted Tests::$ranLine ($statusLine)"
 
       - name: Run full prototype test suite
@@ -120,7 +120,7 @@ jobs:
             exit $rc
           }
           $ranLine = ($out | Select-String -Pattern "^Ran \d+ tests" | Select-Object -Last 1).Line
-          $statusLine = ($out | Select-Object -Last 1)
+          $statusLine = ($out | Select-String -Pattern "^(OK|FAILED)" | Select-Object -Last 1).Line
           Write-Host "::notice title=Prototype Suite::$ranLine ($statusLine)"
 
       - name: Build Windows onedir bundle via PhotoStudio_slim.spec
