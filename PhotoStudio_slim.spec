@@ -1,36 +1,125 @@
 # -*- mode: python ; coding: utf-8 -*-
-# Облегчённая сборка PhotoStudio: Qt Essentials, минимальная OpenCV
-# (core/imgproc/imgcodecs), LiteRT вместо MediaPipe.
+# Облегчённая portable-сборка PhotoStudio (Windows x64, onedir):
+# Qt6 Essentials, минимальная OpenCV (core/imgproc/imgcodecs),
+# LiteRT (ai-edge-litert) вместо MediaPipe.
+
+import importlib.util
 import os
 import re
+import sys
 
-SYS32 = r"C:\windows\system32"
-_EXTRA_DLLS = [
-    (os.path.join(SYS32, name), ".")
-    for name in ("vcruntime140_threads.dll", "vcruntime140_1.dll", "msvcp140.dll")
-    if os.path.isfile(os.path.join(SYS32, name))
-]
+
+def _package_dir(module_name: str) -> str:
+    spec = importlib.util.find_spec(module_name)
+    if spec is None:
+        return ""
+    if spec.submodule_search_locations:
+        return os.path.abspath(next(iter(spec.submodule_search_locations)))
+    if spec.origin:
+        return os.path.dirname(os.path.abspath(spec.origin))
+    return ""
+
+
+def _vcruntime_search_dirs() -> list[str]:
+    candidates = [
+        _package_dir("PySide6"),
+        _package_dir("shiboken6"),
+        os.path.dirname(os.path.abspath(sys.executable)),
+        os.path.abspath(sys.base_prefix),
+        os.path.abspath(sys.prefix),
+    ]
+    if sys.platform == "win32":
+        sys_root = (
+            os.environ.get("SystemRoot")
+            or os.environ.get("WINDIR")
+            or r"C:\Windows"
+        )
+        candidates.append(os.path.join(sys_root, "System32"))
+    seen = set()
+    dirs = []
+    for path in candidates:
+        if not path:
+            continue
+        norm = os.path.normcase(os.path.abspath(path))
+        if norm not in seen and os.path.isdir(path):
+            seen.add(norm)
+            dirs.append(path)
+    return dirs
+
+
+def _collect_vcruntime_dlls() -> list[tuple[str, str]]:
+    wanted = (
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+        "vcruntime140_threads.dll",
+        "msvcp140.dll",
+        "msvcp140_1.dll",
+        "msvcp140_2.dll",
+        "msvcp140_codecvt_ids.dll",
+        "concrt140.dll",
+    )
+    search_dirs = _vcruntime_search_dirs()
+    collected = []
+    for name in wanted:
+        for directory in search_dirs:
+            candidate = os.path.join(directory, name)
+            if os.path.isfile(candidate):
+                collected.append((candidate, "."))
+                break
+    return collected
+
+
+_SPEC_DIR = os.path.dirname(os.path.abspath(SPEC))
+_EXTRA_DLLS = _collect_vcruntime_dlls()
 
 a = Analysis(
     ["main.py"],
-    pathex=[],
+    pathex=[_SPEC_DIR],
     binaries=_EXTRA_DLLS,
     datas=[("face_landmarker.task", "."), ("formats_ru.json", ".")],
     hiddenimports=[
+        "ai_edge_litert",
+        "ai_edge_litert._pywrap_litert_interpreter_wrapper",
+        "ai_edge_litert.interpreter",
+        "ai_edge_litert.metrics_interface",
+        "ai_edge_litert.metrics_portable",
+        "PySide6.QtSvg",
         "background_brush",
         "background_editor",
+        "brush_geometry",
         "clothing_catalog",
         "clothing_import",
+        "cv2",
         "develop_engine",
+        "diagnostics",
+        "document_history",
+        "eraser_engine",
+        "face_landmarker_lite",
+        "history_panel",
         "layer_interaction",
         "layer_recipe",
         "markup_view",
+        "mask_feather",
+        "numpy",
         "photo_document",
+        "photo_export",
+        "photo_grid",
+        "print_layout",
+        "print_layout_ui",
+        "print_physical",
+        "print_template",
         "processing_controller",
         "processing_section",
+        "psphoto",
+        "recovery",
+        "shiboken6",
+        "smart_guides",
+        "thumbnail_provider",
+        "tool_compat",
         "tool_dispatcher",
         "tool_registry",
         "ui_appearance",
+        "ui_spinbox_icons_rc",
         "warp_engine",
     ],
     hookspath=[],
@@ -56,7 +145,7 @@ DROP = [
     r"Qt6OpenGL", r"Qt6VirtualKeyboard",
     r"plugins[\\/]imageformats[\\/]q(pdf|icns|tga|wbmp)\.dll$",
     r"plugins[\\/]platforms[\\/]q(minimal|offscreen|direct2d)\.dll$",
-    r"plugins[\\/](tls|networkinformation|platforminputcontexts|generic|qmltooling)[\\/]",
+    r"plugins[\\/](tls|networkinformation|platforminputcontexts|generic|qmltooling|designer|sqldrivers|vectorimageformats)[\\/]",
     r"PySide6[\\/]translations[\\/]",
     r"libLiteRtWebGpuAccelerator\.dll$", r"ai_edge_litert[\\/]tools[\\/]",
     r"apply_plugin_main\.exe$", r"libLiteRt\.dll$", r"libcrypto-3\.dll$", r"libssl-3\.dll$",
@@ -78,15 +167,23 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name="PhotoStudio",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    runtime_tmpdir=None,
     console=False,
     disable_windowed_traceback=False,
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name="PhotoStudio",
 )

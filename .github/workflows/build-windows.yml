@@ -1,0 +1,137 @@
+name: Build Windows x64 Portable
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_unit_tests:
+        description: "Run prototype test suite before building"
+        required: false
+        default: true
+        type: boolean
+  push:
+    branches:
+      - "main"
+      - "arena/*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-onedir:
+    name: Build & Verify Windows x64 Portable (onedir)
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12 x64
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x64"
+
+      - name: Create venv and install pinned dependencies
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv\Scripts\python.exe -m pip install --no-cache-dir `
+            "PySide6-Essentials==6.12.1" `
+            "numpy==2.5.4" `
+            "ai-edge-litert==2.4.1" `
+            "pyinstaller>=6.10,<7"
+          if (-not (Test-Path "build_tools\cv2.cp312-win_amd64.pyd")) {
+            throw "Missing build_tools\cv2.cp312-win_amd64.pyd"
+          }
+          Copy-Item "build_tools\cv2.cp312-win_amd64.pyd" ".venv\Lib\site-packages\" -Force
+          $installed = .\.venv\Scripts\python.exe -m pip list --format=freeze
+          if ($installed -match "(?im)^mediapipe==") {
+            throw "Forbidden dependency detected: mediapipe"
+          }
+          .\.venv\Scripts\python.exe -c "import cv2, numpy, PySide6.QtWidgets, PySide6.QtPrintSupport, PySide6.QtSvg, ai_edge_litert.interpreter; print('Deps OK:', cv2.__version__, numpy.__version__)"
+
+      - name: Run build helper and prototype tests
+        if: ${{ github.event_name == 'push' || inputs.run_unit_tests }}
+        run: |
+          .\.venv\Scripts\python.exe -m unittest tests/test_build_tools.py -v
+          .\.venv\Scripts\python.exe run_prototype_tests.py
+
+      - name: Build Windows onedir bundle via PhotoStudio_slim.spec
+        run: |
+          .\.venv\Scripts\pyinstaller.exe --noconfirm --clean PhotoStudio_slim.spec
+
+      - name: Verify onedir bundle structure, DLLs, plugins, and resources
+        run: |
+          .\.venv\Scripts\python.exe build_tools/verify_onedir_build.py dist/PhotoStudio
+
+      - name: Create portable ZIP and SHA-256 checksum
+        run: |
+          .\.venv\Scripts\python.exe build_tools/package_portable_zip.py `
+            dist/PhotoStudio `
+            dist/PhotoStudio-windows-x64-portable.zip
+          Get-Content dist/PhotoStudio-windows-x64-portable.zip.sha256
+
+      - name: Verify unpacked ZIP portability and EXE startup in isolated environment
+        run: |
+          $extractRoot = Join-Path $env:RUNNER_TEMP "photostudio_clean_portable"
+          if (Test-Path $extractRoot) {
+            Remove-Item -Recurse -Force $extractRoot
+          }
+          Expand-Archive -Path "dist\PhotoStudio-windows-x64-portable.zip" -DestinationPath $extractRoot -Force
+          $portableDir = Join-Path $extractRoot "PhotoStudio"
+
+          # 1. Verify completeness + isolated --smoke-test from unpacked ZIP
+          .\.venv\Scripts\python.exe build_tools/verify_onedir_build.py $portableDir --run-smoke --in-place
+
+          # 2. Verify SHA-256 matches recorded checksum
+          $actualHash = (Get-FileHash "dist\PhotoStudio-windows-x64-portable.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $recordedLine = (Get-Content "dist\PhotoStudio-windows-x64-portable.zip.sha256" -Raw).Trim()
+          $recordedHash = ($recordedLine -split "\s+")[0].ToLowerInvariant()
+          if ($actualHash -ne $recordedHash) {
+            throw "SHA-256 mismatch: $actualHash != $recordedHash"
+          }
+
+          # 3. Verify normal GUI EXE launch without Python on PATH
+          $savedPath = $env:PATH
+          $savedPyHome = $env:PYTHONHOME
+          $savedPyPath = $env:PYTHONPATH
+          try {
+            $env:PYTHONHOME = $null
+            $env:PYTHONPATH = $null
+            $cleanPath = ($savedPath -split ";" | Where-Object {
+              $_ -and ($_ -notmatch "(?i)(python|\.venv|venv|conda)")
+            }) -join ";"
+            $env:PATH = $cleanPath
+            $exePath = Join-Path $portableDir "PhotoStudio.exe"
+            $proc = Start-Process -FilePath $exePath -WorkingDirectory $extractRoot -PassThru
+            Start-Sleep -Seconds 5
+            $proc.Refresh()
+            if ($proc.HasExited) {
+              throw "PhotoStudio.exe exited prematurely with code $($proc.ExitCode)"
+            }
+            Write-Host "PhotoStudio.exe running cleanly (PID=$($proc.Id), MainWindowHandle=$($proc.MainWindowHandle))"
+            if (-not $proc.CloseMainWindow()) {
+              Stop-Process -Id $proc.Id -Force
+            } else {
+              if (-not $proc.WaitForExit(5000)) {
+                Stop-Process -Id $proc.Id -Force
+              }
+            }
+          } finally {
+            $env:PATH = $savedPath
+            if ($null -ne $savedPyHome) { $env:PYTHONHOME = $savedPyHome }
+            if ($null -ne $savedPyPath) { $env:PYTHONPATH = $savedPyPath }
+          }
+
+      - name: Upload portable ZIP and SHA-256 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoStudio-windows-x64-portable
+          path: |
+            dist/PhotoStudio-windows-x64-portable.zip
+            dist/PhotoStudio-windows-x64-portable.zip.sha256
+          if-no-files-found: error
+          retention-days: 30

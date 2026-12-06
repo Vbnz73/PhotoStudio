@@ -1,21 +1,73 @@
-# Облегчённая сборка PhotoStudio.exe
+# Сборка Windows x64 portable-версии PhotoStudio (`onedir`)
 
-Изменения относительно исходной версии:
+## Состав и архитектура сборки
 
-- `face_landmarker_lite.py` — замена MediaPipe: те же модели из
-  `face_landmarker.task`, запуск через LiteRT (`ai-edge-litert`), повторяет
-  конвейер MediaPipe FaceLandmarker (детектор -> повёрнутый ROI x1.5 -> 478 точек).
-- `main.py` — изменены только создание и вызов распознавателя (3 места).
-- `tests/test_photo_export_ui.py` — проверка зависимости `mediapipe` заменена на `face_landmarker_lite`.
-- OpenCV — своя минимальная сборка (`build_tools/cv2.cp312-win_amd64.pyd`, флаги в
-  `build_tools/opencv_cmake_flags.txt`). Вместо неё можно поставить
-  `opencv-python-headless==5.0.0.93`, но exe станет больше.
+- `face_landmarker_lite.py` — замена MediaPipe: модели из `face_landmarker.task` запускаются через LiteRT (`ai-edge-litert`), повторяя конвейер MediaPipe FaceLandmarker (детектор → повёрнутый ROI ×1.5 → 478 точек). `mediapipe` не используется и принудительно исключён в `PhotoStudio_slim.spec`.
+- `OpenCV` — минимальная сборка `build_tools/cv2.cp312-win_amd64.pyd` (флаги CMake в `build_tools/opencv_cmake_flags.txt`, требует Python 3.12 x64).
+- `PhotoStudio_slim.spec` — настроен на режим **`onedir`** (`EXE(..., exclude_binaries=True)` + `COLLECT(..., name="PhotoStudio")`), без жёстко прописанного пути `C:\windows\system32` (поиск VC++ Runtime выполняется по `PySide6`, `shiboken6`, каталогу Python и `%SystemRoot%\System32`).
+- `build_tools/verify_onedir_build.py` — проверка наличия `PhotoStudio.exe`, `python3xx.dll`, `base_library.zip`, VC++ Runtime DLL, Qt6 DLL (`Qt6Core`, `Qt6Gui`, `Qt6Widgets`, `Qt6PrintSupport`, `Qt6Svg`), Qt-плагинов (`qwindows.dll`, `qmodernwindowsstyle.dll`, `qjpeg.dll`, `qico.dll`, `qsvg.dll`, `qsvgicon.dll`), LiteRT (`_pywrap_litert_interpreter_wrapper*.pyd`, `pywrap_litert_common.dll`), OpenCV (`cv2*.pyd`), NumPy, ресурсов (`face_landmarker.task`, `formats_ru.json`), отсутствия `mediapipe`/`.pth`, а также опциональный изолированный дымовой запуск (`--run-smoke`).
+- `build_tools/package_portable_zip.py` — упаковка `dist/PhotoStudio` в portable ZIP-архив с валидацией архива и генерацией файла `.sha256`.
+- `.github/workflows/build-windows.yml` — автоматическая сборка и проверка на `windows-2022` (Python 3.12 x64) с публикацией ZIP и `.sha256` как GitHub Actions Artifacts.
 
-Сборка (Windows, Python 3.12 x64):
+`build_tools/wine_icuuc_stub.c` нужен только при экспериментальной сборке под Wine на Linux.
 
-    python -m venv venv
-    venv\Scripts\pip install PySide6-Essentials==6.12.1 numpy==2.5.4 ai-edge-litert==2.4.1 pyinstaller
-    copy build_tools\cv2.cp312-win_amd64.pyd venv\Lib\site-packages\
-    venv\Scripts\pyinstaller --noconfirm --clean PhotoStudio_slim.spec
+---
 
-`build_tools/wine_icuuc_stub.c` нужен только при сборке под Wine на Linux.
+## Локальная сборка на Windows x64 (Python 3.12)
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install PySide6-Essentials==6.12.1 numpy==2.5.4 ai-edge-litert==2.4.1 "pyinstaller>=6.10,<7"
+Copy-Item build_tools\cv2.cp312-win_amd64.pyd .venv\Lib\site-packages\ -Force
+
+# 1. Прогон автотестов проекта
+.\.venv\Scripts\python.exe run_prototype_tests.py
+
+# 2. Сборка onedir-каталога dist\PhotoStudio
+.\.venv\Scripts\pyinstaller.exe --noconfirm --clean PhotoStudio_slim.spec
+
+# 3. Проверка комплектности и дымовой запуск в изолированном окружении
+.\.venv\Scripts\python.exe build_tools\verify_onedir_build.py dist\PhotoStudio --run-smoke
+
+# 4. Упаковка portable ZIP и расчёт SHA-256
+.\.venv\Scripts\python.exe build_tools\package_portable_zip.py dist\PhotoStudio dist\PhotoStudio-windows-x64-portable.zip
+```
+
+Результат упаковки:
+- `dist/PhotoStudio-windows-x64-portable.zip` (содержит папку `PhotoStudio/PhotoStudio.exe` и `PhotoStudio/_internal/...`);
+- `dist/PhotoStudio-windows-x64-portable.zip.sha256`.
+
+---
+
+## Автоматическая сборка через GitHub Actions
+
+1. Откройте вкладку **Actions** репозитория `Vbnz73/PhotoStudio` на GitHub.
+2. Выберите workflow **`Build Windows x64 Portable`** (`.github/workflows/build-windows.yml`).
+3. Нажмите **Run workflow** (или отправьте новый коммит в ветку `main` / `arena/*`).
+4. После завершения workflow скачайте артефакт **`PhotoStudio-windows-x64-portable`**, содержащий `PhotoStudio-windows-x64-portable.zip` и `PhotoStudio-windows-x64-portable.zip.sha256`.
+
+---
+
+## Автоматические проверки в workflow и скриптах
+
+1. **Зависимости окружения:** отсутствие `mediapipe` в `pip list`, проверка импорта `cv2`, `numpy`, `PySide6.QtWidgets`, `PySide6.QtPrintSupport`, `PySide6.QtSvg`, `ai_edge_litert.interpreter`.
+2. **Комплектность `onedir`-каталога (`verify_onedir_build.py`):**
+   - `PhotoStudio.exe`, `python3xx.dll`, `base_library.zip`, отсутствие `.pth` и файлов `mediapipe`;
+   - DLL: `Qt6Core.dll`, `Qt6Gui.dll`, `Qt6Widgets.dll`, `Qt6PrintSupport.dll`, `Qt6Svg.dll`, `pyside6.abi3.dll`, `shiboken6.abi3.dll`, `pywrap_litert_common.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`, `vcruntime140_threads.dll`, `msvcp140.dll`;
+   - Qt-плагины: `platforms/qwindows.dll`, `styles/qmodernwindowsstyle.dll`, `imageformats/qjpeg.dll`, `imageformats/qico.dll`, `imageformats/qsvg.dll`, `iconengines/qsvgicon.dll`;
+   - бинарные расширения: `cv2*.pyd`, `_pywrap_litert_interpreter_wrapper*.pyd`, `_multiarray_umath*.pyd`;
+   - ресурсы: `face_landmarker.task` (валидный ZIP), `formats_ru.json` (валидный JSON со списком форматов).
+3. **Изолированный запуск из распакованного ZIP:**
+   - распаковка ZIP во временный каталог вне репозитория;
+   - очистка `PYTHONHOME`, `PYTHONPATH`, `VIRTUAL_ENV` и удаление путей Python/venv из `PATH`;
+   - запуск `PhotoStudio.exe --smoke-test` (проверка показа главного окна, загрузки `formats_ru.json`, рендеринга SVG-ресурса спинбокса, загрузки `face_landmarker.task` через `ai_edge_litert` + `cv2` + `numpy`, код выхода `0` и `PHOTOSTUDIO_SMOKE_OK`);
+   - запуск штатного `PhotoStudio.exe` без `--smoke-test`, проверка отсутствия досрочного падения и наличия окна.
+
+---
+
+## Ограничения и открытые вопросы
+
+- **Фактическая Windows-сборка из Linux-песочницы не выполнялась:** локальный контейнер работает под Debian Linux без Windows/Wine/Python 3.12, поэтому реальная сборка `.exe` и ZIP должна быть выполнена на Windows-раннере GitHub Actions или на локальной машине с Windows x64 + Python 3.12.
+- **Ручная проверка сценариев 1–10:** автоматический smoke-тест проверяет старт окна, загрузку форматов, SVG и LiteRT-модели, но интерактивные графические сценарии (работа кистей, печать через реальный принтер Windows, файловые диалоги, ручной прогон 1–10 на чистой Windows без установленного Python) требуют ручной проверки готового артефакта пользователем.
+- **Установщик:** на данном этапе подготавливается только portable `onedir` ZIP; отдельный установщик (Inno Setup / NSIS) не добавлялся.

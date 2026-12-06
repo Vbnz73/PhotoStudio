@@ -9599,9 +9599,78 @@ class PhotoStudio(QMainWindow):
         self.save_formats()
         self.refresh_format_list()
 
+def _run_startup_smoke_test(app, window, log_path=None):
+    """Проверка старта frozen/локального приложения без входа в интерактивный цикл."""
+    lines = []
+    exit_code = 0
+    try:
+        window.show()
+        app.processEvents()
+        if not window.formats:
+            raise RuntimeError("Не загружены форматы (formats_ru.json)")
+        svg_px = QPixmap(":/photostudio/spinbox/dark/up.svg")
+        if svg_px.isNull():
+            raise RuntimeError("Не удалось отрендерить SVG-ресурс спинбокса")
+        model_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "face_landmarker.task"
+        )
+        if not os.path.isfile(model_path):
+            raise FileNotFoundError(f"Не найден файл модели: {model_path}")
+        lm = face_landmarker_lite.FaceLandmarker(model_path)
+        _ = lm.detect(np.zeros((128, 128, 3), dtype=np.uint8))
+        if (
+            getattr(window, "photo_view", None) is None
+            or getattr(window, "processing_controller", None) is None
+            or getattr(window, "composite_renderer", None) is None
+        ):
+            raise RuntimeError("Основные компоненты главного окна не инициализированы")
+        lines.append(
+            f"formats={len(window.formats)} qt={qVersion()} cv2={cv2.__version__} numpy={np.__version__}"
+        )
+        lines.append("PHOTOSTUDIO_SMOKE_OK")
+        window.close()
+        app.processEvents()
+    except Exception as error:
+        exit_code = 1
+        lines.append(f"PHOTOSTUDIO_SMOKE_FAILED: {type(error).__name__}: {error}")
+    output = "\n".join(lines) + "\n"
+    if log_path:
+        Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(log_path).write_text(output, encoding="utf-8")
+    stream = sys.stdout if exit_code == 0 else sys.stderr
+    if stream is not None:
+        stream.write(output)
+        stream.flush()
+    return exit_code
+
+
 if __name__ == "__main__":
-    app = QApplication(sys.argv)
+    smoke_mode = (
+        "--smoke-test" in sys.argv
+        or os.environ.get("PHOTOSTUDIO_SMOKE_TEST") == "1"
+    )
+    smoke_log = os.environ.get("PHOTOSTUDIO_SMOKE_LOG")
+    qt_argv = []
+    skip_next = False
+    for idx, arg in enumerate(sys.argv):
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--smoke-test":
+            continue
+        if arg == "--smoke-log":
+            if idx + 1 < len(sys.argv):
+                smoke_log = sys.argv[idx + 1]
+                skip_next = True
+            continue
+        qt_argv.append(arg)
+    if not qt_argv:
+        qt_argv = [sys.argv[0]]
+
+    app = QApplication(qt_argv)
     window = PhotoStudio()
+    if smoke_mode:
+        sys.exit(_run_startup_smoke_test(app, window, log_path=smoke_log))
     window.show()
     # Этап 7: после появления окна предложить продолжить несохранённую сессию.
     QTimer.singleShot(0, window._maybe_offer_recovery)
