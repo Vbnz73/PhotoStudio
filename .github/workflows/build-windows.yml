@@ -66,10 +66,20 @@ jobs:
           $rc = $LASTEXITCODE
           $out | ForEach-Object { Write-Host $_ }
           if ($rc -ne 0) {
-            $errLines = @($out | Select-String -Pattern "^(ERROR:|FAIL:|Traceback|Ran )" | ForEach-Object { $_.Line })
-            $tail = if ($errLines.Count -gt 0) { ($errLines | Select-Object -First 15) -join " | " } else { ($out | Select-Object -Last 20) -join " | " }
-            $tail = $tail -replace "`r|`n", " "
-            Write-Host "::error title=Targeted Tests Failed::$tail"
+            $joined = $out -join "`n"
+            $blocks = @($joined -split "={70}`n" | Where-Object { $_ -match "(?m)^(ERROR|FAIL):" })
+            $i = 0
+            foreach ($b in $blocks) {
+              if ($i -ge 8) { break }
+              $compact = (($b -split "`r?`n") -join " | ").Trim()
+              if ($compact.Length -gt 3500) { $compact = $compact.Substring(0, 3500) }
+              Write-Host "::error title=Targeted Test Failure #$($i+1)::$compact"
+              $i++
+            }
+            if ($i -eq 0) {
+              $tail = (($out | Select-Object -Last 30) -join " | ") -replace "`r|`n", " "
+              Write-Host "::error title=Targeted Tests Failed::$tail"
+            }
             exit $rc
           }
 
@@ -80,10 +90,20 @@ jobs:
           $rc = $LASTEXITCODE
           $out | ForEach-Object { Write-Host $_ }
           if ($rc -ne 0) {
-            $errLines = @($out | Select-String -Pattern "^(ERROR:|FAIL:|Traceback|Ran )" | ForEach-Object { $_.Line })
-            $summary = if ($errLines.Count -gt 0) { ($errLines | Select-Object -First 20) -join " | " } else { ($out | Select-Object -Last 20) -join " | " }
-            $summary = $summary -replace "`r|`n", " "
-            Write-Host "::error title=Prototype Suite Failed::$summary"
+            $joined = $out -join "`n"
+            $blocks = @($joined -split "={70}`n" | Where-Object { $_ -match "(?m)^(ERROR|FAIL):" })
+            $i = 0
+            foreach ($b in $blocks) {
+              if ($i -ge 8) { break }
+              $compact = (($b -split "`r?`n") -join " | ").Trim()
+              if ($compact.Length -gt 3500) { $compact = $compact.Substring(0, 3500) }
+              Write-Host "::error title=Prototype Failure #$($i+1)::$compact"
+              $i++
+            }
+            if ($i -eq 0) {
+              $tail = (($out | Select-Object -Last 30) -join " | ") -replace "`r|`n", " "
+              Write-Host "::error title=Prototype Suite Failed::$tail"
+            }
             exit $rc
           }
           $ranLine = ($out | Select-String -Pattern "^Ran \d+ tests" | Select-Object -Last 1).Line
