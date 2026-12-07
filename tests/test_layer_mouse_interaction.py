@@ -1147,6 +1147,151 @@ class EraserAndStrokeRoutingTests(unittest.TestCase):
                 _ensure_app().processEvents()
             tmp.cleanup()
 
+    def test_eraser_clothing_over_red_bg_has_no_orange_overlay_and_tracks_geometry(self):
+        """Регрессия оранжевого оверлея, сдвинутой маски и выхода за границы PNG."""
+        from photo_export import prepare_export_image
+        from layer_interaction import document_to_view
+        tmp = tempfile.TemporaryDirectory()
+        window = None
+        try:
+            app = _ensure_app()
+            photo_path = os.path.join(tmp.name, "portrait.png")
+            portrait = QImage(240, 300, QImage.Format.Format_RGBA8888)
+            portrait.fill(QColor(170, 210, 235, 255))
+            for y in range(110, 300):
+                for x in range(55, 185):
+                    portrait.setPixelColor(x, y, QColor(60, 180, 140, 255))
+            self.assertTrue(portrait.save(photo_path, "PNG"))
+
+            cloth_path = os.path.join(tmp.name, "turtleneck.png")
+            cloth = QImage(160, 90, QImage.Format.Format_RGBA8888)
+            cloth.fill(QColor(255, 255, 255, 0))  # прямая альфа с белым RGB в alpha==0
+            for y in range(15, 90):
+                for x in range(10, 150):
+                    cloth.setPixelColor(x, y, QColor(120, 80, 40, 255))
+                cloth.setPixelColor(150, y, QColor(120, 80, 40, 128))
+            self.assertTrue(cloth.save(cloth_path, "PNG"))
+
+            settings = QSettings(
+                os.path.join(tmp.name, "settings.ini"),
+                QSettings.Format.IniFormat,
+            )
+            with patch.dict(
+                os.environ, {"APPDATA": tmp.name, "LOCALAPPDATA": tmp.name}
+            ), patch.object(studio, "QSettings", return_value=settings):
+                window = studio.PhotoStudio()
+            window.recovery_dir = studio.Path(tmp.name) / "recovery"
+            window.resize(1200, 780)
+            window.show()
+            app.processEvents()
+
+            window.load_photo(photo_path)
+            window.set_background_color(QColor(170, 210, 235))
+            window.remove_background()
+            window.set_background_replacement_color(QColor(255, 0, 0))
+            item = window.clothing_catalog.add_png(cloth_path, name="Водолазка")
+            cid = window.processing_section.place_clothing(item["id"])
+            window.processing_controller.set_geometry(dy=70.0, scale=1.0, layer_id=cid)
+            app.processEvents()
+
+            view = window.photo_view
+            ctrl = window.processing_controller
+            sec = window.processing_section
+            doc = window.photo_document
+            work_mask_before = doc.get_layer("working-image").mask.copy()
+            bg_mask_before = doc.get_layer("background-fill").mask.copy()
+            before_pixmap = view.pixmap.toImage().convertToFormat(QImage.Format.Format_RGBA8888).copy()
+
+            sec.tabs.setCurrentIndex(5)
+            app.processEvents()
+            self.assertFalse(sec.reset_button.isEnabled())
+            sec.eraser_brush_button.click()
+            sec.eraser_radius.setValue(12)
+            sec.eraser_softness.setValue(0)
+            app.processEvents()
+            # Изменение спинбоксов сразу обновляет контур курсора.
+            self.assertEqual(view.processing_brush_cursor, (12.0, 0.0))
+
+            # Мазок строго по прозрачному красному фону не создаёт запись истории.
+            hist_before = len(ctrl.history().entries())
+            _drag_on_view(view, (15.0, 20.0), (35.0, 20.0))
+            self.assertEqual(len(ctrl.history().entries()), hist_before)
+
+            # Мазок по сдвинутой одежде (y=220) с выходом на красный фон (x=225).
+            view._update_image_geometry()
+            end_vpt = document_to_view(view.image_rect, view.pixmap.size(), QPointF(225.0, 220.0))
+            _drag_on_view(view, (95.0, 220.0), (225.0, 220.0))
+            app.processEvents()
+
+            # Курсор двигался за мышью во время штриха.
+            self.assertIsNotNone(view._last_cursor_view_pos)
+            self.assertLess((view._last_cursor_view_pos - end_vpt).manhattanLength(), 2.0)
+            # Никакого оранжевого альфа-оверлея не появляется.
+            self.assertIsNone(view.alpha_overlay)
+
+            # На одежде проступил бирюзовый слой (60, 180, 140), на красном фоне — чистый красный.
+            grab = view.grab().toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+            vc = document_to_view(view.image_rect, view.pixmap.size(), QPointF(120.0, 220.0))
+            vr = document_to_view(view.image_rect, view.pixmap.size(), QPointF(225.0, 220.0))
+            self.assertEqual(
+                view.pixmap.toImage().pixelColor(120, 220).getRgb()[:3], (60, 180, 140)
+            )
+            self.assertEqual(
+                grab.pixelColor(int(round(vc.x())), int(round(vc.y()))).getRgb()[:3],
+                (60, 180, 140),
+            )
+            self.assertEqual(
+                grab.pixelColor(int(round(vr.x())), int(round(vr.y()))).getRgb()[:3],
+                (255, 0, 0),
+            )
+            exp = prepare_export_image(doc, 240, 300, "px", 300, image_format="png")
+            self.assertEqual(exp.pixelColor(120, 220).getRgb()[:3], (60, 180, 140))
+            self.assertEqual(exp.pixelColor(225, 220).getRgb()[:3], (255, 0, 0))
+
+            # Соседние слои не изменены.
+            self.assertEqual(doc.get_layer("working-image").mask, work_mask_before)
+            self.assertEqual(doc.get_layer("background-fill").mask, bg_mask_before)
+
+            # Undo полностью восстанавливает композит без остаточного оверлея.
+            window.undo_document_action()
+            app.processEvents()
+            self.assertIsNone(view.alpha_overlay)
+            self.assertEqual(
+                view.pixmap.toImage().convertToFormat(QImage.Format.Format_RGBA8888),
+                before_pixmap,
+            )
+
+            # Переключение вкладок синхронизирует кнопку eraser_brush_button.
+            sec.tabs.setCurrentIndex(0)
+            app.processEvents()
+            sec.tabs.setCurrentIndex(5)
+            app.processEvents()
+            self.assertEqual(
+                sec.eraser_brush_button.isChecked(),
+                ctrl.active_tool() == "eraser_brush",
+            )
+
+            # Правка резинки на working-image сохраняется при смене цвета фона.
+            ctrl.set_active_layer("working-image")
+            sec.eraser_brush_button.click()
+            app.processEvents()
+            _drag_on_view(view, (100.0, 140.0), (140.0, 140.0))
+            app.processEvents()
+            window.set_background_replacement_color(QColor(0, 0, 255))
+            app.processEvents()
+            self.assertEqual(
+                view.pixmap.toImage().pixelColor(120, 140).getRgb()[:3], (0, 0, 255)
+            )
+        finally:
+            if window is not None:
+                window.background_border_preview_timer.stop()
+                window.photo_document = None
+                window.processing_controller.set_document(None)
+                window.close()
+                window.deleteLater()
+                _ensure_app().processEvents()
+            tmp.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

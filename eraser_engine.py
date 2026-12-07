@@ -31,7 +31,7 @@ class EraserStroke:
         self.y0 = float(y0)
         self.x1 = float(x1)
         self.y1 = float(y1)
-        self.radius = max(1.0, float(radius))
+        self.radius = max(0.5, float(radius))
         self.softness = max(0.0, min(1.0, float(softness)))
         self.mode = "restore" if mode == "restore" else "erase"
 
@@ -90,38 +90,86 @@ class EraserResult:
         return int(self.before.nbytes + self.after.nbytes)
 
 
-def apply_stroke(mask: np.ndarray, stroke: EraserStroke,
-                 ceiling: Optional[np.ndarray] = None) -> Optional[EraserResult]:
-    """Применить мазок к маске и вернуть точную дельту области.
-
-    ``mask`` — текущая альфа слоя (uint8, 255 = непрозрачно). ``ceiling`` —
-    исходная альфа, выше которой восстановление не поднимается. Мазок не
-    изменяет переданный массив; вызывающий решает, как применить дельту.
-    """
+def apply_coverage(mask: np.ndarray, rect: Tuple[int, int, int, int],
+                   coverage: np.ndarray, mode: str,
+                   ceiling: Optional[np.ndarray] = None,
+                   content_alpha: Optional[np.ndarray] = None) -> Optional[EraserResult]:
+    """Применить произвольную карту покрытия кисти ``coverage`` (0..1) в ``rect``."""
     if mask is None:
         return None
     if mask.ndim != 2:
         raise ValueError("Маска слоя должна быть двумерной")
     height, width = mask.shape
-    rect = stroke.bounds(width, height)
-    x, y, w, h = rect
+    x, y, w, h = (int(v) for v in rect)
+    if w <= 0 or h <= 0 or x < 0 or y < 0 or x + w > width or y + h > height:
+        return None
     region = np.s_[y:y + h, x:x + w]
+    has_content = None
+    if content_alpha is not None and content_alpha.shape == mask.shape:
+        has_content = content_alpha[region] > 0
+        if not np.any(has_content):
+            return None
+    cov = np.clip(np.asarray(coverage, dtype=np.float32), 0.0, 1.0)
+    if cov.shape != (h, w) or not np.any(cov > 0.0):
+        return None
     before = np.ascontiguousarray(mask[region], dtype=np.uint8).copy()
-    coverage = stroke.coverage(rect)
     current = before.astype(np.float32)
 
-    if stroke.mode == "erase":
-        target = current * (1.0 - coverage)
+    if mode != "restore":
+        target = current * (1.0 - cov)
     else:
         # Восстановление не обещает пикселей, которых в слое нет: верхняя
         # граница — исходная альфа (если она известна), иначе 255.
         limit = 255.0
         if ceiling is not None and ceiling.shape == mask.shape:
             limit = ceiling[region].astype(np.float32)
-        target = current + (limit - current) * coverage
+        target = current + (limit - current) * cov
     after = np.clip(np.rint(target), 0, 255).astype(np.uint8)
-    result = EraserResult(rect, before, after)
+    if has_content is not None:
+        after = np.where(has_content, after, before)
+    result = EraserResult((x, y, w, h), before, after)
     return result if result.changed else None
+
+
+def apply_stroke(mask: np.ndarray, stroke: EraserStroke,
+                 ceiling: Optional[np.ndarray] = None,
+                 content_alpha: Optional[np.ndarray] = None) -> Optional[EraserResult]:
+    """Применить мазок к маске и вернуть точную дельту области.
+
+    ``mask`` — текущая альфа слоя (uint8, 255 = непрозрачно). ``ceiling`` —
+    исходная альфа, выше которой восстановление не поднимается.
+    ``content_alpha`` — альфа-канал базового изображения слоя (uint8):
+    мазок затрагивает только пиксели с ``content_alpha > 0``, не изменяя
+    маску на полностью прозрачных полях вокруг содержимого (например, PNG
+    одежды) и не выполняя двойного умножения полупрозрачных краёв.
+    Мазок не изменяет переданный массив; вызывающий решает, как применить
+    дельту.
+    """
+    if mask is None:
+        return None
+    if mask.ndim != 2:
+        raise ValueError("Маска слоя должна быть двумерной")
+    height, width = mask.shape
+    if height <= 0 or width <= 0:
+        return None
+    radius = stroke.radius
+    if (
+        max(stroke.x0, stroke.x1) + radius < 0.0
+        or min(stroke.x0, stroke.x1) - radius >= float(width)
+        or max(stroke.y0, stroke.y1) + radius < 0.0
+        or min(stroke.y0, stroke.y1) - radius >= float(height)
+    ):
+        return None
+    rect = stroke.bounds(width, height)
+    x, y, w, h = rect
+    if content_alpha is not None and content_alpha.shape == mask.shape:
+        if not np.any(content_alpha[y:y + h, x:x + w] > 0):
+            return None
+    coverage = stroke.coverage(rect)
+    return apply_coverage(
+        mask, rect, coverage, stroke.mode,
+        ceiling=ceiling, content_alpha=content_alpha,
+    )
 
 
 def default_ceiling(document, layer_id: str) -> Optional[np.ndarray]:
@@ -143,4 +191,10 @@ def default_ceiling(document, layer_id: str) -> Optional[np.ndarray]:
     return None
 
 
-__all__ = ["EraserStroke", "EraserResult", "apply_stroke", "default_ceiling"]
+__all__ = [
+    "EraserStroke",
+    "EraserResult",
+    "apply_coverage",
+    "apply_stroke",
+    "default_ceiling",
+]

@@ -70,6 +70,80 @@ def _affected_region(strokes, protection, width, height):
     return left, top, right, bottom
 
 
+def warp_displacement(xx: np.ndarray, yy: np.ndarray, recipe: Optional[Dict]):
+    """Вычислить поле смещений ``(disp_x, disp_y)`` для произвольной сетки координат.
+
+    Использует ту же формулу, что и ``WarpEngine.apply``: сумма штрихов с
+    квадратичным затуханием по радиусу и обнулением внутри областей защиты.
+    """
+    xx_f = np.asarray(xx, dtype=np.float32)
+    yy_f = np.asarray(yy, dtype=np.float32)
+    disp_x = np.zeros_like(xx_f, dtype=np.float32)
+    disp_y = np.zeros_like(yy_f, dtype=np.float32)
+    if is_neutral_warp(recipe) or xx_f.size == 0:
+        return disp_x, disp_y
+
+    min_gx = float(xx_f.min())
+    max_gx = float(xx_f.max())
+    min_gy = float(yy_f.min())
+    max_gy = float(yy_f.max())
+
+    for stroke in recipe.get("strokes", ()):
+        x0 = float(stroke["x0"])
+        y0 = float(stroke["y0"])
+        x1 = float(stroke["x1"])
+        y1 = float(stroke["y1"])
+        radius = max(1.0, float(stroke.get("radius", 40.0)))
+        if (
+            max(x0, x1) + radius < min_gx
+            or min(x0, x1) - radius > max_gx
+            or max(y0, y1) + radius < min_gy
+            or min(y0, y1) - radius > max_gy
+        ):
+            continue
+        strength = float(stroke.get("strength", 20.0))
+        dist, ux, uy = _segment_distance(xx_f, yy_f, x0, y0, x1, y1)
+        falloff = np.clip(1.0 - dist / radius, 0.0, 1.0) ** 2
+        amount = strength * falloff
+        disp_x += ux * amount
+        disp_y += uy * amount
+
+    for area in recipe.get("protection", ()):
+        cx = float(area["x"])
+        cy = float(area["y"])
+        radius = max(1.0, float(area.get("radius", 40.0)))
+        if (
+            cx + radius < min_gx
+            or cx - radius > max_gx
+            or cy + radius < min_gy
+            or cy - radius > max_gy
+        ):
+            continue
+        inside = (xx_f - cx) ** 2 + (yy_f - cy) ** 2 <= radius * radius
+        disp_x[inside] = 0.0
+        disp_y[inside] = 0.0
+
+    return disp_x, disp_y
+
+
+def warp_source_coords(xx: np.ndarray, yy: np.ndarray, recipe: Optional[Dict],
+                       width: int, height: int):
+    """Перевести видимые координаты после пластики в исходные (до пластики).
+
+    Возвращает ``(src_x, src_y, moved_mask)``, повторяя инверсную выборку и
+    краевой clamp ``WarpEngine.apply``.
+    """
+    xx_f = np.asarray(xx, dtype=np.float32)
+    yy_f = np.asarray(yy, dtype=np.float32)
+    disp_x, disp_y = warp_displacement(xx_f, yy_f, recipe)
+    moved = (disp_x != 0.0) | (disp_y != 0.0)
+    if not np.any(moved):
+        return xx_f.copy(), yy_f.copy(), moved
+    src_x = np.where(moved, np.clip(xx_f - disp_x, 0.0, float(max(0, width - 1))), xx_f)
+    src_y = np.where(moved, np.clip(yy_f - disp_y, 0.0, float(max(0, height - 1))), yy_f)
+    return src_x.astype(np.float32, copy=False), src_y.astype(np.float32, copy=False), moved
+
+
 def _bilinear_sample(src, mx, my):
     """Bilinear-выборка из src (H×W×4) по локальным координатам mx,my с краевым clamp."""
     height, width = src.shape[:2]

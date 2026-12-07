@@ -378,6 +378,9 @@ class ProcessingSection(QWidget):
         layout.addLayout(mode_row)
 
         self.eraser_radius = self._make_spin(layout, "Размер кисти", 3, 300, 40)
+        self.eraser_radius.setToolTip(
+            "Радиус кисти в пикселях изображения (ширина штриха равна двум радиусам)"
+        )
         self.eraser_softness = self._make_spin(layout, "Мягкость, %", 0, 100, 50)
 
         self.eraser_alpha_label = QLabel("Альфа в точке: —", inner)
@@ -787,6 +790,13 @@ class ProcessingSection(QWidget):
                 self.eraser_softness.setEnabled(eraser_ok)
                 self.eraser_erase_button.setEnabled(eraser_ok)
                 self.eraser_restore_button.setEnabled(eraser_ok)
+                eraser_mode = self.controller.eraser_mode()
+                self.eraser_erase_button.blockSignals(True)
+                self.eraser_restore_button.blockSignals(True)
+                self.eraser_erase_button.setChecked(eraser_mode != "restore")
+                self.eraser_restore_button.setChecked(eraser_mode == "restore")
+                self.eraser_erase_button.blockSignals(False)
+                self.eraser_restore_button.blockSignals(False)
                 if not eraser_ok and document is not None:
                     self.eraser_hint.setText(
                         self.registry.incompatibility_reason(
@@ -794,8 +804,11 @@ class ProcessingSection(QWidget):
                     self.eraser_hint.show()
                 else:
                     self.eraser_hint.hide()
-                if not eraser_ok and self.eraser_brush_button.isChecked():
-                    self.eraser_brush_button.setChecked(False)
+                self.eraser_brush_button.blockSignals(True)
+                self.eraser_brush_button.setChecked(
+                    eraser_ok and self.controller.active_tool() == "eraser_brush"
+                )
+                self.eraser_brush_button.blockSignals(False)
             develop_ok = self.registry.is_compatible("develop", active_layer_obj)
             for key, (slider, spin) in self._develop_controls.items():
                 slider.setEnabled(develop_ok)
@@ -860,7 +873,8 @@ class ProcessingSection(QWidget):
             self.accept_button.setEnabled(has_pending)
             self.cancel_button.setEnabled(has_pending)
             self.reset_button.setEnabled(
-                compatible if section != "clothing" else has_layer
+                has_layer if section == "clothing"
+                else (False if section == "eraser" else compatible)
             )
             self.reset_photo_button.setEnabled(document is not None)
         finally:

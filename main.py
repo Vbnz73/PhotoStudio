@@ -5089,10 +5089,18 @@ class PhotoStudio(QMainWindow):
         self.processing_section.clothing_changed.connect(self._on_clothing_changed)
         self.processing_controller.committed.connect(self._on_processing_committed)
         # Контур кисти должен появляться/исчезать синхронно с включением
-        # инструмента и сменой слоя, а не только при движении мыши.
+        # инструмента, сменой слоя и изменением размера/мягкости кисти.
         self.processing_controller.state_changed.connect(
             self._update_processing_brush_cursor
         )
+        for spin in (
+            self.processing_section.eraser_radius,
+            self.processing_section.eraser_softness,
+            self.processing_section.warp_radius,
+            self.processing_section.retouch_radius,
+            self.processing_section.retouch_strength,
+        ):
+            spin.valueChanged.connect(self._update_processing_brush_cursor)
         # Смена раздела завершает незавершённый мазок фон-кисти и выключает её,
         # чтобы в остальных разделах мышь выбирала и перемещала слои.
         self.processing_section.tabs.currentChanged.connect(
@@ -6859,6 +6867,7 @@ class PhotoStudio(QMainWindow):
         if controller.document() is not document:
             return None
         self._background_mask_layer_written = True
+        controller.invalidate_eraser_ceiling("working-image")
         step = _BackgroundMaskStep(self, document.document_id, tiles)
         history = controller.history()
         controller.begin_local_history_update()
@@ -7710,6 +7719,8 @@ class PhotoStudio(QMainWindow):
         result_pixmap = self._sync_controller_after_background_change(
             result_pixmap
         )
+        if getattr(self, "processing_controller", None) is not None:
+            self.processing_controller.invalidate_eraser_ceiling("working-image")
         self.current_pixmap = result_pixmap
         self.working_pixmap = result_pixmap.copy()
 
@@ -8990,7 +9001,8 @@ class PhotoStudio(QMainWindow):
             self.working_pixmap = pixmap.copy()
             self._background_composite_cache = None
             self._last_pixmap_layer_fingerprint = BrushSession.fingerprint(self.photo_document)
-            self.update_file_preview(pixmap)
+            if not getattr(self, "_eraser_gesture_active", False):
+                self.update_file_preview(pixmap)
         if (
             getattr(self.photo_view, "markup_enabled", False)
             and not getattr(self.photo_view, "composition_locked", False)
@@ -9138,15 +9150,35 @@ class PhotoStudio(QMainWindow):
     def _processing_stroke_event(self, active, event, phase):
         """Роутер от манипулятора холста: штрих активной кисти обработки."""
         if not self._processing_stroke_active():
+            if phase == "end" and getattr(self, "_eraser_gesture_active", False):
+                self._eraser_gesture_active = False
+                self._eraser_stamped_point = None
+                controller = getattr(self, "processing_controller", None)
+                if controller is not None:
+                    controller.end_gesture()
             return False
         try:
             return self._handle_processing_stroke(event, phase)
         finally:
             if phase == "end":
                 controller = getattr(self, "processing_controller", None)
-                if controller is not None and controller.active_section() == "eraser":
-                    controller.end_gesture()
-                    self._refresh_alpha_overlay()
+                was_eraser_gesture = getattr(self, "_eraser_gesture_active", False)
+                self._eraser_gesture_active = False
+                self._eraser_stamped_point = None
+                if controller is not None and (
+                    was_eraser_gesture or controller.active_section() == "eraser"
+                ):
+                    committed = controller.end_gesture()
+                    if getattr(self.photo_view, "alpha_overlay", None) is not None:
+                        self.photo_view.alpha_overlay = None
+                        self.photo_view.update()
+                    if committed is not None:
+                        self._on_processing_committed()
+                        self._sync_background_mask_after_eraser(
+                            controller.active_layer()
+                        )
+                        if not self.current_pixmap.isNull():
+                            self.update_file_preview(self.current_pixmap)
 
     def _update_processing_brush_cursor(self):
         """Показать контур кисти Пластики/Ретуши/Резинки под курсором.
@@ -9226,31 +9258,32 @@ class PhotoStudio(QMainWindow):
         return not is_protected(layer) and layer_role(layer) != BACKGROUND_ROLE
 
     def _refresh_alpha_overlay(self):
-        """Показать стёртые области прямо на холсте (не в экспорте).
+        """Сбросить временный альфа-оверлей холста.
 
-        Оверлей — сервисный элемент: он рисуется поверх изображения, но не
-        входит ни в композицию, ни в экспорт. Ctrl+H скрывает его вместе с
-        остальными служебными элементами.
+        Резинка редактирует реальную маску активного слоя и сразу показывает
+        нижележащие слои через композицию без принудительной оранжевой заливки.
         """
         view = getattr(self, "photo_view", None)
-        controller = getattr(self, "processing_controller", None)
-        if view is None or controller is None:
-            return
-        document = controller.document()
-        layer_id = controller.active_layer()
-        if document is None or layer_id is None:
+        if view is not None and view.alpha_overlay is not None:
             view.alpha_overlay = None
             view.update()
+
+    def _sync_background_mask_after_eraser(self, layer_id):
+        """Перенести правки резинки на ``working-image`` в ``background_mask_edit``.
+
+        Без этого последующая смена цвета замены фона перезаписала бы
+        стёртые резинкой участки исходной маской фона. Переносятся только
+        фактически изменённые пиксели, не затрагивая растушёванные края.
+        """
+        if layer_id != "working-image":
             return
-        try:
-            layer = document.get_layer(layer_id)
-        except (KeyError, ValueError):
-            view.alpha_overlay = None
-            view.update()
+        if (
+            getattr(self, "background_mask_edit", None) is None
+            or getattr(self, "photo_document", None) is None
+        ):
             return
-        mask = layer.mask.convertToFormat(QImage.Format.Format_Grayscale8)
-        view.alpha_overlay = mask
-        view.update()
+        self._background_mask_layer_written = True
+        self._sync_editor_after_history()
 
     def _processing_source_point(self, position):
         """Переводит точку вида в координаты изображения документа."""
@@ -9265,7 +9298,7 @@ class PhotoStudio(QMainWindow):
         return (x, y)
 
     def _handle_processing_stroke(self, event, phase):
-        """Штрих пластики/ретуши: start/move/end → координаты → диспетчер."""
+        """Штрих пластики/ретуши/резинки: start/move/end → координаты → диспетчер."""
         point = self._processing_source_point(event.position())
         if point is None:
             return True
@@ -9274,19 +9307,44 @@ class PhotoStudio(QMainWindow):
         if phase == "start":
             self._processing_last_point = point
             if controller.active_section() == "eraser":
-                # Один жест резинки = один пункт истории.
-                controller.begin_gesture("Резинка")
+                # Один жест резинки = один пункт истории; начальная точка
+                # применяется сразу при нажатии (включая одиночный клик).
+                self._eraser_gesture_active = True
+                label = (
+                    "Резинка (восстановление)"
+                    if controller.eraser_mode() == "restore"
+                    else "Резинка"
+                )
+                controller.begin_gesture(label)
+                radius = section.eraser_radius.value()
+                softness = section.eraser_softness.value()
+                controller.erase_stroke(
+                    point[0], point[1], point[0], point[1], radius, softness / 100.0
+                )
+                self._eraser_stamped_point = point
+                alpha = controller.layer_alpha_at(
+                    None, int(round(point[0])), int(round(point[1]))
+                )
+                if alpha is not None and hasattr(section, "eraser_alpha_label"):
+                    section.eraser_alpha_label.setText(f"Альфа в точке: {alpha}")
             return True
         last = getattr(self, "_processing_last_point", point)
         if controller.active_section() == "eraser":
             # Один жест мыши = один пункт истории: дельты всех сегментов
             # мазка объединяются в одну запись через открытый жест.
-            radius = section.eraser_radius.value()
-            softness = section.eraser_softness.value()
-            controller.erase_stroke(
-                last[0], last[1], point[0], point[1], radius, softness / 100.0
+            # На release в той же точке повторно не штампуем, чтобы не
+            # удваивать мягкий край кисти и не делать лишний рендер.
+            stamped = getattr(self, "_eraser_stamped_point", None)
+            if phase != "end" or stamped != point:
+                radius = section.eraser_radius.value()
+                softness = section.eraser_softness.value()
+                controller.erase_stroke(
+                    last[0], last[1], point[0], point[1], radius, softness / 100.0
+                )
+                self._eraser_stamped_point = point
+            alpha = controller.layer_alpha_at(
+                None, int(round(point[0])), int(round(point[1]))
             )
-            alpha = controller.layer_alpha_at(None, int(point[0]), int(point[1]))
             if alpha is not None and hasattr(section, "eraser_alpha_label"):
                 section.eraser_alpha_label.setText(f"Альфа в точке: {alpha}")
             self._processing_last_point = point

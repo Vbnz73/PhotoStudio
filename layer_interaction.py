@@ -506,11 +506,24 @@ class CanvasLayerManipulator(QObject):
         # 3. Кисти пластики, ретуши и резинки (когда пользователь явно включил кисть).
         if self.stroke_handler is not None:
             if etype == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
-                if self._is_stroke_tool_enabled() and self.stroke_handler(True, event, "start"):
-                    self._stroke_active = True
-                    return True
+                if self._is_stroke_tool_enabled():
+                    if getattr(self.view, "processing_brush_cursor", None) is not None:
+                        self.view._last_cursor_view_pos = QPointF(event.position())
+                    if self.stroke_handler(True, event, "start"):
+                        self._stroke_active = True
+                        if getattr(self.view, "processing_brush_cursor", None) is not None:
+                            self.view.update()
+                        return True
             elif etype == QEvent.Type.MouseMove and self._stroke_active:
+                cursor_moved = False
+                if getattr(self.view, "processing_brush_cursor", None) is not None:
+                    pos = QPointF(event.position())
+                    prev = getattr(self.view, "_last_cursor_view_pos", None)
+                    self.view._last_cursor_view_pos = pos
+                    cursor_moved = prev is None or (prev - pos).manhattanLength() >= 1.0
                 if self.stroke_handler(True, event, "move"):
+                    if cursor_moved:
+                        self.view.update()
                     return True
             elif (
                 etype == QEvent.Type.MouseButtonRelease
@@ -518,7 +531,11 @@ class CanvasLayerManipulator(QObject):
                 and event.button() == Qt.MouseButton.LeftButton
             ):
                 self._stroke_active = False
+                if getattr(self.view, "processing_brush_cursor", None) is not None:
+                    self.view._last_cursor_view_pos = QPointF(event.position())
                 self.stroke_handler(True, event, "end")
+                if getattr(self.view, "processing_brush_cursor", None) is not None:
+                    self.view.update()
                 return True
 
         # 4. Колесо мыши с Alt: масштабирование (Alt+колесо) и поворот (Alt+Shift+колесо)

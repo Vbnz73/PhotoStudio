@@ -19,11 +19,12 @@ metadata слоёв документа (базовое изображение н
 """
 
 from copy import deepcopy
+import sys
 import threading
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QPointF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QImage, QPainter
 
 from develop_engine import apply_develop, is_neutral_develop, neutral_develop
@@ -34,7 +35,7 @@ from document_history import (
     RecipePatchStep,
     RecipeReplaceStep,
 )
-from layer_interaction import hit_test_layer
+from layer_interaction import geometry_transform, hit_test_layer
 from layer_recipe import (
     RECIPE_KEY,
     SCALE_MAX,
@@ -67,7 +68,12 @@ from tool_compat import (
     sections_for_layer,
 )
 from tool_compat import is_protected as _is_protected
-from warp_engine import empty_warp, is_neutral_warp
+from warp_engine import (
+    _affected_region as _warp_affected_region,
+    empty_warp,
+    is_neutral_warp,
+    warp_source_coords,
+)
 
 
 def is_protected(layer) -> bool:
@@ -75,16 +81,52 @@ def is_protected(layer) -> bool:
     return _is_protected(layer)
 
 
+def _mask_view(mask: QImage) -> Tuple[QImage, np.ndarray]:
+    """Read-only NumPy-представление grayscale-маски без лишнего копирования."""
+    gray = (
+        mask
+        if mask.format() == QImage.Format.Format_Grayscale8
+        else mask.convertToFormat(QImage.Format.Format_Grayscale8)
+    )
+    height, width = gray.height(), gray.width()
+    buffer = np.frombuffer(
+        gray.constBits(), dtype=np.uint8, count=gray.sizeInBytes()
+    )
+    return gray, buffer.reshape(height, gray.bytesPerLine())[:, :width]
+
+
+def _image_alpha_view(image: QImage) -> Tuple[Optional[QImage], Optional[np.ndarray]]:
+    """Read-only NumPy-представление альфа-канала базового изображения слоя."""
+    if not image.hasAlphaChannel():
+        return None, None
+    fmt = image.format()
+    if fmt in (
+        QImage.Format.Format_RGBA8888,
+        QImage.Format.Format_RGBA8888_Premultiplied,
+    ):
+        owner = image
+        alpha_offset = 3
+    elif fmt in (
+        QImage.Format.Format_ARGB32,
+        QImage.Format.Format_ARGB32_Premultiplied,
+    ):
+        owner = image
+        alpha_offset = 3 if sys.byteorder == "little" else 0
+    else:
+        owner = image.convertToFormat(QImage.Format.Format_RGBA8888)
+        alpha_offset = 3
+    height, width = owner.height(), owner.width()
+    buffer = np.frombuffer(
+        owner.constBits(), dtype=np.uint8, count=owner.sizeInBytes()
+    )
+    rows = buffer.reshape(height, owner.bytesPerLine())
+    return owner, rows[:, alpha_offset:width * 4:4]
+
+
 def _mask_array(mask) -> np.ndarray:
     """Прочитать grayscale-маску QImage как массив (копию) NumPy."""
-    import numpy as np
-
-    gray = mask.convertToFormat(mask.Format.Format_Grayscale8)
-    height, width = gray.height(), gray.width()
-    buffer = np.frombuffer(gray.bits(), dtype=np.uint8,
-                           count=gray.sizeInBytes())
-    rows = buffer.reshape(gray.height(), gray.bytesPerLine())
-    return rows[:, :width].copy()
+    _, view = _mask_view(mask)
+    return view.copy()
 
 
 class ProcessingController(QObject):
@@ -114,6 +156,7 @@ class ProcessingController(QObject):
         self._before_after: bool = False
         # Единая история документа: одна на документ, общая для всех разделов.
         self._eraser_mode = "erase"
+        self._eraser_ceilings: Dict[Tuple[str, str], np.ndarray] = {}
         self._history = DocumentHistory(self)
         self._history.add_listener(self._on_history_changed)
         self._gesture_depth = 0
@@ -396,6 +439,7 @@ class ProcessingController(QObject):
         self._interactive_active = False
         self._document = document
         self._pending = {}
+        self._eraser_ceilings.clear()
         self._preview_doc_key = None
         self._preview_stale = False
         self._before_after = False
@@ -540,12 +584,13 @@ class ProcessingController(QObject):
             self._history.begin(label, coalesce_key=coalesce_key)
         self._gesture_depth += 1
 
-    def end_gesture(self) -> None:
+    def end_gesture(self):
         if self._gesture_depth <= 0:
-            return
+            return None
         self._gesture_depth -= 1
         if self._gesture_depth == 0:
-            self._history.commit()
+            return self._history.commit()
+        return None
 
     def record_recipe_change(self, layer_id: str, before: Dict, after: Dict,
                              label: str = "Обработка") -> None:
@@ -562,6 +607,177 @@ class ProcessingController(QObject):
     def eraser_mode(self) -> str:
         return getattr(self, "_eraser_mode", "erase")
 
+    def invalidate_eraser_ceiling(self, layer_id: Optional[str] = None) -> None:
+        """Сбросить запомненный потолок восстановления резинки для слоя/документа."""
+        if layer_id is None or self._document is None:
+            self._eraser_ceilings.clear()
+            return
+        self._eraser_ceilings.pop((self._document.document_id, str(layer_id)), None)
+
+    def _doc_to_layer_transform(self, layer: PhotoLayer):
+        """Обратное геометрическое преобразование документа -> локальная маска слоя."""
+        recipe = layer._metadata.get(RECIPE_KEY) or {}
+        geometry = recipe.get("geometry")
+        if is_neutral_geometry(geometry):
+            return None, 1.0
+        scale = max(0.01, float(geometry.get("scale", 1.0)))
+        transform = geometry_transform(self._document.canvas_size, geometry)
+        inverted, invertible = transform.inverted()
+        if not invertible:
+            return None, 0.0
+        return inverted, scale
+
+    def _map_doc_to_layer(self, inverted, x: float, y: float) -> Tuple[float, float]:
+        if inverted is None:
+            return float(x), float(y)
+        pt = inverted.map(QPointF(float(x) + 0.5, float(y) + 0.5))
+        return pt.x() - 0.5, pt.y() - 0.5
+
+    def _effective_warp(self, layer_id: str, layer: PhotoLayer) -> Optional[Dict]:
+        """Активный рецепт пластики слоя (с учётом неподтверждённого предпросмотра)."""
+        if not self._before_after and layer_id in self._pending:
+            warp = self._pending[layer_id].get("warp")
+        else:
+            warp = (layer._metadata.get(RECIPE_KEY) or {}).get("warp")
+        return None if is_neutral_warp(warp) else warp
+
+    @staticmethod
+    def _map_arrays_doc_to_layer(
+        inverted, gx: np.ndarray, gy: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        if inverted is None:
+            return gx, gy
+        sx = gx + np.float32(0.5)
+        sy = gy + np.float32(0.5)
+        lx = (
+            np.float32(inverted.m11()) * sx
+            + np.float32(inverted.m21()) * sy
+            + np.float32(inverted.m31() - 0.5)
+        )
+        ly = (
+            np.float32(inverted.m12()) * sx
+            + np.float32(inverted.m22()) * sy
+            + np.float32(inverted.m32() - 0.5)
+        )
+        return lx, ly
+
+    def _warped_stroke_coverage(
+        self,
+        doc_stroke,
+        warp: Dict,
+        inverted,
+        scale: float,
+        mask_shape: Tuple[int, int],
+    ) -> Optional[Tuple[Tuple[int, int, int, int], np.ndarray]]:
+        """Спроецировать мазок документа в локальную маску через инверсию пластики."""
+        canvas = self._document.canvas_size
+        cw, ch = canvas.width(), canvas.height()
+        radius = doc_stroke.radius
+        if (
+            max(doc_stroke.x0, doc_stroke.x1) + radius < 0.0
+            or min(doc_stroke.x0, doc_stroke.x1) - radius >= float(cw)
+            or max(doc_stroke.y0, doc_stroke.y1) + radius < 0.0
+            or min(doc_stroke.y0, doc_stroke.y1) - radius >= float(ch)
+        ):
+            return None
+        doc_rect = doc_stroke.bounds(cw, ch)
+        dx, dy, dw, dh = doc_rect
+        yy, xx = np.mgrid[dy:dy + dh, dx:dx + dw].astype(np.float32)
+        cov_doc = doc_stroke.coverage(doc_rect)
+        active = cov_doc > 0.0
+        if not np.any(active):
+            return None
+
+        src_x, src_y, moved = warp_source_coords(xx, yy, warp, cw, ch)
+        if not np.any(moved & active):
+            return None  # вызывающий может использовать быстрый аффинный путь
+
+        # Оцениваем максимальный локальный шаг при сжатии пластики/масштабе,
+        # чтобы адаптивный суперсэмплинг исключил 1-пиксельные «дырки».
+        max_step = 1.0 / max(scale, 0.01)
+        if dw > 1:
+            step_x = np.hypot(np.diff(src_x, axis=1), np.diff(src_y, axis=1))
+            act_x = active[:, :-1] | active[:, 1:]
+            if np.any(act_x):
+                max_step = max(max_step, float(step_x[act_x].max()) / max(scale, 0.01))
+        if dh > 1:
+            step_y = np.hypot(np.diff(src_x, axis=0), np.diff(src_y, axis=0))
+            act_y = active[:-1, :] | active[1:, :]
+            if np.any(act_y):
+                max_step = max(max_step, float(step_y[act_y].max()) / max(scale, 0.01))
+        sub = max(1, min(6, int(np.ceil(max_step * 1.25))))
+
+        if sub == 1:
+            gx = src_x[active]
+            gy = src_y[active]
+            cov_vals = cov_doc[active]
+        else:
+            ay, ax = np.nonzero(active)
+            base_x = (ax.astype(np.float32) + float(dx))[:, None]
+            base_y = (ay.astype(np.float32) + float(dy))[:, None]
+            offs = (np.arange(sub, dtype=np.float32) + 0.5) / float(sub) - 0.5
+            oy, ox = np.meshgrid(offs, offs, indexing="ij")
+            sub_x = (base_x + ox.ravel()[None, :]).ravel()
+            sub_y = (base_y + oy.ravel()[None, :]).ravel()
+            # Пересчитываем покрытие точно в субпиксельных точках.
+            ax0, ay0 = doc_stroke.x0, doc_stroke.y0
+            sdx, sdy = doc_stroke.x1 - ax0, doc_stroke.y1 - ay0
+            len_sq = sdx * sdx + sdy * sdy
+            if len_sq <= 1e-6:
+                dist = np.hypot(sub_x - ax0, sub_y - ay0)
+            else:
+                t = np.clip(((sub_x - ax0) * sdx + (sub_y - ay0) * sdy) / len_sq, 0.0, 1.0)
+                dist = np.hypot(sub_x - (ax0 + t * sdx), sub_y - (ay0 + t * sdy))
+            inner = radius * (1.0 - doc_stroke.softness)
+            outer = max(radius, inner + 1e-3)
+            cov_vals = np.clip((outer - dist) / max(1e-6, outer - inner), 0.0, 1.0)
+            keep = cov_vals > 0.0
+            if not np.any(keep):
+                return None
+            gx, gy, _ = warp_source_coords(sub_x[keep], sub_y[keep], warp, cw, ch)
+            cov_vals = cov_vals[keep]
+
+        lx, ly = self._map_arrays_doc_to_layer(inverted, gx, gy)
+        mh, mw = mask_shape
+        valid = (lx > -1.0) & (lx < float(mw)) & (ly > -1.0) & (ly < float(mh))
+        if not np.any(valid):
+            return ((0, 0, 0, 0), np.empty((0, 0), dtype=np.float32))
+        lx = lx[valid]
+        ly = ly[valid]
+        cov_vals = cov_vals[valid]
+
+        x0_i = np.floor(lx).astype(np.int32)
+        y0_i = np.floor(ly).astype(np.int32)
+        fx = lx - x0_i
+        fy = ly - y0_i
+
+        left = max(0, int(x0_i.min()))
+        top = max(0, int(y0_i.min()))
+        right = min(mw, int(x0_i.max()) + 2)
+        bottom = min(mh, int(y0_i.max()) + 2)
+        if right <= left or bottom <= top:
+            return ((0, 0, 0, 0), np.empty((0, 0), dtype=np.float32))
+
+        lw, lh = right - left, bottom - top
+        cov_layer = np.zeros((lh, lw), dtype=np.float32)
+        # Покрываем все 4 bilinear-соседа с ненулевым вкладом, чтобы при
+        # обратной выборке WarpEngine.apply не оставался полупрозрачный ореол.
+        for ox_i, wx in ((0, 1.0 - fx), (1, fx)):
+            cx_i = x0_i + ox_i
+            ok_x = (wx > 0.05) & (cx_i >= left) & (cx_i < right)
+            if not np.any(ok_x):
+                continue
+            for oy_i, wy in ((0, 1.0 - fy), (1, fy)):
+                cy_i = y0_i + oy_i
+                ok = ok_x & (wy > 0.05) & (cy_i >= top) & (cy_i < bottom)
+                if np.any(ok):
+                    np.maximum.at(
+                        cov_layer,
+                        (cy_i[ok] - top, cx_i[ok] - left),
+                        cov_vals[ok],
+                    )
+        return ((left, top, lw, lh), cov_layer)
+
     def can_erase(self, layer_id: Optional[str] = None) -> bool:
         return self.can_edit(layer_id, SECTION_ERASER)
 
@@ -570,11 +786,20 @@ class ProcessingController(QObject):
                      layer_id: Optional[str] = None) -> bool:
         """Один мазок резинки = одна дельта маски в общей истории.
 
-        Альфа слоя — это его маска; исходное изображение слоя не меняется,
-        поэтому стирание обратимо, а восстановление не поднимает альфу
-        выше исходной (пикселей, которых в слое нет, оно не рисует).
+        Координаты ``(x0, y0)-(x1, y1)`` и ``radius`` заданы в пространстве
+        холста документа и переводятся в локальные координаты маски слоя с
+        учётом его геометрии (сдвиг, масштаб, поворот) и активной пластики
+        (``warp``). Мазок изменяет только пиксели с ``image.alpha > 0`` (не
+        трогает прозрачные поля вокруг PNG и не выполняет двойного умножения
+        сглаженных краёв). Восстановление ограничено исходной маской слоя (не
+        возвращает удалённый фон).
         """
-        from eraser_engine import EraserStroke, apply_stroke, default_ceiling
+        from eraser_engine import (
+            EraserStroke,
+            apply_coverage,
+            apply_stroke,
+            default_ceiling,
+        )
         from document_history import MaskRegionStep
 
         target = layer_id or self._active_layer
@@ -586,28 +811,89 @@ class ProcessingController(QObject):
             return False
         if not is_tool_compatible(SECTION_ERASER, layer):
             return False
-        mask = layer.mask
-        mask_array = _mask_array(mask)
+
+        inverted, scale = self._doc_to_layer_transform(layer)
+        if scale <= 0.0:
+            return False
+
+        _mask_owner, mask_view = _mask_view(layer._mask)
+        _alpha_owner, alpha_view = _image_alpha_view(layer._image)
         ceiling = default_ceiling(self._document, target)
-        stroke = EraserStroke(target, x0, y0, x1, y1, radius, softness,
-                              self.eraser_mode())
-        result = apply_stroke(mask_array, stroke, ceiling)
+        if ceiling is None:
+            key = (self._document.document_id, target)
+            cached = self._eraser_ceilings.get(key)
+            if cached is None or cached.shape != mask_view.shape:
+                cached = mask_view.copy()
+                self._eraser_ceilings[key] = cached
+            ceiling = cached
+
+        mode = self.eraser_mode()
+        result = None
+        used_warp = False
+        warp = self._effective_warp(target, layer)
+        if warp is not None:
+            canvas = self._document.canvas_size
+            region = _warp_affected_region(
+                warp.get("strokes", ()),
+                warp.get("protection", ()),
+                canvas.width(),
+                canvas.height(),
+            )
+            if region is not None:
+                r_left, r_top, r_right, r_bottom = region
+                r_doc = max(0.5, float(radius))
+                if not (
+                    max(x0, x1) + r_doc < r_left
+                    or min(x0, x1) - r_doc >= r_right
+                    or max(y0, y1) + r_doc < r_top
+                    or min(y0, y1) - r_doc >= r_bottom
+                ):
+                    doc_stroke = EraserStroke(
+                        target, x0, y0, x1, y1, radius, softness, mode
+                    )
+                    projected = self._warped_stroke_coverage(
+                        doc_stroke, warp, inverted, scale, mask_view.shape
+                    )
+                    if projected is not None:
+                        used_warp = True
+                        layer_rect, cov_layer = projected
+                        result = apply_coverage(
+                            mask_view,
+                            layer_rect,
+                            cov_layer,
+                            mode,
+                            ceiling=ceiling,
+                            content_alpha=alpha_view,
+                        )
+
+        if not used_warp:
+            lx0, ly0 = self._map_doc_to_layer(inverted, x0, y0)
+            lx1, ly1 = self._map_doc_to_layer(inverted, x1, y1)
+            local_radius = max(0.5, float(radius) / scale)
+            stroke = EraserStroke(
+                target, lx0, ly0, lx1, ly1, local_radius, softness, mode
+            )
+            result = apply_stroke(
+                mask_view, stroke, ceiling, content_alpha=alpha_view
+            )
+
         if result is None:
             return False
-        label = "Резинка (восстановление)" if stroke.mode == "restore" else "Резинка"
+
+        self.cancel_interactive_preview(clear_cache=False)
+        label = "Резинка (восстановление)" if mode == "restore" else "Резинка"
         step = MaskRegionStep(target, result.rect, result.before, result.after)
-        entry = self._history.apply(label, [step])
-        if entry is not None:
-            entry.is_brush = True
-        self._preview_doc_key = None
-        self._rebuild_preview()
+        self._history.apply(label, [step])
+        # write_mask_region() внутри step.redo() уже синхронизировал и пересобрал _preview.
         self._emit_preview()
+        if self._gesture_depth == 0:
+            self.committed.emit()
         self.state_changed.emit()
-        return entry is not None
+        return True
 
     def layer_alpha_at(self, layer_id: Optional[str],
                        doc_x: int, doc_y: int) -> Optional[int]:
-        """Альфа слоя в точке документа (для подсказок интерфейса)."""
+        """Эффективная альфа слоя в точке документа (геометрия, пластика, альфа PNG)."""
         target = layer_id or self._active_layer
         if self._document is None or target is None:
             return None
@@ -615,13 +901,39 @@ class ProcessingController(QObject):
             layer = self._document.get_layer(target)
         except (KeyError, ValueError):
             return None
-        mask = _mask_array(layer.mask)
-        height, width = mask.shape
-        x = int(round(doc_x))
-        y = int(round(doc_y))
-        if 0 <= x < width and 0 <= y < height:
-            return int(mask[y, x])
-        return None
+        canvas = self._document.canvas_size
+        cw, ch = canvas.width(), canvas.height()
+        cx = int(round(doc_x))
+        cy = int(round(doc_y))
+        if not (0 <= cx < cw and 0 <= cy < ch):
+            return None
+        sx, sy = float(doc_x), float(doc_y)
+        warp = self._effective_warp(target, layer)
+        if warp is not None:
+            wx, wy, _ = warp_source_coords(
+                np.array([sx], dtype=np.float32),
+                np.array([sy], dtype=np.float32),
+                warp,
+                cw,
+                ch,
+            )
+            sx, sy = float(wx[0]), float(wy[0])
+        inverted, scale = self._doc_to_layer_transform(layer)
+        if scale <= 0.0:
+            return 0
+        lx, ly = self._map_doc_to_layer(inverted, sx, sy)
+        ix = int(round(lx))
+        iy = int(round(ly))
+        _mask_owner, mask_view = _mask_view(layer._mask)
+        height, width = mask_view.shape
+        if not (0 <= ix < width and 0 <= iy < height):
+            return 0
+        mask_value = int(mask_view[iy, ix])
+        _alpha_owner, alpha_view = _image_alpha_view(layer._image)
+        if alpha_view is None:
+            return mask_value
+        img_alpha = int(alpha_view[iy, ix])
+        return (img_alpha * mask_value + 127) // 255
 
     # ---- протокол хоста истории (DocumentHistory -> controller) ---------
     def read_recipe(self, layer_id: str) -> Dict:

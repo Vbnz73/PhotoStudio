@@ -795,6 +795,8 @@ class MarkupView(QWidget):
     def set_processing_active(self, active):
         self.processing_active = bool(active)
         self.layer_overlay_visible = bool(active)
+        if not self.processing_active:
+            self.alpha_overlay = None
         self.update()
 
     def is_processing_active(self):
