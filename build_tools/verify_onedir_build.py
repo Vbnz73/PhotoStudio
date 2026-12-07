@@ -256,16 +256,20 @@ def run_isolated_smoke_test(
         exe_path = run_dir / REQUIRED_EXE
         smoke_log = tmp_path / "smoke.log"
         env = _isolated_env(smoke_log)
-        proc = subprocess.run(
-            [str(exe_path), "--smoke-test", "--smoke-log", str(smoke_log)],
-            cwd=str(tmp_path),
-            env=env,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [str(exe_path), "--smoke-test", "--smoke-log", str(smoke_log)],
+                cwd=str(tmp_path),
+                env=env,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            log_text = smoke_log.read_text(encoding="utf-8", errors="replace") if smoke_log.is_file() else ""
+            return False, f"timeout={timeout}s\n{log_text.strip()}"
         log_text = smoke_log.read_text(encoding="utf-8", errors="replace") if smoke_log.is_file() else ""
         stdout_text = (proc.stdout or "").strip()
         stderr_text = (proc.stderr or "").strip()

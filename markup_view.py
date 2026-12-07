@@ -24,6 +24,7 @@ from PySide6.QtCore import (
     QEvent,
     QPointF,
     QRectF,
+    QRect,
     QSize,
     QObject,
     QRunnable,

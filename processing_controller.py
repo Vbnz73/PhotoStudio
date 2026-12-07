@@ -422,6 +422,7 @@ class ProcessingController(QObject):
             or image is None
         ):
             return
+        self._last_preview_key = None
         self.interactive_preview_changed.emit(image)
 
     def _flush_interactive_to_full(self) -> None:
@@ -1013,7 +1014,9 @@ class ProcessingController(QObject):
             return None
         if self._before_after or not self._pending:
             return self._document
-        if self._preview is None or self._preview_stale:
+        if (self._preview is None or self._preview_stale
+                or self._preview_doc_key != (self._document.document_id, self._document.revision)
+                or getattr(self, "_preview_pending_ids", None) != frozenset(self._pending)):
             self._rebuild_preview()
         return self._preview
 
@@ -1311,9 +1314,11 @@ class ProcessingController(QObject):
                 self._preview is None
                 or self._preview is self._document
                 or self._preview_doc_key != doc_key
+                or getattr(self, "_preview_pending_ids", None) != frozenset(self._pending)
             ):
                 self._preview = self._document.copy()
                 self._preview_doc_key = doc_key
+                self._preview_pending_ids = frozenset(self._pending)
             for layer_id, recipe in self._pending.items():
                 effective = deepcopy(recipe)
                 effective["geometry"] = self._committed_geometry(layer_id)
@@ -1321,22 +1326,14 @@ class ProcessingController(QObject):
         if emit:
             self._emit_preview()
 
-    def _preview_key(self) -> Optional[Tuple[int, int, str]]:
-        """Ключ превью: (ревизия документа, cacheKey исходного изображения,
-        fingerprint рецепта активного слоя). Используется для пропуска
-        рендеринга, когда ничего не изменилось."""
-        if self._document is None:
-            return None
+    def _preview_key(self) -> Optional[tuple]:
         source = self.current_source_document()
         if source is None:
             return None
-        layer = self._document.get_layer(self._active_layer) if self._active_layer else None
-        recipe_fp = ""
-        if layer is not None:
-            recipe = layer._metadata.get(RECIPE_KEY)
-            from layer_recipe import recipe_fingerprint as _rf
-            recipe_fp = _rf(recipe)
-        return (self._document.revision, source.cacheKey(), recipe_fp)
+        size = source.canvas_size
+        return (self._document.document_id, self._document.revision,
+                self._active_layer, self._before_after,
+                self._renderer._cache_key(source, size))
 
     def _emit_preview(self) -> None:
         if self._document is None:
@@ -1347,8 +1344,9 @@ class ProcessingController(QObject):
         key = self._preview_key()
         if key is not None and key == self._last_preview_key:
             return  # Ничего не изменилось — пропускаем рендеринг превью
+        result = self._renderer.render(source)
         self._last_preview_key = key
-        self.preview_changed.emit(self._renderer.render(source))
+        self.preview_changed.emit(result)
 
     def _touch(self) -> None:
         self.cancel_interactive_preview(clear_cache=False)

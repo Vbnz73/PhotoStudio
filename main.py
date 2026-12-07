@@ -1,5 +1,6 @@
 import sys
 import os
+import time
 
 
 def _configure_stdio_utf8() -> None:
@@ -1109,6 +1110,7 @@ def detect_face_and_eyes(pixmap):
     global _face_landmarker
 
     if _face_landmarker is None:
+        _smoke_stage(log_path, "SVG: done; model lookup: start")
         model_path = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "face_landmarker.task"
         )
@@ -9330,33 +9332,33 @@ class PhotoStudio(QMainWindow):
         controller = self.processing_controller
         if phase == "start":
             self._processing_last_point = point
-        if controller.active_section() == "eraser":
-            # Один жест резинки = один пункт истории; начальная точка
-            # применяется сразу при нажатии (включая одиночный клик).
-            self._eraser_gesture_active = True
-            base_mode = controller.eraser_mode()
-            # Зажатая Alt инвертирует режим резинки: стирание ↔ восстановление.
-            alt = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
-            effective_mode = ("restore" if base_mode == "erase" else "erase") if alt else base_mode
-            label = (
-                "Резинка (восстановление)"
-                if effective_mode == "restore"
-                else "Резинка"
-            )
-            controller.begin_gesture(label)
-            radius = section.eraser_radius.value()
-            softness = section.eraser_softness.value()
-            controller.erase_stroke(
-                point[0], point[1], point[0], point[1], radius, softness / 100.0,
-                mode=effective_mode,
-            )
-            self._eraser_stamped_point = point
-            alpha = controller.layer_alpha_at(
-                None, int(round(point[0])), int(round(point[1]))
-            )
-            if alpha is not None and hasattr(section, "eraser_alpha_label"):
-                section.eraser_alpha_label.setText(f"Альфа в точке: {alpha}")
-            return True
+            if controller.active_section() == "eraser":
+                # Один жест резинки = один пункт истории; начальная точка
+                # применяется сразу при нажатии (включая одиночный клик).
+                self._eraser_gesture_active = True
+                base_mode = controller.eraser_mode()
+                # Зажатая Alt инвертирует режим резинки: стирание ↔ восстановление.
+                alt = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+                effective_mode = ("restore" if base_mode == "erase" else "erase") if alt else base_mode
+                label = (
+                    "Резинка (восстановление)"
+                    if effective_mode == "restore"
+                    else "Резинка"
+                )
+                controller.begin_gesture(label)
+                radius = section.eraser_radius.value()
+                softness = section.eraser_softness.value()
+                controller.erase_stroke(
+                    point[0], point[1], point[0], point[1], radius, softness / 100.0,
+                    mode=effective_mode,
+                )
+                self._eraser_stamped_point = point
+                alpha = controller.layer_alpha_at(
+                    None, int(round(point[0])), int(round(point[1]))
+                )
+                if alpha is not None and hasattr(section, "eraser_alpha_label"):
+                    section.eraser_alpha_label.setText(f"Альфа в точке: {alpha}")
+                return True
         last = getattr(self, "_processing_last_point", point)
         if controller.active_section() == "eraser":
             # Один жест мыши = один пункт истории: дельты всех сегментов
@@ -11283,15 +11285,33 @@ class PhotoStudio(QMainWindow):
         self.save_formats()
         self.refresh_format_list()
 
+_smoke_started = time.monotonic()
+
+
+def _smoke_stage(log_path, message):
+    line = f"[{time.monotonic() - _smoke_started:.3f}s] {message}"
+    if log_path:
+        path = Path(log_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as log:
+            log.write(line + "\n")
+            log.flush()
+    if sys.stdout is not None:
+        print(line, flush=True)
+
+
 def _run_startup_smoke_test(app, window, log_path=None):
     """Проверка старта frozen/локального приложения без входа в интерактивный цикл."""
     lines = []
     exit_code = 0
     try:
+        _smoke_stage(log_path, "window show: start")
         window.show()
         app.processEvents()
+        _smoke_stage(log_path, "window show: done; formats: start")
         if not window.formats:
             raise RuntimeError("Не загружены форматы (formats_ru.json)")
+        _smoke_stage(log_path, "formats: done; SVG: start")
         svg_px = QPixmap(":/photostudio/spinbox/dark/up.svg")
         if svg_px.isNull():
             raise RuntimeError("Не удалось отрендерить SVG-ресурс спинбокса")
@@ -11300,14 +11320,18 @@ def _run_startup_smoke_test(app, window, log_path=None):
         )
         if not os.path.isfile(model_path):
             raise FileNotFoundError(f"Не найден файл модели: {model_path}")
+        _smoke_stage(log_path, "model lookup: done; FaceLandmarker initialization: start")
         lm = face_landmarker_lite.FaceLandmarker(model_path)
+        _smoke_stage(log_path, "FaceLandmarker initialization: done; detect: start")
         _ = lm.detect(np.zeros((128, 128, 3), dtype=np.uint8))
+        _smoke_stage(log_path, "detect: done; components: start")
         if (
             getattr(window, "photo_view", None) is None
             or getattr(window, "processing_controller", None) is None
             or getattr(window, "composite_renderer", None) is None
         ):
             raise RuntimeError("Основные компоненты главного окна не инициализированы")
+        _smoke_stage(log_path, "components: done")
         lines.append(
             f"formats={len(window.formats)} qt={qVersion()} cv2={cv2.__version__} numpy={np.__version__}"
         )
@@ -11320,7 +11344,8 @@ def _run_startup_smoke_test(app, window, log_path=None):
     output = "\n".join(lines) + "\n"
     if log_path:
         Path(log_path).parent.mkdir(parents=True, exist_ok=True)
-        Path(log_path).write_text(output, encoding="utf-8")
+        with Path(log_path).open("a", encoding="utf-8") as log:
+            log.write(output)
     stream = sys.stdout if exit_code == 0 else sys.stderr
     if stream is not None:
         stream.write(output)
@@ -11351,8 +11376,16 @@ if __name__ == "__main__":
     if not qt_argv:
         qt_argv = [sys.argv[0]]
 
+    if smoke_mode:
+        if smoke_log:
+            Path(smoke_log).write_text("", encoding="utf-8")
+        _smoke_stage(smoke_log, "QApplication: start")
     app = QApplication(qt_argv)
+    if smoke_mode:
+        _smoke_stage(smoke_log, "QApplication: done; PhotoStudio initialization: start")
     window = PhotoStudio()
+    if smoke_mode:
+        _smoke_stage(smoke_log, "PhotoStudio initialization: done")
     if smoke_mode:
         sys.exit(_run_startup_smoke_test(app, window, log_path=smoke_log))
     window.show()

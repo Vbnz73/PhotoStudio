@@ -60,11 +60,11 @@ class PhotoLayer:
         # Возвращаем внутренний QImage без глубокого копирования.
         # Qt использует Copy-on-Write: реальная копия пикселей создаётся только
         # при первой записи (detach), поэтому чтение не выделяет лишнюю память.
-        return self._image
+        return QImage(self._image)
 
     @property
     def mask(self) -> QImage:
-        return self._mask
+        return QImage(self._mask)
 
     @property
     def visible(self) -> bool:
@@ -195,7 +195,7 @@ class PhotoDocument:
 
     @property
     def original_image(self) -> QImage:
-        return self._original_image
+        return QImage(self._original_image)
 
     @property
     def canvas_size(self) -> QSize:
@@ -731,6 +731,9 @@ class CompositeRenderer:
             document.revision,
             size.width(),
             size.height(),
+            tuple((layer.layer_id, layer._image.cacheKey(), layer._mask.cacheKey(),
+                   layer.visible, layer.opacity, recipe_fingerprint(layer._metadata.get(RECIPE_KEY)))
+                  for layer in document.layers),
         )
 
     def _get_cached_composite(self, document: PhotoDocument, size: QSize) -> Optional[QImage]:
@@ -740,7 +743,7 @@ class CompositeRenderer:
     def _store_cached_composite(self, document: PhotoDocument, size: QSize, image: QImage) -> None:
         key = self._cache_key(document, size)
         if len(self._composite_cache) >= self._max_cached_composites:
-            self._composite_cache.popitem(last=False)
+            self._composite_cache.pop(next(iter(self._composite_cache)))
         self._composite_cache[key] = image
 
     def render(self, document: PhotoDocument,
@@ -755,19 +758,23 @@ class CompositeRenderer:
         if cached is not None and cached.size() == size:
             return cached.copy()
 
-        # Собираем обработанные слои и composited за один NumPy-проход.
-        layer_pairs: list[tuple[QImage, float]] = []
-        for layer in document.layers:
-            if not layer.visible or layer.opacity <= 0:
-                continue
-            image = self._processed_layer(layer)
-            if image.size() != size:
-                image = image.scaled(
-                    size, Qt.AspectRatioMode.IgnoreAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-            layer_pairs.append((image, layer.opacity))
-
-        final = self._composite_layers_numpy(layer_pairs, size.width(), size.height())
+        # QPainter сохраняет точную семантику Qt (порядок каналов, округление
+        # и premultiplied alpha); NumPy-реализация не эквивалентна ей.
+        final = QImage(size, QImage.Format.Format_ARGB32_Premultiplied)
+        final.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(final)
+        try:
+            for layer in document.layers:
+                if not layer.visible or layer.opacity <= 0:
+                    continue
+                image = self._processed_layer(layer).convertToFormat(
+                    QImage.Format.Format_ARGB32_Premultiplied)
+                if image.size() != size:
+                    image = image.scaled(size, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                         Qt.TransformationMode.SmoothTransformation)
+                painter.setOpacity(layer.opacity)
+                painter.drawImage(0, 0, image)
+        finally:
+            painter.end()
         self._store_cached_composite(document, size, final)
-        return final
+        return final.copy()

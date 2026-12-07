@@ -77,7 +77,8 @@ jobs:
             tests/test_mask_feather_region.py `
             tests/test_p0_remediation.py `
             tests/test_p1_develop_preview.py `
-            tests/test_p2_ui_fixes.py -v 2>&1 | ForEach-Object { "$_" })
+            tests/test_p2_ui_fixes.py `
+            tests/test_optimization_regressions.py -v 2>&1 | ForEach-Object { "$_" })
           $rc = $LASTEXITCODE
           $out | ForEach-Object { Write-Host $_ }
           if ($rc -ne 0) {
@@ -171,6 +172,16 @@ jobs:
           $zipSize = (Get-Item dist/PhotoStudio-windows-x64-portable.zip).Length
           Write-Host "::notice title=Portable ZIP Ready::size=$zipSize bytes; $shaLine"
 
+      - name: Upload portable ZIP and SHA-256 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoStudio-windows-x64-portable
+          path: |
+            dist/PhotoStudio-windows-x64-portable.zip
+            dist/PhotoStudio-windows-x64-portable.zip.sha256
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Verify unpacked ZIP portability and EXE startup in isolated environment
         run: |
           $extractRoot = Join-Path $env:RUNNER_TEMP "photostudio_clean_portable"
@@ -233,13 +244,3 @@ jobs:
             if ($null -ne $savedPyHome) { $env:PYTHONHOME = $savedPyHome }
             if ($null -ne $savedPyPath) { $env:PYTHONPATH = $savedPyPath }
           }
-
-      - name: Upload portable ZIP and SHA-256 artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: PhotoStudio-windows-x64-portable
-          path: |
-            dist/PhotoStudio-windows-x64-portable.zip
-            dist/PhotoStudio-windows-x64-portable.zip.sha256
-          if-no-files-found: error
-          retention-days: 30

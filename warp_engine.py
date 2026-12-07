@@ -14,6 +14,8 @@
 """
 
 from typing import Dict, List, Optional, Tuple
+from copy import deepcopy
+from threading import RLock
 
 import numpy as np
 from PySide6.QtGui import QImage
@@ -104,7 +106,7 @@ class WarpAccumulator:
             min_y = max(0, int(np.floor(min(y0, y1) - radius)) - top)
             max_y = min(self.height, int(np.ceil(max(y0, y1) + radius)) + 1 - top)
             if max_x <= min_x or max_y <= min_y:
-                self.applied_strokes.append(stroke)
+                self.applied_strokes.append(deepcopy(stroke))
                 continue
 
             yy, xx = np.mgrid[min_y:max_y, min_x:max_x].astype(np.float32)
@@ -117,7 +119,7 @@ class WarpAccumulator:
 
             self.disp_x[min_y:max_y, min_x:max_x] += ux * amount
             self.disp_y[min_y:max_y, min_x:max_x] += uy * amount
-            self.applied_strokes.append(stroke)
+            self.applied_strokes.append(deepcopy(stroke))
 
     def add_protection(self, new_protection: List[Dict], left: int, top: int,
                        right: int, bottom: int):
@@ -132,7 +134,7 @@ class WarpAccumulator:
             min_y = max(0, int(np.floor(cy - radius)) - top)
             max_y = min(self.height, int(np.ceil(cy + radius)) + 1 - top)
             if max_x <= min_x or max_y <= min_y:
-                self.applied_protection.append(area)
+                self.applied_protection.append(deepcopy(area))
                 continue
 
             sub_xx = np.arange(min_x + left, max_x + left, dtype=np.float32)
@@ -141,7 +143,7 @@ class WarpAccumulator:
             inside = (grid_x - cx) ** 2 + (grid_y - cy) ** 2 <= radius * radius
             self.disp_x[min_y:max_y, min_x:max_x][inside] = 0.0
             self.disp_y[min_y:max_y, min_x:max_x][inside] = 0.0
-            self.applied_protection.append(area)
+            self.applied_protection.append(deepcopy(area))
 
     def apply_to_region(self, base_pixels: np.ndarray, left: int, top: int,
                         right: int, bottom: int,
@@ -188,6 +190,7 @@ class WarpAccumulator:
 
 # Модульный кэш аккумулятора пластики (один на сессию — достаточно для
 # типичного сценария, когда пользователь рисует штрихи подряд на одном слое).
+_warp_lock = RLock()
 _warp_accumulator_cache: Optional[WarpAccumulator] = None
 _warp_cache_key: Optional[Tuple[int, str]] = None
 
@@ -330,6 +333,11 @@ class WarpEngine:
 
     @staticmethod
     def apply(image: QImage, recipe: Optional[Dict]) -> QImage:
+        with _warp_lock:
+            return WarpEngine._apply_locked(image, recipe)
+
+    @staticmethod
+    def _apply_locked(image: QImage, recipe: Optional[Dict]) -> QImage:
         if is_neutral_warp(recipe):
             return image
         strokes = recipe.get("strokes", [])
@@ -357,14 +365,18 @@ class WarpEngine:
                     and acc._strokes_are_prefix(strokes)
                     and acc._protection_are_prefix(protection)):
                 # Инкрементальное обновление: добавляем только новые штрихи.
-                acc.add_strokes(strokes, left, top, right, bottom)
-                acc.add_protection(protection, left, top, right, bottom)
+                acc._cached_result = None
+                has_new_strokes = len(strokes) > len(acc.applied_strokes)
+                acc.add_strokes(strokes, 0, 0, width, height)
+                if has_new_strokes:
+                    acc.applied_protection = []
+                acc.add_protection(protection, 0, 0, width, height)
             else:
                 # Полный пересчёт: создаём новый аккумулятор.
                 acc = WarpAccumulator(width, height)
                 acc.base_image_key = image_key
-                acc.add_strokes(strokes, left, top, right, bottom)
-                acc.add_protection(protection, left, top, right, bottom)
+                acc.add_strokes(strokes, 0, 0, width, height)
+                acc.add_protection(protection, 0, 0, width, height)
             _warp_accumulator_cache = acc
             _warp_cache_key = cache_key
 
@@ -372,12 +384,8 @@ class WarpEngine:
         if acc._cached_result is not None:
             return acc._cached_result.copy()
 
-        # Базовые пиксели региона (уже оптимизировано ранее: вырезанный патч).
-        if (left, top, right, bottom) == (0, 0, width, height):
-            base_pixels = qimage_to_rgba(image)
-        else:
-            base_pixels = qimage_to_rgba(image.copy(left, top, right - left,
-                                                    bottom - top))
+        # Смещения могут выбирать пиксели за пределами изменяемого региона.
+        base_pixels = qimage_to_rgba(image)
 
         # Применяем накопленное поле смещений к региону.
         out = acc.apply_to_region(base_pixels, left, top, right, bottom,
