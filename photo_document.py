@@ -654,6 +654,77 @@ class CompositeRenderer:
             painter.end()
         return result.copy()
 
+    @staticmethod
+    def _qimage_to_rgba_float(image: QImage) -> tuple[np.ndarray, int, int]:
+        """QImage RGBA8888 -> (float32 HxWx4 array, width, height)."""
+        rgba = image.convertToFormat(QImage.Format.Format_RGBA8888)
+        w, h = rgba.width(), rgba.height()
+        rows = np.frombuffer(
+            rgba.constBits(), dtype=np.uint8, count=rgba.sizeInBytes()
+        ).reshape(h, rgba.bytesPerLine())
+        pixels = rows[:, : w * 4].reshape(h, w, 4).astype(np.float32)
+        return pixels, w, h
+
+    @staticmethod
+    def _composite_layers_numpy(
+        layers: list[tuple[QImage, float]], out_w: int, out_h: int
+    ) -> QImage:
+        """Свести список (изображение, непрозрачность) в одно QImage за один NumPy-проход.
+
+        Используется premultiplied-alpha source-over compositing:
+            out_premul_rgb = src_premul_rgb + dst_premul_rgb * (1 - src_alpha)
+            out_alpha      = src_alpha + dst_alpha      * (1 - src_alpha)
+
+        Это заменяет N вызовов QPainter.drawImage() одним векторным проходом.
+        """
+        acc_premul = np.zeros((out_h, out_w, 3), dtype=np.float32)
+        acc_alpha = np.zeros((out_h, out_w), dtype=np.float32)
+
+        any_layer = False
+        for image, opacity in layers:
+            if image is None or image.isNull():
+                continue
+            any_layer = True
+            pixels, w, h = CompositeRenderer._qimage_to_rgba_float(image)
+
+            # Масштабируем если размер не совпадает с выходным.
+            if (w, h) != (out_w, out_h):
+                qimg = QImage(
+                    np.ascontiguousarray(pixels, dtype=np.uint8).data,
+                    w, h, pixels.strides[0], QImage.Format.Format_RGBA8888,
+                ).copy()
+                scaled = qimg.scaled(
+                    QSize(out_w, out_h),
+                    Qt.AspectRatioMode.IgnoreAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                srows = np.frombuffer(
+                    scaled.constBits(), dtype=np.uint8, count=scaled.sizeInBytes()
+                ).reshape(out_h, scaled.bytesPerLine())[:, : out_w * 4]
+                pixels = srows.reshape(out_h, out_w, 4).astype(np.float32)
+                w, h = out_w, out_h
+
+            # Straight alpha -> premultiplied RGB, apply layer opacity.
+            layer_alpha = pixels[:, :, 3] / 255.0 * opacity  # 0..1
+            layer_premul_rgb = pixels[:, :, :3] * layer_alpha[:, :, None]
+
+            inv_src_alpha = 1.0 - layer_alpha
+            acc_premul = layer_premul_rgb + acc_premul * inv_src_alpha[:, :, None]
+            acc_alpha = layer_alpha + acc_alpha * inv_src_alpha
+
+        if not any_layer:
+            result = QImage(out_w, out_h, QImage.Format.Format_ARGB32_Premultiplied)
+            result.fill(Qt.GlobalColor.transparent)
+            return result
+
+        out = np.zeros((out_h, out_w, 4), dtype=np.uint8)
+        out[:, :, :3] = np.clip(acc_premul, 0.0, 255.0).astype(np.uint8)
+        out[:, :, 3] = np.clip(acc_alpha * 255.0, 0.0, 255.0).astype(np.uint8)
+        return QImage(
+            out.data, out_w, out_h, out.strides[0],
+            QImage.Format.Format_ARGB32_Premultiplied,
+        ).copy()
+
     def _cache_key(self, document: PhotoDocument, size: QSize) -> tuple:
         return (
             document.document_id,
@@ -683,29 +754,20 @@ class CompositeRenderer:
         cached = self._get_cached_composite(document, size)
         if cached is not None and cached.size() == size:
             return cached.copy()
-        result = QImage(size, QImage.Format.Format_ARGB32_Premultiplied)
-        result.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(result)
-        painter.setCompositionMode(
-            QPainter.CompositionMode.CompositionMode_SourceOver
-        )
-        try:
-            for layer in document.layers:
-                if not layer.visible or layer.opacity <= 0:
-                    continue
-                image = self._processed_layer(layer)
-                image = image.convertToFormat(
-                    QImage.Format.Format_ARGB32_Premultiplied
+
+        # Собираем обработанные слои и composited за один NumPy-проход.
+        layer_pairs: list[tuple[QImage, float]] = []
+        for layer in document.layers:
+            if not layer.visible or layer.opacity <= 0:
+                continue
+            image = self._processed_layer(layer)
+            if image.size() != size:
+                image = image.scaled(
+                    size, Qt.AspectRatioMode.IgnoreAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
                 )
-                if image.size() != size:
-                    image = image.scaled(
-                        size, Qt.AspectRatioMode.IgnoreAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
-                    )
-                painter.setOpacity(layer.opacity)
-                painter.drawImage(0, 0, image)
-        finally:
-            painter.end()
-        final = result.copy()
+            layer_pairs.append((image, layer.opacity))
+
+        final = self._composite_layers_numpy(layer_pairs, size.width(), size.height())
         self._store_cached_composite(document, size, final)
         return final
