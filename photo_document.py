@@ -57,11 +57,14 @@ class PhotoLayer:
 
     @property
     def image(self) -> QImage:
-        return self._image.copy()
+        # Возвращаем внутренний QImage без глубокого копирования.
+        # Qt использует Copy-on-Write: реальная копия пикселей создаётся только
+        # при первой записи (detach), поэтому чтение не выделяет лишнюю память.
+        return self._image
 
     @property
     def mask(self) -> QImage:
-        return self._mask.copy()
+        return self._mask
 
     @property
     def visible(self) -> bool:
@@ -192,7 +195,7 @@ class PhotoDocument:
 
     @property
     def original_image(self) -> QImage:
-        return self._original_image.copy()
+        return self._original_image
 
     @property
     def canvas_size(self) -> QSize:
@@ -491,10 +494,13 @@ class CompositeRenderer:
     """
 
     def __init__(self):
-        # layer_id -> (key, masked_rgba_image); key выявляет изменения базы,
+        # layer_id -> (key, masked_rgba_image); ключ выявляет изменения базы,
         # рецепта и маски. Одна запись на слой ограничивает память.
         self._layer_cache = {}
         self._pre_develop_cache = {}
+        # (document_id, revision, size_key) -> composited QImage
+        self._composite_cache = {}
+        self._max_cached_composites = 4
 
     def _pre_develop_layer(self, layer: PhotoLayer, recipe: Optional[Dict]) -> QImage:
         """Кэшированная стадия до проявки: маска + геометрия + пластика + ретушь."""
@@ -515,6 +521,20 @@ class CompositeRenderer:
         pre_image = apply_recipe(masked, pre_recipe) if pre_recipe else masked
         self._pre_develop_cache[layer.layer_id] = (pre_key, pre_image)
         return pre_image
+
+    def _has_spatial_recipe(self, recipe: Optional[Dict]) -> bool:
+        """Проверяет, есть ли рецепт, изменяющий пространственную раскладку пикселей."""
+        if not recipe:
+            return False
+        from layer_recipe import is_neutral_geometry, is_neutral_warp, is_neutral_retouch
+        geom = recipe.get("geometry")
+        warp = recipe.get("warp")
+        retouch = recipe.get("retouch")
+        return not (
+            is_neutral_geometry(geom)
+            and is_neutral_warp(warp)
+            and is_neutral_retouch(retouch)
+        )
 
     def _processed_layer(self, layer: PhotoLayer) -> QImage:
         recipe = layer._metadata.get(RECIPE_KEY)
@@ -538,6 +558,51 @@ class CompositeRenderer:
             processed = apply_recipe(masked, recipe) if recipe else masked
         self._layer_cache[layer.layer_id] = (key, processed)
         return processed
+
+    def _processed_layer_region(self, layer: PhotoLayer, rect: QRect) -> QImage:
+        """Обработать только прямоугольник ``rect`` слоя (без полного кадра).
+
+        Для слоёв без пространственных рецептов работает строго по региону.
+        Для слоёв с геометрией/пластикой/ретушью делает полную обработку и
+        возвращает нужный регион (fallback).
+        """
+        recipe = layer._metadata.get(RECIPE_KEY)
+        if recipe and self._has_spatial_recipe(recipe):
+            return self._processed_layer(layer).copy(rect)
+        if recipe and recipe.get("develop"):
+            from develop_engine import apply_develop
+            from layer_recipe import is_neutral_develop
+            masked = self._masked_image_region(layer, rect)
+            dev = recipe.get("develop")
+            processed = apply_develop(masked, dev) if dev and not is_neutral_develop(dev) else masked
+        else:
+            masked = self._masked_image_region(layer, rect)
+            processed = apply_recipe(masked, recipe) if recipe else masked
+        return processed
+
+    def _masked_image_region(self, layer: PhotoLayer, rect: QRect) -> QImage:
+        """Применить маску только к прямоугольнику ``rect`` слоя."""
+        image = layer._image
+        mask = layer._mask
+        rgba = image.convertToFormat(QImage.Format.Format_RGBA8888)
+        gray = mask.convertToFormat(QImage.Format.Format_Grayscale8)
+        rgba_rect = rgba.copy(rect)
+        gray_rect = gray.copy(rect)
+        width, height = rgba_rect.width(), rgba_rect.height()
+        rows = np.frombuffer(
+            rgba_rect.constBits(), dtype=np.uint8, count=rgba_rect.sizeInBytes()
+        ).reshape(height, rgba_rect.bytesPerLine())
+        pixels = rows[:, :width * 4].reshape(height, width, 4).copy()
+        mask_rows = np.frombuffer(
+            gray_rect.constBits(), dtype=np.uint8, count=gray_rect.sizeInBytes()
+        ).reshape(height, gray_rect.bytesPerLine())
+        alpha = pixels[:, :, 3].astype(np.uint16)
+        mask_values = mask_rows[:, :width].astype(np.uint16)
+        pixels[:, :, 3] = ((alpha * mask_values + 127) // 255).astype(np.uint8)
+        return QImage(
+            pixels.data, width, height, pixels.strides[0],
+            QImage.Format.Format_RGBA8888,
+        ).copy()
 
     @staticmethod
     def _masked_image(image: QImage, mask: QImage) -> QImage:
@@ -575,13 +640,37 @@ class CompositeRenderer:
             for layer in document.layers:
                 if not layer.visible or layer.opacity <= 0:
                     continue
-                image = self._processed_layer(layer).copy(rect)
+                image = self._processed_layer_region(layer, rect)
                 image = image.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+                if image.size() != rect.size():
+                    image = image.scaled(
+                        rect.size(),
+                        Qt.AspectRatioMode.IgnoreAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
                 painter.setOpacity(layer.opacity)
                 painter.drawImage(0, 0, image)
         finally:
             painter.end()
         return result.copy()
+
+    def _cache_key(self, document: PhotoDocument, size: QSize) -> tuple:
+        return (
+            document.document_id,
+            document.revision,
+            size.width(),
+            size.height(),
+        )
+
+    def _get_cached_composite(self, document: PhotoDocument, size: QSize) -> Optional[QImage]:
+        key = self._cache_key(document, size)
+        return self._composite_cache.get(key)
+
+    def _store_cached_composite(self, document: PhotoDocument, size: QSize, image: QImage) -> None:
+        key = self._cache_key(document, size)
+        if len(self._composite_cache) >= self._max_cached_composites:
+            self._composite_cache.popitem(last=False)
+        self._composite_cache[key] = image
 
     def render(self, document: PhotoDocument,
                output_size: Optional[QSize] = None) -> QImage:
@@ -590,6 +679,10 @@ class CompositeRenderer:
         size = QSize(output_size or document.canvas_size)
         if size.width() <= 0 or size.height() <= 0:
             raise ValueError("output_size must have positive dimensions")
+        # Проверяем кэш конечной композиции.
+        cached = self._get_cached_composite(document, size)
+        if cached is not None and cached.size() == size:
+            return cached.copy()
         result = QImage(size, QImage.Format.Format_ARGB32_Premultiplied)
         result.fill(Qt.GlobalColor.transparent)
         painter = QPainter(result)
@@ -613,4 +706,6 @@ class CompositeRenderer:
                 painter.drawImage(0, 0, image)
         finally:
             painter.end()
-        return result.copy()
+        final = result.copy()
+        self._store_cached_composite(document, size, final)
+        return final

@@ -367,7 +367,9 @@ class LayerStructureHistoryTests(unittest.TestCase):
             [layer.copy() for layer in document.layers],
             [layer.copy() for layer in document.layers],
         )
-        self.assertEqual(step.bytes_used(), 0)
+        # Снимок стека удерживает пиксели всех слоёв (before + after).
+        # Для 64×48 RGBA + маска: (64*48*4 + 64*48) * 2 слоя = 30720 байт.
+        self.assertGreater(step.bytes_used(), 0)
 
 
 if __name__ == "__main__":

@@ -177,12 +177,28 @@ class DocumentSnapshotStep:
 
     ``before``/``after`` — списки ``PhotoLayer.copy()``. Базовые изображения
     в Qt копируются copy-on-write, поэтому снимок стека не удваивает память
-    многомегапиксельного документа.
+    многомегапиксельного документа до первой записи.
     """
 
     def __init__(self, before, after):
         self.before = before
         self.after = after
+        # Приблизительный расчёт объёма памяти: сумма размеров пиксельных
+        # буферов всех слоёв (изображение + маска). QImage.sizeInBytes()
+        # возвращает размер буфера пикселей, не считая метаданных Qt.
+        self._byte_estimate = self._estimate_bytes(before) + self._estimate_bytes(after)
+
+    @staticmethod
+    def _estimate_bytes(layers) -> int:
+        total = 0
+        for layer in layers:
+            img = getattr(layer, "_image", None)
+            if img is not None:
+                total += int(img.sizeInBytes())
+            msk = getattr(layer, "_mask", None)
+            if msk is not None:
+                total += int(msk.sizeInBytes())
+        return total
 
     def undo(self, host) -> None:
         host.restore_layers(self.before)
@@ -191,7 +207,7 @@ class DocumentSnapshotStep:
         host.restore_layers(self.after)
 
     def bytes_used(self) -> int:
-        return 0  # copy-on-write QImage; отдельные пиксели не дублируются
+        return self._byte_estimate
 
 
 class CallableStep:

@@ -3288,7 +3288,9 @@ class PhotoStudio(QMainWindow):
                 or (focus is not None and focus.window() is self and self._is_text_or_list_target(focus))):
             return super().eventFilter(watched, event)
 
-        direction = self._brush_key_direction(event) if view.background_brush_enabled else 0
+        # Клавиши [-] / [Х-Ъ] изменяют размер кисти любого активного инструмента
+        # (замена фона, ретушь, пластика, резинка).
+        direction = self._brush_key_direction(event)
         # Ctrl+Z/Ctrl+Shift+Z — единая история документа (только вне режима разметки).
         history = (self._is_history_key(event)
                    and self.processing_controller.document() is not None
@@ -3308,19 +3310,41 @@ class PhotoStudio(QMainWindow):
         if event_type == QEvent.Type.ShortcutOverride:
             return True
         if direction:
-            slider = self.background_brush_size_slider
-            old = slider.value()
-            value = max(slider.minimum(), min(slider.maximum(), old + direction * 5))
-            if not view.pixmap.isNull():
-                width, height = view.pixmap.width(), view.pixmap.height()
+            # Определяем какой слайдер размера кисти менять в зависимости от
+            # активного инструмента (фон / ретушь / пластика / резинка).
+            slider = None
+            softness = 0
+            if view.background_brush_enabled:
+                slider = self.background_brush_size_slider
                 softness = view.background_brush_softness
-                previous = brush_diameter(width, height, old, softness)
-                # Skip slider values that quantize to the same source pixels,
-                # so each key press visibly changes the actual brush if possible.
-                while (slider.minimum() < value < slider.maximum()
-                       and brush_diameter(width, height, value, softness) == previous):
-                    value += direction
-            slider.setValue(value)
+            else:
+                controller = self.processing_controller
+                section = self.processing_section
+                if (controller is not None and section is not None
+                        and controller.document() is not None):
+                    tool = controller.active_tool()
+                    sec = controller.active_section()
+                    if tool == "warp_brush" and sec == "warp":
+                        slider = section.warp_radius
+                        softness = 0.0
+                    elif tool == "smooth_brush" and sec == "retouch":
+                        slider = section.retouch_radius
+                        softness = section.retouch_strength.value() / 100.0
+                    elif tool == "eraser_brush" and sec == "eraser":
+                        slider = section.eraser_radius
+                        softness = section.eraser_softness.value() / 100.0
+            if slider is not None:
+                old = slider.value()
+                value = max(slider.minimum(), min(slider.maximum(), old + direction * 5))
+                if not view.pixmap.isNull():
+                    width, height = view.pixmap.width(), view.pixmap.height()
+                    previous = brush_diameter(width, height, old, softness)
+                    # Skip slider values that quantize to the same source pixels,
+                    # so each key press visibly changes the actual brush if possible.
+                    while (slider.minimum() < value < slider.maximum()
+                           and brush_diameter(width, height, value, softness) == previous):
+                        value += direction
+                slider.setValue(value)
         elif service_hotkey:
             self.toggle_service_elements()
         elif arrow is not None:
@@ -9306,27 +9330,32 @@ class PhotoStudio(QMainWindow):
         controller = self.processing_controller
         if phase == "start":
             self._processing_last_point = point
-            if controller.active_section() == "eraser":
-                # Один жест резинки = один пункт истории; начальная точка
-                # применяется сразу при нажатии (включая одиночный клик).
-                self._eraser_gesture_active = True
-                label = (
-                    "Резинка (восстановление)"
-                    if controller.eraser_mode() == "restore"
-                    else "Резинка"
-                )
-                controller.begin_gesture(label)
-                radius = section.eraser_radius.value()
-                softness = section.eraser_softness.value()
-                controller.erase_stroke(
-                    point[0], point[1], point[0], point[1], radius, softness / 100.0
-                )
-                self._eraser_stamped_point = point
-                alpha = controller.layer_alpha_at(
-                    None, int(round(point[0])), int(round(point[1]))
-                )
-                if alpha is not None and hasattr(section, "eraser_alpha_label"):
-                    section.eraser_alpha_label.setText(f"Альфа в точке: {alpha}")
+        if controller.active_section() == "eraser":
+            # Один жест резинки = один пункт истории; начальная точка
+            # применяется сразу при нажатии (включая одиночный клик).
+            self._eraser_gesture_active = True
+            base_mode = controller.eraser_mode()
+            # Зажатая Alt инвертирует режим резинки: стирание ↔ восстановление.
+            alt = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+            effective_mode = ("restore" if base_mode == "erase" else "erase") if alt else base_mode
+            label = (
+                "Резинка (восстановление)"
+                if effective_mode == "restore"
+                else "Резинка"
+            )
+            controller.begin_gesture(label)
+            radius = section.eraser_radius.value()
+            softness = section.eraser_softness.value()
+            controller.erase_stroke(
+                point[0], point[1], point[0], point[1], radius, softness / 100.0,
+                mode=effective_mode,
+            )
+            self._eraser_stamped_point = point
+            alpha = controller.layer_alpha_at(
+                None, int(round(point[0])), int(round(point[1]))
+            )
+            if alpha is not None and hasattr(section, "eraser_alpha_label"):
+                section.eraser_alpha_label.setText(f"Альфа в точке: {alpha}")
             return True
         last = getattr(self, "_processing_last_point", point)
         if controller.active_section() == "eraser":
@@ -9338,8 +9367,13 @@ class PhotoStudio(QMainWindow):
             if phase != "end" or stamped != point:
                 radius = section.eraser_radius.value()
                 softness = section.eraser_softness.value()
+                base_mode = controller.eraser_mode()
+                # Зажатая Alt инвертирует режим резинки: стирание ↔ восстановление.
+                alt = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+                effective_mode = ("restore" if base_mode == "erase" else "erase") if alt else base_mode
                 controller.erase_stroke(
-                    last[0], last[1], point[0], point[1], radius, softness / 100.0
+                    last[0], last[1], point[0], point[1], radius, softness / 100.0,
+                    mode=effective_mode,
                 )
                 self._eraser_stamped_point = point
             alpha = controller.layer_alpha_at(

@@ -783,7 +783,8 @@ class ProcessingController(QObject):
 
     def erase_stroke(self, x0: float, y0: float, x1: float, y1: float,
                      radius: float, softness: float,
-                     layer_id: Optional[str] = None) -> bool:
+                     layer_id: Optional[str] = None,
+                     mode: Optional[str] = None) -> bool:
         """Один мазок резинки = одна дельта маски в общей истории.
 
         Координаты ``(x0, y0)-(x1, y1)`` и ``radius`` заданы в пространстве
@@ -793,6 +794,9 @@ class ProcessingController(QObject):
         трогает прозрачные поля вокруг PNG и не выполняет двойного умножения
         сглаженных краёв). Восстановление ограничено исходной маской слоя (не
         возвращает удалённый фон).
+
+        Если передан ``mode`` ("erase" / "restore"), он переопределяет
+        текущий режим резинки для этого мазка (используется при зажатой Alt).
         """
         from eraser_engine import (
             EraserStroke,
@@ -827,7 +831,7 @@ class ProcessingController(QObject):
                 self._eraser_ceilings[key] = cached
             ceiling = cached
 
-        mode = self.eraser_mode()
+        mode = mode if mode is not None else self.eraser_mode()
         result = None
         used_warp = False
         warp = self._effective_warp(target, layer)

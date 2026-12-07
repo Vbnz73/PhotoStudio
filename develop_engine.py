@@ -129,44 +129,43 @@ def apply_develop(image: QImage, params: Optional[Dict[str, int]]) -> QImage:
         dst_rows[:, :, 3] = src_rows[:, :, 3]
         return out_img
 
-    # Общий путь с luminance: выполняем LUT-выборку сразу в три плоских буфера
-    # float32 и переиспользуем временный массив для весов светов/теней.
+    # Общий путь с luminance: обрабатываем каналы по одному, чтобы держать
+    # в памяти не более двух полноразмерных float32-буферов (luminance + канал)
+    # вместо пяти (r, g, b, luminance, tmp).
+    luminance = np.empty((height, width), dtype=np.float32)
+    tmp = np.empty((height, width), dtype=np.float32)
+
+    # Вычисляем luminance из LUT-обработанных каналов.
     r = luts[0][src_rows[:, :, 0]]
     g = luts[1][src_rows[:, :, 1]]
     b = luts[2][src_rows[:, :, 2]]
-
-    luminance = np.empty((height, width), dtype=np.float32)
-    tmp = np.empty((height, width), dtype=np.float32)
     np.multiply(r, np.float32(0.299), out=luminance)
     np.multiply(g, np.float32(0.587), out=tmp)
     luminance += tmp
     np.multiply(b, np.float32(0.114), out=tmp)
     luminance += tmp
 
-    if highlights != 0.0:
-        np.subtract(luminance, np.float32(128.0), out=tmp)
-        tmp /= np.float32(127.0)
-        np.clip(tmp, np.float32(0.0), np.float32(1.0), out=tmp)
-        tmp *= np.float32(highlights * 2.55)
-        r += tmp
-        g += tmp
-        b += tmp
-    if shadows != 0.0:
-        np.subtract(np.float32(128.0), luminance, out=tmp)
-        tmp /= np.float32(128.0)
-        np.clip(tmp, np.float32(0.0), np.float32(1.0), out=tmp)
-        tmp *= np.float32(shadows * 2.55)
-        r += tmp
-        g += tmp
-        b += tmp
-    if saturation != 0.0:
-        factor = np.float32(1.0 + saturation / 100.0)
-        for ch in (r, g, b):
+    # Высокочастотные коррекции (светы/тени/насыщенность) применяются
+    # канал за каналом, переиспользуя r, g, b по очереди.
+    for idx, ch in enumerate((r, g, b)):
+        if highlights != 0.0:
+            np.subtract(luminance, np.float32(128.0), out=tmp)
+            tmp /= np.float32(127.0)
+            np.clip(tmp, np.float32(0.0), np.float32(1.0), out=tmp)
+            tmp *= np.float32(highlights * 2.55)
+            ch += tmp
+        if shadows != 0.0:
+            np.subtract(np.float32(128.0), luminance, out=tmp)
+            tmp /= np.float32(128.0)
+            np.clip(tmp, np.float32(0.0), np.float32(1.0), out=tmp)
+            tmp *= np.float32(shadows * 2.55)
+            ch += tmp
+        if saturation != 0.0:
+            factor = np.float32(1.0 + saturation / 100.0)
             ch -= luminance
             ch *= factor
             ch += luminance
 
-    for idx, ch in enumerate((r, g, b)):
         np.rint(ch, out=ch)
         np.clip(ch, np.float32(0.0), np.float32(255.0), out=ch)
         dst_rows[:, :, idx] = ch
