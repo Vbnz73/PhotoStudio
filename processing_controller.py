@@ -149,6 +149,7 @@ class ProcessingController(QObject):
         self._preview: Optional[PhotoDocument] = None
         self._preview_doc_key = None
         self._preview_stale = False
+        self._last_preview_key: Optional[Tuple[int, int, str]] = None
         self._pending: Dict[str, Dict] = {}
         self._active_layer: Optional[str] = None
         self._active_section: str = "develop"
@@ -442,6 +443,7 @@ class ProcessingController(QObject):
         self._eraser_ceilings.clear()
         self._preview_doc_key = None
         self._preview_stale = False
+        self._last_preview_key = None
         self._before_after = False
         self._active_tool = None
         self._active_layer = self._default_layer()
@@ -473,6 +475,7 @@ class ProcessingController(QObject):
         self._preview = None
         self._preview_doc_key = None
         self._preview_stale = False
+        self._last_preview_key = None
         self._active_tool = None
         self._before_after = bool(session.get("before_after", False))
         self._eraser_mode = session.get("eraser_mode", "erase")
@@ -1318,12 +1321,33 @@ class ProcessingController(QObject):
         if emit:
             self._emit_preview()
 
+    def _preview_key(self) -> Optional[Tuple[int, int, str]]:
+        """Ключ превью: (ревизия документа, cacheKey исходного изображения,
+        fingerprint рецепта активного слоя). Используется для пропуска
+        рендеринга, когда ничего не изменилось."""
+        if self._document is None:
+            return None
+        source = self.current_source_document()
+        if source is None:
+            return None
+        layer = self._document.get_layer(self._active_layer) if self._active_layer else None
+        recipe_fp = ""
+        if layer is not None:
+            recipe = layer._metadata.get(RECIPE_KEY)
+            from layer_recipe import recipe_fingerprint as _rf
+            recipe_fp = _rf(recipe)
+        return (self._document.revision, source.cacheKey(), recipe_fp)
+
     def _emit_preview(self) -> None:
         if self._document is None:
             return
         source = self.current_source_document()
         if source is None:
             return
+        key = self._preview_key()
+        if key is not None and key == self._last_preview_key:
+            return  # Ничего не изменилось — пропускаем рендеринг превью
+        self._last_preview_key = key
         self.preview_changed.emit(self._renderer.render(source))
 
     def _touch(self) -> None:
