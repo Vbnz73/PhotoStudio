@@ -13,7 +13,7 @@
   * альфа-канал переносится вместе с цветом (прозрачность сохраняется).
 """
 
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from PySide6.QtGui import QImage
@@ -29,6 +29,167 @@ def is_neutral_warp(recipe: Optional[Dict]) -> bool:
     if not recipe:
         return True
     return not recipe.get("strokes")
+
+
+class WarpAccumulator:
+    """Накопительное поле смещений для пластики.
+
+    Хранит накопленное поле смещений (disp_x, disp_y) и список применённых
+    штрихов/зон защиты. При добавлении нового штриха вычисляется только его
+    смещение и добавляется к накопленному полю — не нужно пересчитывать все
+    предыдущие штрихи с нуля. Сложность падает с O(N²) на O(N) по числу штрихов.
+
+    Поле создаётся под фиксированный размер изображения; базовое изображение
+    отслеживается по cacheKey(), чтобы сбрасывать кэш при смене источника.
+    """
+
+    def __init__(self, width: int, height: int):
+        self.width = width
+        self.height = height
+        self.disp_x = np.zeros((height, width), dtype=np.float32)
+        self.disp_y = np.zeros((height, width), dtype=np.float32)
+        self.applied_strokes: List[Dict] = []
+        self.applied_protection: List[Dict] = []
+        self.base_image_key: Optional[int] = None
+        self._cached_result: Optional[QImage] = None
+
+    def reset(self):
+        self.disp_x = np.zeros((self.height, self.width), dtype=np.float32)
+        self.disp_y = np.zeros((self.height, self.width), dtype=np.float32)
+        self.applied_strokes = []
+        self.applied_protection = []
+        self.base_image_key = None
+        self._cached_result = None
+
+    def _strokes_are_prefix(self, new_strokes: List[Dict]) -> bool:
+        """Проверяет, что self.applied_strokes — префикс new_strokes."""
+        if len(self.applied_strokes) > len(new_strokes):
+            return False
+        for i, old in enumerate(self.applied_strokes):
+            new = new_strokes[i]
+            if (old.get("x0") != new.get("x0") or old.get("y0") != new.get("y0")
+                    or old.get("x1") != new.get("x1") or old.get("y1") != new.get("y1")
+                    or old.get("radius") != new.get("radius")
+                    or old.get("strength") != new.get("strength")):
+                return False
+        return True
+
+    def _protection_are_prefix(self, new_protection: List[Dict]) -> bool:
+        if len(self.applied_protection) > len(new_protection):
+            return False
+        for i, old in enumerate(self.applied_protection):
+            new = new_protection[i]
+            if (old.get("x") != new.get("x") or old.get("y") != new.get("y")
+                    or old.get("radius") != new.get("radius")):
+                return False
+        return True
+
+    def add_strokes(self, new_strokes: List[Dict], left: int, top: int,
+                    right: int, bottom: int):
+        """Добавить смещение от новых штрихов к накопленному полю.
+
+        Вычисляет смещение только для штрихов, которых ещё нет в
+        self.applied_strokes, и накапливает их в self.disp_x / self.disp_y.
+        """
+        for stroke in new_strokes[len(self.applied_strokes):]:
+            x0 = float(stroke["x0"])
+            y0 = float(stroke["y0"])
+            x1 = float(stroke["x1"])
+            y1 = float(stroke["y1"])
+            radius = max(1.0, float(stroke.get("radius", 40.0)))
+            strength = float(stroke.get("strength", 20.0))
+
+            min_x = max(0, int(np.floor(min(x0, x1) - radius)) - left)
+            max_x = min(self.width, int(np.ceil(max(x0, x1) + radius)) + 1 - left)
+            min_y = max(0, int(np.floor(min(y0, y1) - radius)) - top)
+            max_y = min(self.height, int(np.ceil(max(y0, y1) + radius)) + 1 - top)
+            if max_x <= min_x or max_y <= min_y:
+                self.applied_strokes.append(stroke)
+                continue
+
+            yy, xx = np.mgrid[min_y:max_y, min_x:max_x].astype(np.float32)
+            xx += left
+            yy += top
+
+            dist, ux, uy = _segment_distance(xx, yy, x0, y0, x1, y1)
+            falloff = np.clip(1.0 - dist / radius, 0.0, 1.0) ** 2
+            amount = strength * falloff
+
+            self.disp_x[min_y:max_y, min_x:max_x] += ux * amount
+            self.disp_y[min_y:max_y, min_x:max_x] += uy * amount
+            self.applied_strokes.append(stroke)
+
+    def add_protection(self, new_protection: List[Dict], left: int, top: int,
+                       right: int, bottom: int):
+        """Обнулить смещение внутри новых защитных зон."""
+        for area in new_protection[len(self.applied_protection):]:
+            cx = float(area["x"])
+            cy = float(area["y"])
+            radius = max(1.0, float(area.get("radius", 40.0)))
+
+            min_x = max(0, int(np.floor(cx - radius)) - left)
+            max_x = min(self.width, int(np.ceil(cx + radius)) + 1 - left)
+            min_y = max(0, int(np.floor(cy - radius)) - top)
+            max_y = min(self.height, int(np.ceil(cy + radius)) + 1 - top)
+            if max_x <= min_x or max_y <= min_y:
+                self.applied_protection.append(area)
+                continue
+
+            sub_xx = np.arange(min_x + left, max_x + left, dtype=np.float32)
+            sub_yy = np.arange(min_y + top, max_y + top, dtype=np.float32)
+            grid_x, grid_y = np.meshgrid(sub_xx, sub_yy)
+            inside = (grid_x - cx) ** 2 + (grid_y - cy) ** 2 <= radius * radius
+            self.disp_x[min_y:max_y, min_x:max_x][inside] = 0.0
+            self.disp_y[min_y:max_y, min_x:max_x][inside] = 0.0
+            self.applied_protection.append(area)
+
+    def apply_to_region(self, base_pixels: np.ndarray, left: int, top: int,
+                        right: int, bottom: int,
+                        width: int, height: int) -> np.ndarray:
+        """Применить накопленное поле смещений к региону base_pixels.
+
+        Возвращает изменённые пиксели для региона [top:bottom, left:right].
+        Пиксели с нулевым смещением остаются точно исходными.
+        """
+        if not (np.any(self.disp_x) or np.any(self.disp_y)):
+            return base_pixels[top:bottom, left:right].copy()
+
+        local_h = bottom - top
+        local_w = right - left
+        yy, xx = np.mgrid[top:bottom, left:right].astype(np.float32)
+
+        mx = xx - self.disp_x[top:bottom, left:right]
+        my = yy - self.disp_y[top:bottom, left:right]
+
+        # Bilinear sample из base_pixels (H×W×4)
+        mx = np.clip(mx, 0.0, float(width - 1))
+        my = np.clip(my, 0.0, float(height - 1))
+        x0 = np.floor(mx).astype(np.int64)
+        y0 = np.floor(my).astype(np.int64)
+        x1 = np.clip(x0 + 1, 0, width - 1)
+        y1 = np.clip(y0 + 1, 0, height - 1)
+        x0 = np.clip(x0, 0, width - 1)
+        y0 = np.clip(y0, 0, height - 1)
+        fx = (mx - x0)[..., None]
+        fy = (my - y0)[..., None]
+        top_s = base_pixels[y0, x0] * (1.0 - fx) + base_pixels[y0, x1] * fx
+        bottom_s = base_pixels[y1, x0] * (1.0 - fx) + base_pixels[y1, x1] * fx
+        sampled = top_s * (1.0 - fy) + bottom_s * fy
+
+        out = np.clip(np.rint(sampled), 0, 255).astype(np.uint8)
+
+        # Пиксели с нулевым смещением остаются точно исходными.
+        zero = (self.disp_x[top:bottom, left:right] == 0.0) & \
+               (self.disp_y[top:bottom, left:right] == 0.0)
+        out[zero] = base_pixels[top:bottom, left:right][zero]
+
+        return out
+
+
+# Модульный кэш аккумулятора пластики (один на сессию — достаточно для
+# типичного сценария, когда пользователь рисует штрихи подряд на одном слое).
+_warp_accumulator_cache: Optional[WarpAccumulator] = None
+_warp_cache_key: Optional[Tuple[int, str]] = None
 
 
 def _segment_distance(xx, yy, x0, y0, x1, y1):
@@ -177,96 +338,71 @@ class WarpEngine:
         region = _affected_region(strokes, protection, width, height)
         if region is None:
             return image
-        # Работаем только внутри объединённого bounding box штрихов. На фото
-        # 5472×3648 это десятки мегабайт вместо многих гигабайт: раньше
-        # массивы создавались на всё изображение, и одна кисть пластики могла
-        # убить процесс по памяти.
         left, top, right, bottom = region
+
+        # --- Кэш аккумулятора: инкрементальное накопление поля смещений ---
+        image_key = image.cacheKey()
+        recipe_fp = _warp_recipe_fingerprint(strokes, protection)
+        cache_key = (image_key, recipe_fp)
+
+        global _warp_accumulator_cache, _warp_cache_key
+
+        acc = _warp_accumulator_cache
+        if acc is None or _warp_cache_key != cache_key:
+            # Новый кэш: проверим, можем ли переиспользовать старый аккумулятор
+            # (если новые штрихи — продолжение старых).
+            if (acc is not None
+                    and acc.base_image_key == image_key
+                    and acc.width == width and acc.height == height
+                    and acc._strokes_are_prefix(strokes)
+                    and acc._protection_are_prefix(protection)):
+                # Инкрементальное обновление: добавляем только новые штрихи.
+                acc.add_strokes(strokes, left, top, right, bottom)
+                acc.add_protection(protection, left, top, right, bottom)
+            else:
+                # Полный пересчёт: создаём новый аккумулятор.
+                acc = WarpAccumulator(width, height)
+                acc.base_image_key = image_key
+                acc.add_strokes(strokes, left, top, right, bottom)
+                acc.add_protection(protection, left, top, right, bottom)
+            _warp_accumulator_cache = acc
+            _warp_cache_key = cache_key
+
+        # Возвращаем кэшированный результат, если он есть.
+        if acc._cached_result is not None:
+            return acc._cached_result.copy()
+
+        # Базовые пиксели региона (уже оптимизировано ранее: вырезанный патч).
         if (left, top, right, bottom) == (0, 0, width, height):
             base_pixels = qimage_to_rgba(image)
         else:
             base_pixels = qimage_to_rgba(image.copy(left, top, right - left,
                                                     bottom - top))
-        pixels = base_pixels
-        local_height, local_width = pixels.shape[:2]
-        yy, xx = np.mgrid[0:local_height, 0:local_width].astype(np.float32)
-        xx += left
-        yy += top
-        disp_x = np.zeros((local_height, local_width), dtype=np.float32)
-        disp_y = np.zeros((local_height, local_width), dtype=np.float32)
 
-        for stroke in strokes:
-            x0 = float(stroke["x0"])
-            y0 = float(stroke["y0"])
-            x1 = float(stroke["x1"])
-            y1 = float(stroke["y1"])
-            radius = max(1.0, float(stroke.get("radius", 40.0)))
-            strength = float(stroke.get("strength", 20.0))
-            # Ограничиваем работу bounding box'ом штриха (локальность + скорость).
-            min_x = max(0, int(np.floor(min(x0, x1) - radius)) - left)
-            max_x = min(local_width, int(np.ceil(max(x0, x1) + radius)) + 1 - left)
-            min_y = max(0, int(np.floor(min(y0, y1) - radius)) - top)
-            max_y = min(local_height, int(np.ceil(max(y0, y1) + radius)) + 1 - top)
-            if max_x <= min_x or max_y <= min_y:
-                continue
-            sub_xx = xx[min_y:max_y, min_x:max_x]
-            sub_yy = yy[min_y:max_y, min_x:max_x]
-            dist, ux, uy = _segment_distance(sub_xx, sub_yy, x0, y0, x1, y1)
-            falloff = np.clip(1.0 - dist / radius, 0.0, 1.0) ** 2
-            amount = strength * falloff
-            disp_x[min_y:max_y, min_x:max_x] += ux * amount
-            disp_y[min_y:max_y, min_x:max_x] += uy * amount
+        # Применяем накопленное поле смещений к региону.
+        out = acc.apply_to_region(base_pixels, left, top, right, bottom,
+                                  width, height)
 
-        # Области защиты: смещение обнуляется внутри защищённых кругов.
-        for area in protection:
-            cx = float(area["x"])
-            cy = float(area["y"])
-            radius = max(1.0, float(area.get("radius", 40.0)))
-            min_x = max(0, int(np.floor(cx - radius)) - left)
-            max_x = min(local_width, int(np.ceil(cx + radius)) + 1 - left)
-            min_y = max(0, int(np.floor(cy - radius)) - top)
-            max_y = min(local_height, int(np.ceil(cy + radius)) + 1 - top)
-            if max_x <= min_x or max_y <= min_y:
-                continue
-            sub_xx = xx[min_y:max_y, min_x:max_x]
-            sub_yy = yy[min_y:max_y, min_x:max_x]
-            inside = (sub_xx - cx) ** 2 + (sub_yy - cy) ** 2 <= radius * radius
-            disp_x[min_y:max_y, min_x:max_x][inside] = 0.0
-            disp_y[min_y:max_y, min_x:max_x][inside] = 0.0
-
-        if not (np.any(disp_x) or np.any(disp_y)):
-            return image
-
-        # Инверсная выборка: чтобы сдвинуть содержимое в направлении (ux,uy),
-        # берём пиксели из (x - disp_x, y - disp_y) в локальных координатах
-        # вырезанного патча-источника.
-        mx = xx - disp_x
-        my = yy - disp_y
-        src_left = min(left, max(0, int(np.floor(float(mx.min())))))
-        src_top = min(top, max(0, int(np.floor(float(my.min())))))
-        src_right = max(right, min(width, int(np.ceil(float(mx.max()))) + 1))
-        src_bottom = max(bottom, min(height, int(np.ceil(float(my.max()))) + 1))
-        if (src_left, src_top, src_right, src_bottom) == (left, top, right, bottom):
-            src_pixels = pixels
-        elif (src_left, src_top, src_right, src_bottom) == (0, 0, width, height):
-            src_pixels = qimage_to_rgba(image)
-        else:
-            src_pixels = qimage_to_rgba(
-                image.copy(src_left, src_top, src_right - src_left,
-                           src_bottom - src_top)
-            )
-        sampled = _bilinear_sample(
-            src_pixels.astype(np.float32),
-            mx - src_left,
-            my - src_top,
-        )
-        out = np.clip(np.rint(sampled), 0, 255).astype(np.uint8)
-        # Пиксели с нулевым смещением остаются точно исходными.
-        zero = (disp_x == 0.0) & (disp_y == 0.0)
-        out[zero] = pixels[zero]
         if (left, top, right, bottom) == (0, 0, width, height):
-            return rgba_to_qimage(out)
-        # Склеиваем: вне воздействия остаются ровно исходные пиксели.
-        result = qimage_to_rgba(image)
-        result[top:bottom, left:right] = out
-        return rgba_to_qimage(result)
+            result = rgba_to_qimage(out)
+        else:
+            result_pixels = qimage_to_rgba(image)
+            result_pixels[top:bottom, left:right] = out
+            result = rgba_to_qimage(result_pixels)
+
+        acc._cached_result = result
+        return result
+
+
+def _warp_recipe_fingerprint(strokes: List[Dict],
+                             protection: List[Dict]) -> str:
+    """Лёгкий отпечаток рецепта пластики для ключа кэша."""
+    parts = []
+    for s in strokes:
+        parts.append(
+            f"S:{s.get('x0')},{s.get('y0')},{s.get('x1')},{s.get('y1')}"
+            f":{s.get('radius')}:{s.get('strength')}"
+        )
+    for p in protection:
+        parts.append(f"P:{p.get('x')},{p.get('y')}:{p.get('radius')}")
+    return "|".join(parts)
