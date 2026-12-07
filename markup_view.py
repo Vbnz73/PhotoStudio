@@ -188,6 +188,13 @@ class MarkupView(QWidget):
         self._edge_outline_requested = None
         self._edge_outline_cache = OrderedDict()
 
+        # ---- грязные прямоугольники для коалесцированной перерисовки -----
+        self._dirty_rects: list[QRect] = []
+        self._repaint_timer = QTimer(self)
+        self._repaint_timer.setSingleShot(True)
+        self._repaint_timer.setInterval(16)  # ~60 FPS
+        self._repaint_timer.timeout.connect(self._do_coalesced_repaint)
+
     @property
     def background_mask(self):
         # Once the private array is exposed, callers may mutate it in place.
@@ -214,6 +221,36 @@ class MarkupView(QWidget):
 
     def has_background_mask(self):
         return self._background_mask is not None
+
+    # ---- коалесцированная перерисовка -----------------------------------
+    def _schedule_repaint(self, rect: QRect | None = None) -> None:
+        """Запланировать перерисовку.
+
+        Если ``rect`` задан — накапливаем грязный прямоугольник и откладываем
+        перерисовку на таймер (коалесценция до ~60 FPS). Если ``rect`` None —
+        полная перерисовка всего виджета (используется при смене фото,
+        зума, поворота и т.п., когда изменилось всё).
+        """
+        if rect is None:
+            self._dirty_rects.clear()
+            self._repaint_timer.stop()
+            self.update()
+            return
+        self._dirty_rects.append(rect)
+        if not self._repaint_timer.isActive():
+            self._repaint_timer.start()
+
+    def _do_coalesced_repaint(self) -> None:
+        """Выполнить накопленную перерисовку по грязным прямоугольникам."""
+        if not self._dirty_rects:
+            return
+        # Склеиваем все грязные rect в один объединённый прямоугольник,
+        # чтобы не делать много отдельных update() вызовов.
+        union = self._dirty_rects[0]
+        for r in self._dirty_rects[1:]:
+            union = union.united(r)
+        self._dirty_rects.clear()
+        self.update(union)
 
     def update_background_mask_region(self, rect, pixels):
         """Update the full-resolution mask/overlay only where pixels changed."""
@@ -1041,14 +1078,18 @@ class MarkupView(QWidget):
         trace = self._next_photo_paint_trace
         self._next_photo_paint_trace = None
         if trace is None:
-            return self._paint_photo_event(event)
+            return self._paint_photo_event(event, event.rect())
         with trace.stage("workspace_paint"):
-            return self._paint_photo_event(event)
+            return self._paint_photo_event(event, event.rect())
 
-    def _paint_photo_event(self, event):
+    def _paint_photo_event(self, event, clip_rect: QRect | None = None):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), self.palette().dark())
+        is_partial = clip_rect is not None and clip_rect != self.rect()
+        if not is_partial:
+            painter.fillRect(self.rect(), self.palette().dark())
+        else:
+            painter.setClipRect(clip_rect)
 
         if self.pixmap.isNull():
             painter.setPen(self.palette().windowText().color())
@@ -1621,11 +1662,16 @@ class MarkupView(QWidget):
     def mouseMoveEvent(self, event):
         pos = event.position()
         # Контур кисти обработки следует за курсором; перерисовываем только
-        # когда он действительно показан, чтобы не тратить кадры зря.
+        # область вокруг курсора, а не весь виджет.
         if self.processing_brush_cursor is not None:
             previous, self._last_cursor_view_pos = self._last_cursor_view_pos, QPointF(pos)
             if previous is None or (previous - pos).manhattanLength() >= 1:
-                self.update()
+                radius, _ = self.processing_brush_cursor
+                scale = self.image_rect.width() / self.pixmap.width() if not self.pixmap.isNull() else 1.0
+                widget_radius = max(1.0, radius * scale)
+                r = QRectF(pos.x() - widget_radius, pos.y() - widget_radius,
+                           widget_radius * 2, widget_radius * 2)
+                self._schedule_repaint(r.toRect())
         # Меняем курсор в зависимости от положения относительно рамки.
         if (
             self.markup_enabled
@@ -1685,7 +1731,13 @@ class MarkupView(QWidget):
         if (self.background_brush_enabled and self.background_brush_dragging
                 and not self.pixmap.isNull()):
             self._send_brush_segment(self._brush_position(pos))
-            self.update()
+            # Перерисовываем только область контура кисти вокруг курсора.
+            diameter, _ = self.background_brush_geometry()
+            scale = self.image_rect.width() / self.pixmap.width()
+            widget_diameter = max(1.0, diameter * scale)
+            r = QRectF(pos.x() - widget_diameter / 2, pos.y() - widget_diameter / 2,
+                       widget_diameter, widget_diameter)
+            self._schedule_repaint(r.toRect())
             return
 
         if self.pixmap.isNull():
