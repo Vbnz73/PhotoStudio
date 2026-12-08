@@ -121,6 +121,40 @@ class BrushWorkflowUiTests(unittest.TestCase):
         np.testing.assert_array_equal(w.background_mask_edit, self.initial)
         self.assert_document_consistent()
 
+    def test_alt_temporarily_inverts_background_brush_mode(self):
+        view = self.window.photo_view
+        received = []
+        view.background_brush_callback = (
+            lambda start, end, mode, size, softness: received.append(mode)
+        )
+        view.background_brush_type = "paint"
+        view._send_brush_segment(
+            QPointF(20, 20), Qt.KeyboardModifier.AltModifier
+        )
+        view._send_brush_segment(
+            QPointF(21, 21), Qt.KeyboardModifier.NoModifier
+        )
+        view.background_brush_type = "erase"
+        view._send_brush_segment(
+            QPointF(22, 22), Qt.KeyboardModifier.AltModifier
+        )
+        self.assertEqual(received, ["erase", "paint", "paint"])
+        # Проверяем также реальный путь событий мыши с удерживаемой Alt.
+        view.background_brush_type = "paint"
+        view.background_brush_last_pos = None
+        view.background_brush_end_callback = None
+        center = view.image_rect.center().toPoint()
+        QTest.mousePress(
+            view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.AltModifier, center
+        )
+        QTest.mouseRelease(
+            view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.AltModifier,
+            center + QPoint(5, 3)
+        )
+        self.assertEqual(received[-2:], ["erase", "erase"])
+        # Alt действует только на текущий мазок и не меняет выбранный режим.
+        self.assertEqual(view.background_brush_type, "paint")
+
     def test_fast_mixed_gestures_undo_redo_are_ordered_and_never_dropped(self):
         w, view = self.window, self.window.photo_view
         first = [(None, (175, 170), "paint", 40, 50),
@@ -269,6 +303,27 @@ class BrushWorkflowUiTests(unittest.TestCase):
         self.app.processEvents()
         QTest.keyClick(w.files_list, Qt.Key.Key_BracketRight)
         self.assertEqual(slider.value(), 30)
+
+    def test_brush_size_shortcuts_work_for_all_processing_brushes(self):
+        w, view = self.window, self.window.photo_view
+        section = w.processing_section
+        cases = (
+            (2, section.retouch_brush_button, section.retouch_radius),
+            (3, section.warp_brush_button, section.warp_radius),
+            (5, section.eraser_brush_button, section.eraser_radius),
+        )
+        for tab_index, button, slider in cases:
+            with self.subTest(tab=tab_index):
+                section.tabs.setCurrentIndex(tab_index)
+                button.setChecked(True)
+                self.app.processEvents()
+                view.setFocus()
+                slider.setValue(30)
+                QTest.keyClick(view, Qt.Key.Key_BracketRight)
+                self.assertEqual(slider.value(), 35)
+                QTest.keyClick(view, Qt.Key.Key_BracketLeft)
+                self.assertEqual(slider.value(), 30)
+                button.setChecked(False)
 
     def test_simulated_native_physical_keys_dispatch_size_and_history(self):
         w, view = self.window, self.window.photo_view

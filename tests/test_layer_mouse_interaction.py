@@ -753,6 +753,24 @@ class UnifiedPanelHandlesAndFullWindowWorkflowTests(unittest.TestCase):
             pending = window.processing_controller.pending_recipe("working-image")
             self.assertGreaterEqual(len(pending["warp"]["strokes"]), 1)
 
+            # Alt разворачивает направление деформации, не меняя основной режим.
+            before_alt = len(pending["warp"]["strokes"])
+            alt_start = _view_pos(window.photo_view, 145.0, 135.0)
+            alt_end = _view_pos(window.photo_view, 155.0, 140.0)
+            QTest.mousePress(
+                window.photo_view, Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.AltModifier, alt_start
+            )
+            QTest.mouseRelease(
+                window.photo_view, Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.AltModifier, alt_end
+            )
+            pending = window.processing_controller.pending_recipe("working-image")
+            self.assertTrue(
+                any(stroke["strength"] < 0
+                    for stroke in pending["warp"]["strokes"][before_alt:])
+            )
+
             # Переключаемся на «Ретушь» -> кисть пластики выключилась, кисть ретуши тоже выключена.
             window.processing_section.tabs.setCurrentIndex(2)
             app.processEvents()

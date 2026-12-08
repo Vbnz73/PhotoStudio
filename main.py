@@ -5021,6 +5021,9 @@ class PhotoStudio(QMainWindow):
         # Выбор типа кисти.
         self.background_paint_button = QPushButton("Кисть окраски")
         self.background_paint_button.setCheckable(True)
+        self.background_paint_button.setToolTip(
+            "Сохранять область маской. Зажмите Alt, чтобы временно стирать."
+        )
         self.background_paint_button.clicked.connect(
             lambda checked: self.set_background_brush_type(
                 "paint", checked
@@ -5030,6 +5033,9 @@ class PhotoStudio(QMainWindow):
 
         self.background_erase_button = QPushButton("Кисть отмены")
         self.background_erase_button.setCheckable(True)
+        self.background_erase_button.setToolTip(
+            "Удалять область из маски. Зажмите Alt, чтобы временно сохранять."
+        )
         self.background_erase_button.clicked.connect(
             lambda checked: self.set_background_brush_type(
                 "erase", checked
@@ -6963,6 +6969,9 @@ class PhotoStudio(QMainWindow):
                         self._brush_undo_stack.append(result)
                         self._brush_redo_stack.clear()
                         self._trim_brush_history()
+                    # При наличии незавершённых настроек обработки полный
+                    # предпросмотр обновляем один раз после всего жеста.
+                    self._flush_background_brush_preview_sync()
                 elif kind == "brush" and job.get("session") is None:
                     self._apply_background_brush_footprint(*result, job["type"])
                 elif kind == "history":
@@ -6982,6 +6991,11 @@ class PhotoStudio(QMainWindow):
             if failed_stroke is not None and self._brush_active is None:
                 # Сессия потеряна вместе со своим рабочим массивом: следующий
                 # мазок создаст новую из текущей (уже откатанной) маски.
+                pass
+            try:
+                self._flush_background_brush_preview_sync()
+            except Exception:
+                # Не скрываем исходную ошибку обработки мазка ошибкой предпросмотра.
                 pass
             self._update_brush_history_controls()
             self.statusBar().showMessage("Не удалось применить мазок")
@@ -7059,6 +7073,23 @@ class PhotoStudio(QMainWindow):
         # All three references intentionally share this private, mutable pixmap.
         # The immutable source and document layers remain separate.
         self.working_pixmap = self.current_pixmap
+        controller = getattr(self, "processing_controller", None)
+        if (
+            controller is not None
+            and controller.document() is self.photo_document
+            and controller.has_pending()
+        ):
+            # Полный preview дорогой. Отложим его до finish-job этого жеста.
+            self._background_brush_preview_sync_pending = True
+        else:
+            self.photo_view.update_photo_pixels(self.current_pixmap)
+            self._brush_preview_timer.start()
+
+    def _flush_background_brush_preview_sync(self):
+        """Обновить предпросмотр после жеста, если у контроллера есть pending."""
+        if not getattr(self, "_background_brush_preview_sync_pending", False):
+            return
+        self._background_brush_preview_sync_pending = False
         controller = getattr(self, "processing_controller", None)
         if (
             controller is not None
@@ -9389,6 +9420,10 @@ class PhotoStudio(QMainWindow):
             radius = section.warp_radius.value()
             strength = section.warp_strength.value()
             protect = section.warp_protect.isChecked()
+            # Для пластики Alt меняет направление деформации на обратное.
+            if (not protect
+                    and event.modifiers() & Qt.KeyboardModifier.AltModifier):
+                strength = -strength
             section.dispatcher.brush_stroke(
                 "warp", last[0], last[1], point[0], point[1],
                 radius, strength, protect=protect)

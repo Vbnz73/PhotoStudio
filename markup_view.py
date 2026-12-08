@@ -1502,12 +1502,16 @@ class MarkupView(QWidget):
         return QPointF((brush_x - self.image_rect.x()) / scale,
                        (brush_y - self.image_rect.y()) / scale)
 
-    def _send_brush_segment(self, current_pos):
+    def _send_brush_segment(self, current_pos, modifiers=Qt.KeyboardModifier.NoModifier):
         if self.background_brush_callback is not None:
             diameter, _ = self.background_brush_geometry()
+            brush_type = self.background_brush_type
+            # Alt временно включает противоположное действие: сохранить ↔ удалить.
+            if modifiers & Qt.KeyboardModifier.AltModifier:
+                brush_type = "erase" if brush_type == "paint" else "paint"
             self.background_brush_callback(
                 self.background_brush_last_pos, current_pos,
-                self.background_brush_type, diameter, self.background_brush_softness,
+                brush_type, diameter, self.background_brush_softness,
             )
         self.background_brush_last_pos = current_pos
 
@@ -1537,7 +1541,9 @@ class MarkupView(QWidget):
             self.setFocus(Qt.FocusReason.MouseFocusReason)
             self.background_brush_dragging = True
             self.background_brush_last_pos = None
-            self._send_brush_segment(self._brush_position(event.position()))
+            self._send_brush_segment(
+                self._brush_position(event.position()), event.modifiers()
+            )
             self.update()
             event.accept()
             return
@@ -1732,7 +1738,7 @@ class MarkupView(QWidget):
         # Непрерывное рисование маски при движении мыши.
         if (self.background_brush_enabled and self.background_brush_dragging
                 and not self.pixmap.isNull()):
-            self._send_brush_segment(self._brush_position(pos))
+            self._send_brush_segment(self._brush_position(pos), event.modifiers())
             # Перерисовываем только область контура кисти вокруг курсора.
             diameter, _ = self.background_brush_geometry()
             scale = self.image_rect.width() / self.pixmap.width()
@@ -2025,7 +2031,7 @@ class MarkupView(QWidget):
                 if not self.pixmap.isNull():
                     current = self._brush_position(event.position())
                     if current != self.background_brush_last_pos:
-                        self._send_brush_segment(current)
+                        self._send_brush_segment(current, event.modifiers())
                 self.background_brush_dragging = False
                 self.background_brush_last_pos = None
                 if self.background_brush_end_callback is not None:

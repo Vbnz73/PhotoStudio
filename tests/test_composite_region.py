@@ -27,6 +27,30 @@ def gray_image(values):
 
 @unittest.skipIf(DEPENDENCY_ERROR is not None, DEPENDENCY_ERROR)
 class CompositeRegionTests(unittest.TestCase):
+    def test_region_crop_before_format_conversion_matches_full_rgb32_source(self):
+        width, height = 47, 59
+        source = QImage(width, height, QImage.Format.Format_RGB32)
+        source.fill(0xFF3769A2)
+        mask_values = np.random.default_rng(1701).integers(
+            0, 256, (height, width), dtype=np.uint8
+        )
+        mask = gray_image(mask_values)
+        layer = PhotoLayer(source, layer_id="working-image", mask=mask)
+        original = rgba_image(np.zeros((height, width, 4), dtype=np.uint8))
+        document = PhotoDocument(original, QSize(width, height), [layer])
+        renderer = CompositeRenderer()
+        reference = renderer.render(document)
+        for rect in (
+            QRect(0, 0, width, height),
+            QRect(0, 0, 1, 1),
+            QRect(width - 1, height - 1, 1, 1),
+            QRect(11, 13, 17, 19),
+        ):
+            with self.subTest(rect=rect):
+                self.assertEqual(
+                    renderer.render_region(document, rect), reference.copy(rect)
+                )
+
     def test_regions_match_full_composite_with_alpha_masks_and_opacity(self):
         rng = np.random.default_rng(685742)
         renderer = CompositeRenderer()

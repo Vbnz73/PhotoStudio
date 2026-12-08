@@ -305,8 +305,16 @@ class ProcessingSection(QWidget):
         self.retouch_brush_button.setCheckable(True)
         self.retouch_brush_button.toggled.connect(self._on_retouch_brush_toggled)
         layout.addWidget(self.retouch_brush_button)
-        self.retouch_radius = self._make_spin(layout, "Размер кисти", 3, 120, 20)
-        self.retouch_strength = self._make_spin(layout, "Сила", 0, 100, 50)
+        # Единый вид управления всеми кистями: подпись со значением и бегунок.
+        self.retouch_radius = self._make_brush_slider(
+            layout, "Размер кисти", 3, 120, 20
+        )
+        self.retouch_strength = self._make_brush_slider(
+            layout, "Сила", 0, 100, 50
+        )
+        self.retouch_strength.setToolTip(
+            "Сила сглаживания. У ретуши нет отдельного обратного режима."
+        )
         layout.addStretch(1)
         page = self._scroll(inner)
         self.tabs.addTab(page, "Ретушь")
@@ -326,8 +334,16 @@ class ProcessingSection(QWidget):
         self.warp_brush_button.setCheckable(True)
         self.warp_brush_button.toggled.connect(self._on_warp_brush_toggled)
         layout.addWidget(self.warp_brush_button)
-        self.warp_radius = self._make_spin(layout, "Размер кисти", 5, 200, 50)
-        self.warp_strength = self._make_spin(layout, "Сила", 1, 60, 20)
+        # Размер и сила пластики оформлены так же, как параметры кисти фона.
+        self.warp_radius = self._make_brush_slider(
+            layout, "Размер кисти", 5, 200, 50
+        )
+        self.warp_strength = self._make_brush_slider(
+            layout, "Сила", 1, 60, 20
+        )
+        self.warp_strength.setToolTip(
+            "Сила деформации. Во время мазка Alt меняет направление на обратное."
+        )
         self.warp_protect = QCheckBox("Защищать область (режим защиты)")
         layout.addWidget(self.warp_protect)
         layout.addStretch(1)
@@ -366,10 +382,16 @@ class ProcessingSection(QWidget):
         self.eraser_erase_button = QPushButton("Стирать", inner)
         self.eraser_erase_button.setCheckable(True)
         self.eraser_erase_button.setChecked(True)
+        self.eraser_erase_button.setToolTip(
+            "Стирает часть слоя. Зажмите Alt, чтобы временно восстанавливать."
+        )
         self.eraser_erase_button.clicked.connect(
             lambda: self._set_eraser_mode("erase"))
         self.eraser_restore_button = QPushButton("Восстановить", inner)
         self.eraser_restore_button.setCheckable(True)
+        self.eraser_restore_button.setToolTip(
+            "Восстанавливает стёртое. Зажмите Alt, чтобы временно стирать."
+        )
         self.eraser_restore_button.clicked.connect(
             lambda: self._set_eraser_mode("restore"))
         mode_row.addWidget(self.eraser_erase_button)
@@ -377,11 +399,15 @@ class ProcessingSection(QWidget):
         mode_row.addStretch(1)
         layout.addLayout(mode_row)
 
-        self.eraser_radius = self._make_spin(layout, "Размер кисти", 3, 300, 40)
-        self.eraser_radius.setToolTip(
-            "Радиус кисти в пикселях изображения (ширина штриха равна двум радиусам)"
+        self.eraser_radius = self._make_brush_slider(
+            layout, "Размер кисти", 3, 300, 40
         )
-        self.eraser_softness = self._make_spin(layout, "Мягкость, %", 0, 100, 50)
+        self.eraser_radius.setToolTip(
+            "Радиус кисти в пикселях фотографии. [ / ] или Х / Ъ — изменить размер."
+        )
+        self.eraser_softness = self._make_brush_slider(
+            layout, "Мягкость", 0, 100, 50, suffix="%"
+        )
 
         self.eraser_alpha_label = QLabel("Альфа в точке: —", inner)
         layout.addWidget(self.eraser_alpha_label)
@@ -466,6 +492,29 @@ class ProcessingSection(QWidget):
         row.addWidget(spin)
         layout.addLayout(row)
         return spin
+
+    def _make_brush_slider(
+        self, layout, label, minimum, maximum, default, *, suffix=""
+    ):
+        """Единый бегунок кисти с видимым текущим значением."""
+        value_label = QLabel(f"{label}: {default}{suffix}")
+        layout.addWidget(value_label)
+
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(minimum, maximum)
+        slider.setValue(default)
+        slider.setTracking(True)
+        shortcut_hint = (
+            " Клавиши [ / ] или Х / Ъ меняют размер активной кисти."
+            if label == "Размер кисти" else ""
+        )
+        slider.setToolTip(f"{label}.{shortcut_hint}")
+        slider.valueChanged.connect(
+            lambda value, target=value_label, title=label, unit=suffix:
+                target.setText(f"{title}: {value}{unit}")
+        )
+        layout.addWidget(slider)
+        return slider
 
     def _make_compact_double(self, grid, label, minimum, maximum, default, row, col, step=1.0):
         grid.addWidget(QLabel(label), row, col)

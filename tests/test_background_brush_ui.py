@@ -87,6 +87,30 @@ class BackgroundBrushUiTests(unittest.TestCase):
                 self.assertIn(expected, spy.states)
         view.removeEventFilter(spy)
 
+    def test_pending_processing_preview_syncs_once_after_brush_gesture(self):
+        window = self.window
+        controller = window.processing_controller
+        controller.add_warp_stroke(120, 120, 132, 124, 35, 8)
+        original_sync = controller.sync_from_document
+
+        with patch.object(
+            controller, "sync_from_document", wraps=original_sync
+        ) as sync_spy:
+            window.queue_background_brush(
+                None, QPointF(185, 200), "paint", 30, 50
+            )
+            window.queue_background_brush(
+                QPointF(185, 200), QPointF(195, 210), "paint", 30, 50
+            )
+            window.finish_background_brush()
+            self.wait_until(lambda: not window._brush_work_pending())
+
+        self.assertEqual(sync_spy.call_count, 1)
+        expected = controller.current_render().convertToFormat(
+            window.photo_view.pixmap.toImage().format()
+        )
+        self.assertEqual(window.photo_view.pixmap.toImage(), expected)
+
     def test_overlay_cache_matches_original_and_invalidates_for_all_mutations(self):
         view = MarkupView()
         mask = np.arange(13 * 17, dtype=np.uint8).reshape((13, 17))

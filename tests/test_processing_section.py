@@ -16,10 +16,10 @@ try:
     import numpy as np
     from PySide6.QtCore import QSize, Qt
     from PySide6.QtGui import QColor, QImage
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QSlider
 except ImportError as error:
     DEPENDENCY_ERROR = f"{type(error).__name__}: {error}"
-    np = QSize = Qt = QColor = QImage = QApplication = None
+    np = QSize = Qt = QColor = QImage = QApplication = QSlider = None
 else:
     DEPENDENCY_ERROR = None
     from photo_document import PhotoDocument, PhotoLayer
@@ -94,6 +94,20 @@ class ProcessingSectionTests(unittest.TestCase):
         slider.setValue(45)
         self.assertEqual(self.controller.pending_recipe()["develop"]["exposure"], 45)
         self.assertTrue(self.controller.has_pending())
+
+    def test_all_brushes_use_horizontal_sliders_for_size_and_softness(self):
+        controls = (
+            self.section.retouch_radius,
+            self.section.retouch_strength,
+            self.section.warp_radius,
+            self.section.warp_strength,
+            self.section.eraser_radius,
+            self.section.eraser_softness,
+        )
+        for control in controls:
+            with self.subTest(control=control):
+                self.assertIsInstance(control, QSlider)
+                self.assertEqual(control.orientation(), Qt.Orientation.Horizontal)
 
     def test_develop_reset_button(self):
         slider, _ = self.section._develop_controls["contrast"]

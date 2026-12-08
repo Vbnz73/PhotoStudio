@@ -582,12 +582,15 @@ class CompositeRenderer:
 
     def _masked_image_region(self, layer: PhotoLayer, rect: QRect) -> QImage:
         """Применить маску только к прямоугольнику ``rect`` слоя."""
-        image = layer._image
-        mask = layer._mask
-        rgba = image.convertToFormat(QImage.Format.Format_RGBA8888)
-        gray = mask.convertToFormat(QImage.Format.Format_Grayscale8)
-        rgba_rect = rgba.copy(rect)
-        gray_rect = gray.copy(rect)
+        # Сначала вырезаем небольшой участок, и только потом приводим его
+        # к нужному формату. Конвертация целого 20-Мп кадра для каждого
+        # маленького тайла отменяла смысл локальной перерисовки кисти.
+        rgba_rect = layer._image.copy(rect).convertToFormat(
+            QImage.Format.Format_RGBA8888
+        )
+        gray_rect = layer._mask.copy(rect).convertToFormat(
+            QImage.Format.Format_Grayscale8
+        )
         width, height = rgba_rect.width(), rgba_rect.height()
         rows = np.frombuffer(
             rgba_rect.constBits(), dtype=np.uint8, count=rgba_rect.sizeInBytes()
