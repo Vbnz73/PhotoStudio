@@ -3273,6 +3273,11 @@ class PhotoStudio(QMainWindow):
         if watched is self and event.type() == QEvent.Type.WindowDeactivate:
             if view._space_down:
                 view.set_space_pan(False)
+            # Потеря фокуса окна: незаконченный мазок пластики фиксируется
+            # отдельной записью — он не теряется и не сливается со следующим.
+            controller = getattr(self, "processing_controller", None)
+            if controller is not None:
+                controller.finish_warp_gesture_if_open()
             return False
         if (not isinstance(watched, QWidget) or watched.window() is not self
                 or QApplication.activeModalWidget() is not None
@@ -9074,8 +9079,12 @@ class PhotoStudio(QMainWindow):
         # настройки предпросмотра становятся пунктом единой истории, а не
         # тихо исчезают (для проявки сессия жила только до переключения).
         controller = getattr(self, "processing_controller", None)
-        if controller is not None and controller.has_pending():
-            controller.accept_pending_as_history()
+        if controller is not None:
+            # Смена вкладки во время рисования фиксирует мазок отдельной
+            # записью; без жеста поведение прежнее (только pending).
+            controller.finish_warp_gesture_if_open()
+            if controller.has_pending():
+                controller.accept_pending_as_history()
         sections = self.processing_section.registry.sections()
         if 0 <= index < len(sections):
             section_id = sections[index][0]
@@ -9270,7 +9279,9 @@ class PhotoStudio(QMainWindow):
                 if getattr(self, "_warp_gesture_active", False):
                     self._warp_gesture_active = False
                     if controller is not None:
-                        controller.end_interactive_preview()
+                        # Запись мазка в истории выполняется здесь же:
+                        # запись и закрытие жеста без промежуточного рендера.
+                        controller.end_warp_gesture()
                 if getattr(self, "_eraser_gesture_active", False):
                     self._eraser_gesture_active = False
                     self._eraser_stamped_point = None
@@ -9288,8 +9299,10 @@ class PhotoStudio(QMainWindow):
                 self._warp_gesture_active = False
                 self._eraser_stamped_point = None
                 if controller is not None and was_warp_gesture:
-                    # После отпускания мыши выполняется один точный полноразмерный рендер.
-                    controller.end_interactive_preview()
+                    # После отпускания мыши: запись мазка в истории и один
+                    # точный полноразмерный рендер (end_warp_gesture снимает
+                    # прокси-кадры и фиксирует мазок отдельной записью).
+                    controller.end_warp_gesture()
                 if controller is not None and (
                     was_eraser_gesture or controller.active_section() == "eraser"
                 ):
@@ -9432,6 +9445,15 @@ class PhotoStudio(QMainWindow):
         if phase == "start":
             self._processing_last_point = point
             if controller.active_section() == "warp":
+                if getattr(self, "_warp_gesture_active", False):
+                    # Самовосстановление: предыдущий жест не получил
+                    # release (потеря фокуса окна и т.п.) — фиксируем его
+                    # отдельной записью до начала нового мазка.
+                    self._warp_gesture_active = False
+                    controller.end_warp_gesture()
+                # Каждый мазок пластики = один открытый жест = одна запись
+                # истории (сегменты штампуются до отпускания кнопки).
+                controller.begin_warp_gesture()
                 self._warp_gesture_active = True
                 controller.begin_interactive_preview(kind="warp")
             if controller.active_section() == "eraser":
@@ -9488,6 +9510,12 @@ class PhotoStudio(QMainWindow):
             self._processing_last_point = point
             return True
         if controller.active_section() == "warp":
+            if not controller.is_warp_gesture_open():
+                # Жест уже завершён посреди нажатия (Ctrl+Z, потеря фокуса
+                # окна и т.п.): остаток нажатия не штампуется: без новой
+                # записи истории и без изменения изображения — до нового
+                # нажатия, которое начинает новый жест.
+                return True
             radius = section.warp_radius.value()
             strength = section.warp_strength.value()
             protect = section.warp_protect.isChecked()
@@ -9495,9 +9523,13 @@ class PhotoStudio(QMainWindow):
             if (not protect
                     and event.modifiers() & Qt.KeyboardModifier.AltModifier):
                 strength = -strength
-            section.dispatcher.brush_stroke(
-                "warp", last[0], last[1], point[0], point[1],
-                radius, strength, protect=protect)
+            # На release в той же точке нулевой сегмент не штампуется
+            # (зеркало резинки): идентичность пикселей сохраняется, а после
+            # Ctrl+Z во время рисования не создаётся мусорная запись.
+            if phase != "end" or last != point:
+                section.dispatcher.brush_stroke(
+                    "warp", last[0], last[1], point[0], point[1],
+                    radius, strength, protect=protect)
         else:
             radius = section.retouch_radius.value()
             strength = section.retouch_strength.value()

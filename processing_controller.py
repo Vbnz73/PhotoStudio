@@ -34,6 +34,7 @@ from document_history import (
     DocumentSnapshotStep,
     RecipePatchStep,
     RecipeReplaceStep,
+    WarpDeltaStep,
 )
 from layer_interaction import geometry_transform, hit_test_layer
 from layer_recipe import (
@@ -161,6 +162,9 @@ class ProcessingController(QObject):
         self._history = DocumentHistory(self)
         self._history.add_listener(self._on_history_changed)
         self._gesture_depth = 0
+        # Жест одного мазка пластики: открыт, пока main штампует сегменты
+        # от нажатия до отпускания кнопки мыши (см. begin_warp_gesture).
+        self._warp_open = False
         self._suppress_history_preview = 0
         # Интерактивный уменьшенный предпросмотр для ползунков проявки:
         # один слот (коалесценция без очереди) + номер поколения (отсев устаревших).
@@ -493,6 +497,8 @@ class ProcessingController(QObject):
     def set_document(self, document: Optional[PhotoDocument]) -> None:
         self.cancel_interactive_preview(clear_cache=True)
         self._interactive_active = False
+        self._gesture_depth = 0
+        self._warp_open = False
         self._document = document
         self._pending = {}
         self._eraser_ceilings.clear()
@@ -525,6 +531,8 @@ class ProcessingController(QObject):
         """Восстановить ранее сохранённую сессию обработки без потери истории."""
         self.cancel_interactive_preview(clear_cache=True)
         self._interactive_active = False
+        self._gesture_depth = 0
+        self._warp_open = False
         self._document = session.get("document")
         self._pending = {}
         self._preview = None
@@ -585,7 +593,13 @@ class ProcessingController(QObject):
         """Отменить последний пункт истории документа."""
         self.cancel_interactive_preview(clear_cache=False)
         self._interactive_active = False
-        self.accept_pending_as_history()
+        had_warp_gesture = self._warp_open
+        # Ctrl+Z во время рисования: открытый мазок фиксируется, а отмена
+        # снимает ровно его последнюю запись; предыдущие записи не трогаются.
+        # Без открытого жеста поведение не меняется.
+        self.finish_warp_gesture_if_open()
+        if not had_warp_gesture:
+            self.accept_pending_as_history()
         self.begin_local_history_update()
         try:
             changed = self._history.undo()
@@ -599,6 +613,10 @@ class ProcessingController(QObject):
         """Повторить отменённый пункт истории документа."""
         self.cancel_interactive_preview(clear_cache=False)
         self._interactive_active = False
+        # Незаконченный мазок фиксируется до повтора; его запись сбрасывает
+        # хвост повтора (хвост уже потерян при фиксации в undo), поэтому
+        # повтор после фиксации мазка возврата не даёт.
+        self.finish_warp_gesture_if_open()
         self.begin_local_history_update()
         try:
             changed = self._history.redo()
@@ -612,6 +630,7 @@ class ProcessingController(QObject):
         """Перейти к любому состоянию истории (0 — исходное)."""
         self.cancel_interactive_preview(clear_cache=False)
         self._interactive_active = False
+        # Незаконченный мазок фиксируется отдельной записью до перехода.
         self.accept_pending_as_history()
         self.begin_local_history_update()
         try:
@@ -638,6 +657,9 @@ class ProcessingController(QObject):
         Вложенные вызовы (например, перетаскивание, вызывающее set_geometry)
         не закрывают жест раньше времени.
         """
+        # Начало любого другого жеста фиксирует незаконченный мазок пластики
+        # отдельной записью — он не теряется и не сливается с соседним.
+        self.finish_warp_gesture_if_open()
         if self._gesture_depth == 0:
             if self._active_layer in self._pending:
                 self.accept_pending_as_history(self._active_layer)
@@ -651,6 +673,47 @@ class ProcessingController(QObject):
         if self._gesture_depth == 0:
             return self._history.commit()
         return None
+
+    def begin_warp_gesture(self, label: str = "Пластика") -> None:
+        """Открыть жест одного мазка пластики (одна запись истории).
+
+        Сегменты мазка штампуются через add_warp_stroke в открытом предпросмотре,
+        отпускание кнопки закрывается через end_warp_gesture. Незаконченный
+        жест перед началом нового фиксируется автоматически.
+        """
+        self.finish_warp_gesture_if_open()
+        self.begin_gesture(label)
+        self._warp_open = True
+
+    def end_warp_gesture(self):
+        """Завершить жест пластики: снять прокси-кадры и записать мазок."""
+        was_open = self._warp_open
+        self._warp_open = False
+        if was_open:
+            # Интерактивный предпросмотр завершается до записи истории,
+            # чтобы запись не зависела от сброшенного флага.
+            self._interactive_active = False
+            self._interactive_kind = "develop"
+            self.cancel_interactive_preview(clear_cache=False)
+            if self._gesture_depth > 0:
+                if self._pending:
+                    self.accept_pending_as_history(self._active_layer)
+                return self.end_gesture()
+            return None
+        # Жест уже закрыт (например, отменён Ctrl+Z во время рисования),
+        # но сегменты могли накопиться — фиксируем их отдельной записью,
+        # чтобы мазок не слился со следующим.
+        if self._active_layer in self._pending:
+            return self.accept_pending_as_history(self._active_layer)
+        return None
+
+    def finish_warp_gesture_if_open(self) -> None:
+        """Фиксировать незаконченный жест пластики, если он открыт (no-op иначе)."""
+        if self._warp_open:
+            self.end_warp_gesture()
+
+    def is_warp_gesture_open(self) -> bool:
+        return bool(self._warp_open)
 
     def record_recipe_change(self, layer_id: str, before: Dict, after: Dict,
                              label: str = "Обработка") -> None:
@@ -1160,6 +1223,8 @@ class ProcessingController(QObject):
         """
         self.cancel_interactive_preview(clear_cache=True)
         self._interactive_active = False
+        self._gesture_depth = 0
+        self._warp_open = False
         self._document = document
         self._pending = {}
         self._preview_doc_key = None
@@ -1198,6 +1263,9 @@ class ProcessingController(QObject):
     def set_active_section(self, section: str) -> None:
         if section not in SECTIONS:
             raise ValueError(f"Неизвестный раздел: {section}")
+        # Переключение вкладки во время рисования фиксирует мазок
+        # отдельной записью — он не теряется и не сливается с соседним.
+        self.finish_warp_gesture_if_open()
         if self._active_section != section:
             self._active_tool = None
         self._active_section = section
@@ -1207,6 +1275,9 @@ class ProcessingController(QObject):
         return self._active_tool
 
     def set_active_tool(self, tool: Optional[str]) -> None:
+        # Смена инструмента во время рисования фиксирует незаконченный
+        # мазок пластики (см. set_active_section).
+        self.finish_warp_gesture_if_open()
         self._active_tool = tool
         self.state_changed.emit()
 
@@ -1506,6 +1577,9 @@ class ProcessingController(QObject):
     # ---- принятие сессии в историю --------------------------------------
     def accept_pending_as_history(self, layer_id: Optional[str] = None) -> bool:
         """Зафиксировать предпросмотр одного слоя или всех слоёв в истории."""
+        # Открытый жест пластики закрывается первым: его мазок фиксируется
+        # отдельной записью до общей фиксации остальных pending-слоёв.
+        self.finish_warp_gesture_if_open()
         if not self._pending:
             return False
         if layer_id is None:
@@ -1520,7 +1594,9 @@ class ProcessingController(QObject):
             to_commit = deepcopy(recipe)
             to_commit["geometry"] = self._committed_geometry(pending_layer_id)
             before = self._document.get_layer(pending_layer_id).metadata.get(RECIPE_KEY)
-            entries.append(RecipeReplaceStep(pending_layer_id, before, to_commit))
+            entries.append(
+                self._warp_delta_step(pending_layer_id, before, to_commit)
+            )
             self._document.update_layer_metadata(
                 pending_layer_id, {RECIPE_KEY: to_commit}
             )
@@ -1540,6 +1616,45 @@ class ProcessingController(QObject):
         self._preview_doc_key = None
         self._rebuild_preview()
         return True
+
+    @staticmethod
+    def _warp_delta_step(layer_id: str, before, after):
+        """Выбор шага фиксации pending-рецепта слоя.
+
+        Чисто-пластиковая дельта (только дозапись штрихов и защит) хранится
+        компактной записью ``WarpDeltaStep`` — она не растёт с накопленным
+        полем. Любая нетипичная дельта (изменение проявки/геометрии/ретуши,
+        усечение, замена не-пластиковых полей) сохраняет прежний
+        ``RecipeReplaceStep`` с полным состоянием «до»/«после».
+        """
+        base = before if before is not None else default_recipe()
+        for key in set(base) | set(after):
+            if key == "warp":
+                continue
+            if base.get(key) != after.get(key):
+                return RecipeReplaceStep(layer_id, before, after)
+        before_warp = base.get("warp") or {}
+        after_warp = after.get("warp") or {}
+        b_strokes = list(before_warp.get("strokes") or [])
+        a_strokes = list(after_warp.get("strokes") or [])
+        b_prot = list(before_warp.get("protection") or [])
+        a_prot = list(after_warp.get("protection") or [])
+        if len(a_strokes) < len(b_strokes) or len(a_prot) < len(b_prot):
+            return RecipeReplaceStep(layer_id, before, after)
+        if a_strokes[:len(b_strokes)] != b_strokes or a_prot[:len(b_prot)] != b_prot:
+            return RecipeReplaceStep(layer_id, before, after)
+        appended_strokes = a_strokes[len(b_strokes):]
+        appended_prot = a_prot[len(b_prot):]
+        if not appended_strokes and not appended_prot:
+            # Поле пластики не изменилось — дельта бессмысленна,
+            # прежний путь фиксации сохраняет поведение до Этапа 1.
+            return RecipeReplaceStep(layer_id, before, after)
+        return WarpDeltaStep(
+            layer_id, len(b_strokes), len(b_prot),
+            appended_strokes, appended_prot,
+            before_recipe_exists=before is not None,
+            before_had_warp=before is not None and "warp" in before,
+        )
 
     def add_warp_stroke(self, x0, y0, x1, y1, radius, strength) -> None:
         if not self._can_apply_image_processing(self._active_layer):
@@ -1687,7 +1802,11 @@ class ProcessingController(QObject):
         """
         if self._document is None:
             return
-        if self._gesture_depth:
+        if self._warp_open:
+            # «Принять» с открытым мазком: запись и закрытие жеста
+            # без изменения общей семантики кнопки.
+            self.end_warp_gesture()
+        elif self._gesture_depth:
             self.end_gesture()
         self.cancel_interactive_preview(clear_cache=False)
         self._interactive_active = False
@@ -1702,6 +1821,12 @@ class ProcessingController(QObject):
         self.cancel_interactive_preview(clear_cache=False)
         self._interactive_active = False
         self._pending = {}
+        if self._warp_open:
+            # Открытый мазок пластики отменяется целиком, как и весь
+            # предпросмотр: жест закрывается без записи.
+            self._warp_open = False
+            if self._gesture_depth > 0:
+                self.end_gesture()
         self._rebuild_preview()
         self._emit_preview()
         self.state_changed.emit()

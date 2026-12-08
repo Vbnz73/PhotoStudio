@@ -742,7 +742,8 @@ class UnifiedPanelHandlesAndFullWindowWorkflowTests(unittest.TestCase):
             )
             self.assertAlmostEqual(geom_before_brush["dx"], 10.0, delta=0.8)
 
-            # Включаем кисть пластики -> перетаскивание создаёт штрих пластики, не меняя dx/dy!
+            # Включаем кисть пластики -> перетаскивание создаёт штрих пластики,
+            # не меняя dx/dy, и фиксирует мазок отдельной записью истории (Этап 1).
             window.processing_section.warp_brush_button.click()
             self.assertTrue(window.processing_section.warp_brush_button.isChecked())
             _drag_on_view(window.photo_view, (120.0, 120.0), (135.0, 128.0))
@@ -750,11 +751,22 @@ class UnifiedPanelHandlesAndFullWindowWorkflowTests(unittest.TestCase):
                 window.processing_controller.layer_geometry("working-image"),
                 geom_before_brush,
             )
-            pending = window.processing_controller.pending_recipe("working-image")
-            self.assertGreaterEqual(len(pending["warp"]["strokes"]), 1)
+            controller = window.processing_controller
+            from layer_recipe import RECIPE_KEY
+
+            def warp_strokes():
+                recipe = controller.document().get_layer(
+                    "working-image").metadata.get(RECIPE_KEY)
+                return [] if recipe is None else recipe["warp"]["strokes"]
+
+            strokes = warp_strokes()
+            self.assertGreaterEqual(len(strokes), 1)
+            # После отпускания кнопки мазок закоммичен, pending пуст.
+            self.assertFalse(controller.has_pending("working-image"))
+            self.assertEqual(controller.history().labels()[-1], "Пластика")
 
             # Alt разворачивает направление деформации, не меняя основной режим.
-            before_alt = len(pending["warp"]["strokes"])
+            before_alt = len(warp_strokes())
             alt_start = _view_pos(window.photo_view, 145.0, 135.0)
             alt_end = _view_pos(window.photo_view, 155.0, 140.0)
             QTest.mousePress(
@@ -765,11 +777,13 @@ class UnifiedPanelHandlesAndFullWindowWorkflowTests(unittest.TestCase):
                 window.photo_view, Qt.MouseButton.LeftButton,
                 Qt.KeyboardModifier.AltModifier, alt_end
             )
-            pending = window.processing_controller.pending_recipe("working-image")
+            strokes = warp_strokes()
             self.assertTrue(
                 any(stroke["strength"] < 0
-                    for stroke in pending["warp"]["strokes"][before_alt:])
+                    for stroke in strokes[before_alt:])
             )
+            self.assertFalse(controller.has_pending("working-image"))
+            self.assertEqual(controller.history().labels()[-1], "Пластика")
 
             # Переключаемся на «Ретушь» -> кисть пластики выключилась, кисть ретуши тоже выключена.
             window.processing_section.tabs.setCurrentIndex(2)

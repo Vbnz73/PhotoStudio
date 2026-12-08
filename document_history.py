@@ -172,6 +172,61 @@ class RecipeReplaceStep:
         return weight(self.before) + weight(self.after)
 
 
+class WarpDeltaStep:
+    """Дельта поля пластики одного мазка: дозапись/усечение списков штрихов и защит.
+
+    Хранит только длины списков «до» и добавленные элементы. Отмена усекает
+    списки до прежних длин, повтор — дозаписывает сохранённые элементы после
+    выравнивания по тем же длинам. Полное состояние рецепта (как в
+    ``RecipeReplaceStep``) не хранится, поэтому память не растёт с размером
+    накопленного поля. Для нетипичных дельт (чистая пластика не выполняется)
+    вызывающий код продолжает использовать ``RecipeReplaceStep``.
+    """
+
+    def __init__(self, layer_id: str, n_strokes: int, n_protection: int,
+                 strokes, protection, *, before_recipe_exists: bool = True,
+                 before_had_warp: bool = True):
+        self.layer_id = layer_id
+        self.n_strokes = int(n_strokes)
+        self.n_protection = int(n_protection)
+        self.strokes = deepcopy(list(strokes))
+        self.protection = deepcopy(list(protection))
+        self.before_recipe_exists = bool(before_recipe_exists)
+        self.before_had_warp = bool(before_had_warp)
+
+    @staticmethod
+    def _warp_of(recipe: Dict) -> Dict:
+        return recipe.setdefault("warp", {"strokes": [], "protection": []})
+
+    def redo(self, host) -> None:
+        recipe = host.read_recipe(self.layer_id)
+        warp = self._warp_of(recipe)
+        warp["strokes"] = (
+            list(warp.get("strokes") or [])[: self.n_strokes] + deepcopy(self.strokes)
+        )
+        warp["protection"] = (
+            list(warp.get("protection") or [])[: self.n_protection]
+            + deepcopy(self.protection)
+        )
+        host.write_recipe(self.layer_id, recipe)
+
+    def undo(self, host) -> None:
+        recipe = host.read_recipe(self.layer_id)
+        if not self.before_recipe_exists:
+            # Мазок создал первый рецепт слоя — возвращаем исходное отсутствие.
+            host.write_recipe(self.layer_id, None)
+            return
+        warp = self._warp_of(recipe)
+        warp["strokes"] = list(warp.get("strokes") or [])[: self.n_strokes]
+        warp["protection"] = list(warp.get("protection") or [])[: self.n_protection]
+        if not self.before_had_warp:
+            recipe.pop("warp", None)
+        host.write_recipe(self.layer_id, recipe)
+
+    def bytes_used(self) -> int:
+        return 128 + 400 * (len(self.strokes) + len(self.protection))
+
+
 class DocumentSnapshotStep:
     """Контрольное состояние стека слоёв для структурных операций.
 
@@ -522,6 +577,7 @@ class DocumentHistory:
 
 __all__ = [
     "DocumentHistory", "HistoryEntry", "RecipePatchStep", "RecipeReplaceStep",
+    "WarpDeltaStep",
     "MaskRegionStep",
     "ImageRegionStep", "DocumentSnapshotStep", "CallableStep",
     "DEFAULT_MEMORY_LIMIT", "DEFAULT_ENTRY_LIMIT", "LABELS",
