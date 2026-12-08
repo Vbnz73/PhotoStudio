@@ -19,7 +19,7 @@ import test_photo_export_ui as fixtures
 
 if fixtures.DEPENDENCY_ERROR is None:
     from PySide6.QtCore import Qt
-    from PySide6.QtGui import QKeySequence
+    from PySide6.QtGui import QKeySequence, QColor, QPalette
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QLineEdit, QSpinBox
     from history_panel import ORIGIN_LABEL
@@ -151,6 +151,41 @@ class HistoryPanelUiTests(unittest.TestCase):
         self.assertEqual(self.window.shortcut_undo.key(), QKeySequence("Ctrl+Z"))
         self.assertEqual(self.window.shortcut_redo.key(),
                          QKeySequence("Ctrl+Shift+Z"))
+
+    def test_current_history_item_is_selected_and_scrolled_into_view(self):
+        listing = self.panel.list_widget
+        listing.setFixedHeight(100)
+        for value in range(1, 26):
+            self.add_entry(value)
+        self.app.processEvents()
+
+        current = self.controller.history().index()
+        self.assertEqual(listing.currentRow(), current)
+        rect = listing.visualItemRect(listing.item(current))
+        self.assertTrue(rect.isValid())
+        self.assertTrue(listing.viewport().rect().contains(rect))
+
+    def test_history_text_uses_the_active_theme_palette(self):
+        listing = self.panel.list_widget
+        palette = listing.palette()
+        palette.setColor(QPalette.ColorGroup.Active, QPalette.ColorRole.Text,
+                         QColor("#f0f0f0"))
+        palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text,
+                         QColor("#888888"))
+        listing.setPalette(palette)
+
+        self.add_entry(10)
+        self.add_entry(20)
+        self.controller.undo()
+        self.app.processEvents()
+
+        applied = listing.item(1)
+        undone = listing.item(2)
+        self.assertEqual(listing.palette().color(
+            QPalette.ColorGroup.Active, QPalette.ColorRole.Text).name(), "#f0f0f0")
+        # Applied entries have no hard-coded foreground override.
+        self.assertEqual(applied.foreground().style(), Qt.BrushStyle.NoBrush)
+        self.assertEqual(undone.foreground().color().name(), "#888888")
 
 
 if __name__ == "__main__":

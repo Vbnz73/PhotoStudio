@@ -431,6 +431,15 @@ class BrushWorkflowUiTests(unittest.TestCase):
         self.assertEqual(len(w._brush_undo_stack), 1)
         np.testing.assert_array_equal(w.background_mask_edit, self.reference(self.initial, gesture))
         self.assert_document_consistent()
+        # Граница теперь тоже часть общей истории, поэтому сначала отменяется
+        # настройка границы, затем сам мазок фона.
+        w.undo_background_brush()
+        self.wait_until(lambda: not w._brush_work_pending())
+        self.assertEqual(w.background_border_slider.value(), 0)
+        np.testing.assert_array_equal(
+            w.background_mask_edit, self.reference(self.initial, gesture)
+        )
+        self.assert_document_consistent()
         w.undo_background_brush()
         self.wait_until(lambda: not w._brush_work_pending())
         np.testing.assert_array_equal(w.background_mask_edit, self.initial)

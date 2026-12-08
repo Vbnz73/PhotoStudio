@@ -175,7 +175,7 @@ class RecipeReplaceStep:
 class DocumentSnapshotStep:
     """Контрольное состояние стека слоёв для структурных операций.
 
-    ``before``/``after`` — списки ``PhotoLayer.copy()``. Базовые изображения
+    ``before``/``after`` — списки ``PhotoLayer._snapshot_copy()``. Базовые изображения
     в Qt копируются copy-on-write, поэтому снимок стека не удваивает память
     многомегапиксельного документа до первой записи.
     """
@@ -186,18 +186,23 @@ class DocumentSnapshotStep:
         # Приблизительный расчёт объёма памяти: сумма размеров пиксельных
         # буферов всех слоёв (изображение + маска). QImage.sizeInBytes()
         # возвращает размер буфера пикселей, не считая метаданных Qt.
-        self._byte_estimate = self._estimate_bytes(before) + self._estimate_bytes(after)
+        self._byte_estimate = self._estimate_bytes(before, after)
 
     @staticmethod
-    def _estimate_bytes(layers) -> int:
+    def _estimate_bytes(*layer_groups) -> int:
+        """Считать уникальные CoW-буферы, а не каждую ссылку на них."""
         total = 0
-        for layer in layers:
-            img = getattr(layer, "_image", None)
-            if img is not None:
-                total += int(img.sizeInBytes())
-            msk = getattr(layer, "_mask", None)
-            if msk is not None:
-                total += int(msk.sizeInBytes())
+        seen = set()
+        for layers in layer_groups:
+            for layer in layers:
+                for kind, image in (("image", getattr(layer, "_image", None)),
+                                    ("mask", getattr(layer, "_mask", None))):
+                    if image is None:
+                        continue
+                    key = (kind, int(image.cacheKey()))
+                    if key not in seen:
+                        seen.add(key)
+                        total += int(image.sizeInBytes())
         return total
 
     def undo(self, host) -> None:

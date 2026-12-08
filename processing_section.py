@@ -336,7 +336,7 @@ class ProcessingSection(QWidget):
         layout.addWidget(self.warp_brush_button)
         # Размер и сила пластики оформлены так же, как параметры кисти фона.
         self.warp_radius = self._make_brush_slider(
-            layout, "Размер кисти", 5, 200, 50
+            layout, "Размер кисти", 5, 500, 50
         )
         self.warp_strength = self._make_brush_slider(
             layout, "Сила", 1, 60, 20
@@ -705,11 +705,17 @@ class ProcessingSection(QWidget):
         document = self.controller.document()
         if document is None:
             return None
+        # Сначала фиксируем накопленную обработку: размещение одежды должно
+        # идти следующим пунктом общей истории, а не перескакивать через неё.
+        if self.controller.has_pending():
+            self.controller.accept_pending_as_history()
+        before_layers = self.controller.snapshot_layers()
         image = self.catalog.load_original(item_id)
         item = self.catalog.item(item_id)
         layer_id = import_clothing(
             document, image, name=item["name"] if item else "Одежда"
         )
+        self.controller.record_layer_structure_change("Размещение одежды", before_layers)
         self.controller.sync_from_document(emit_preview=False)
         self.controller.set_active_layer(layer_id)
         self.clothing_changed.emit()
@@ -719,7 +725,11 @@ class ProcessingSection(QWidget):
         document = self.controller.document()
         if document is None:
             return None
+        if self.controller.has_pending():
+            self.controller.accept_pending_as_history()
+        before_layers = self.controller.snapshot_layers()
         layer_id = import_clothing(document, path, name=name)
+        self.controller.record_layer_structure_change("Размещение одежды", before_layers)
         self.controller.sync_from_document(emit_preview=False)
         self.controller.set_active_layer(layer_id)
         self.clothing_changed.emit()
@@ -749,7 +759,11 @@ class ProcessingSection(QWidget):
         path, _ = QFileDialog.getOpenFileName(
             self, "Заменить одежду PNG", "", "PNG (*.png)")
         if path:
+            if self.controller.has_pending():
+                self.controller.accept_pending_as_history()
+            before_layers = self.controller.snapshot_layers()
             replace_clothing(document, layer_id, path)
+            self.controller.record_layer_structure_change("Замена одежды", before_layers)
             self.controller.refresh()
             self.clothing_changed.emit()
 
@@ -758,11 +772,15 @@ class ProcessingSection(QWidget):
         layer_id = self.controller.active_layer()
         if document is None or layer_id is None:
             return
+        if self.controller.has_pending():
+            self.controller.accept_pending_as_history()
+        before_layers = self.controller.snapshot_layers()
         try:
             remove_clothing(document, layer_id)
         except ValueError as error:
             QMessageBox.warning(self, "Удаление слоя", str(error))
             return
+        self.controller.record_layer_structure_change("Удаление одежды", before_layers)
         self.controller.refresh()
         self.clothing_changed.emit()
 

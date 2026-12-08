@@ -148,6 +148,40 @@ class ProcessingSectionTests(unittest.TestCase):
         self.assertIsNotNone(self.doc.get_layer(layer_id))
         self.assertEqual(self.doc.get_layer(layer_id).metadata["role"], "clothing")
 
+    def test_clothing_placement_and_layer_move_undo_in_strict_reverse_order(self):
+        png = make_png(os.path.join(self.tmp.name, "shirt.png"))
+        self.section.add_catalog_png(png, name="Рубашка")
+        self.section.catalog_list.setCurrentRow(0)
+        initial_mask = self.doc.get_layer("working-image").mask
+        self.assertTrue(self.controller.erase_stroke(12, 10, 12, 10, 4, 0.0))
+        layer_id = self.section.place_clothing(self.section._selected_catalog_id())
+
+        self.controller.set_geometry(dx=17.0, dy=4.0, layer_id=layer_id)
+        self.assertEqual(
+            self.controller.history().labels(),
+            ["\u0420\u0435\u0437\u0438\u043d\u043a\u0430", "\u0420\u0430\u0437\u043c\u0435\u0449\u0435\u043d\u0438\u0435 \u043e\u0434\u0435\u0436\u0434\u044b", "\u041f\u0435\u0440\u0435\u043c\u0435\u0449\u0435\u043d\u0438\u0435 \u0441\u043b\u043e\u044f"],
+        )
+
+        # Три отмены идут строго назад: движение, размещение, затем резинка.
+        self.assertTrue(self.controller.undo())
+        self.assertEqual(self.controller.layer_geometry(layer_id)["dx"], 0.0)
+        self.assertTrue(self.controller.undo())
+        with self.assertRaises(KeyError):
+            self.doc.get_layer(layer_id)
+        self.assertNotEqual(self.doc.get_layer("working-image").mask, initial_mask)
+        self.assertTrue(self.controller.undo())
+        self.assertEqual(self.doc.get_layer("working-image").mask, initial_mask)
+
+        self.assertTrue(self.controller.redo())
+        self.assertNotEqual(self.doc.get_layer("working-image").mask, initial_mask)
+        self.assertTrue(self.controller.redo())
+        self.assertIsNotNone(self.doc.get_layer(layer_id))
+        self.assertTrue(self.controller.redo())
+        self.assertEqual(self.controller.layer_geometry(layer_id)["dx"], 17.0)
+
+    def test_warp_brush_maximum_is_500(self):
+        self.assertEqual(self.section.warp_radius.maximum(), 500)
+
     def test_catalog_remove_keeps_layer(self):
         png = make_png(os.path.join(self.tmp.name, "shirt.png"))
         self.section.add_catalog_png(png)

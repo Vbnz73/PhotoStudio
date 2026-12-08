@@ -15,6 +15,7 @@
 import weakref
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
@@ -66,7 +67,7 @@ class HistoryPanel(QWidget):
 
         self.summary = QLabel("", self)
         self.summary.setWordWrap(True)
-        self.summary.setStyleSheet("color: #777;")
+        # Цвет подписи берём из палитры Qt, чтобы он читался в обеих темах.
         layout.addWidget(self.summary)
 
         history = self.controller.history()
@@ -131,21 +132,28 @@ class HistoryPanel(QWidget):
             index = history.index()
             self.list_widget.blockSignals(True)
             self.list_widget.clear()
+            palette = self.list_widget.palette()
+            muted_text = palette.color(
+                QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text
+            )
             origin = QListWidgetItem(ORIGIN_LABEL)
             origin.setData(Qt.ItemDataRole.UserRole, 0)
-            if index == 0:
-                origin.setForeground(Qt.GlobalColor.black)
             self.list_widget.addItem(origin)
             for position, entry in enumerate(entries, start=1):
                 item = QListWidgetItem(entry.label or f"Шаг {position}")
                 item.setData(Qt.ItemDataRole.UserRole, position)
-                if position <= index:
-                    # Применённые пункты — обычный вес, отменённые — серые.
-                    item.setForeground(Qt.GlobalColor.black)
-                else:
-                    item.setForeground(Qt.GlobalColor.gray)
+                if position > index:
+                    # Цвет отменённых пунктов берём из палитры текущей темы.
+                    item.setForeground(muted_text)
+                # Для применённых пунктов цвет не переопределяем: Qt сам
+                # использует актуальный цвет текста списка в выбранной теме.
                 self.list_widget.addItem(item)
             self.list_widget.setCurrentRow(index)
+            current_item = self.list_widget.item(index)
+            if current_item is not None:
+                self.list_widget.scrollToItem(
+                    current_item, QAbstractItemView.ScrollHint.EnsureVisible
+                )
             self.list_widget.blockSignals(False)
 
             self.undo_button.setEnabled(history.can_undo())

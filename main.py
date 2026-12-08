@@ -99,6 +99,7 @@ from PySide6.QtPrintSupport import QPrintDialog
 from mask_feather import MaskFeather
 from background_brush import brush_footprint
 from background_editor import BrushSession, _history_regions as _brush_history_regions
+from document_history import CallableStep
 from brush_geometry import brush_diameter
 from diagnostics import PhotoDiagnostics
 from ui_appearance import THEMES, ShortcutsDialog, apply_theme, themed_icon
@@ -4980,6 +4981,8 @@ class PhotoStudio(QMainWindow):
         self.background_border_slider.setRange(0, 100)
         self.background_border_slider.setValue(0)
         self._background_border_slider_dragging = False
+        self._background_border_history_value = int(self.background_border_slider.value())
+        self._applying_background_border_history = False
         self.background_border_preview_timer = QTimer(self)
         self.background_border_preview_timer.setSingleShot(True)
         self.background_border_preview_timer.setInterval(100)
@@ -5559,6 +5562,7 @@ class PhotoStudio(QMainWindow):
             self.background_border_slider.blockSignals(False)
             if hasattr(self, "background_border_label"):
                 self.background_border_label.setText(f"Граница: {restored_border}%")
+            self._background_border_history_value = restored_border
         if raw_mask is not None and restored_border > 0:
             self.background_feathered_mask = self._get_background_feathered_mask()
         else:
@@ -7130,6 +7134,7 @@ class PhotoStudio(QMainWindow):
                 self.background_border_slider.setValue(0)
                 self.background_border_slider.blockSignals(False)
                 self.background_border_label.setText("Граница: 0%")
+                self._background_border_history_value = 0
             return
 
         edit_mask = np.ascontiguousarray(np.asarray(mask, dtype=np.uint8))
@@ -7234,6 +7239,58 @@ class PhotoStudio(QMainWindow):
         self.photo_view.set_editor_background_mask(feathered_mask.copy())
         self.photo_view.update()
         self.update_file_preview(result_pixmap)
+
+        # Изменения бегунка за один жест объединяются в один пункт истории.
+        current_border = int(self.background_border_slider.value())
+        previous_border = int(getattr(
+            self, "_background_border_history_value", current_border
+        ))
+        if current_border != previous_border:
+            self._background_border_history_value = current_border
+            if not getattr(self, "_applying_background_border_history", False):
+                controller = getattr(self, "processing_controller", None)
+                if controller is not None and controller.document() is self.photo_document:
+                    if controller.has_pending():
+                        controller.accept_pending_as_history()
+                    window_ref = weakref.ref(self)
+                    document_id = self.photo_document.document_id
+
+                    def apply_border(value):
+                        window = window_ref()
+                        if (
+                            window is not None
+                            and window.photo_document is not None
+                            and window.photo_document.document_id == document_id
+                        ):
+                            window._apply_background_border_history(value)
+
+                    step = CallableStep(
+                        lambda value=previous_border: apply_border(value),
+                        lambda value=current_border: apply_border(value),
+                        cost=128,
+                    )
+                    controller.begin_local_history_update()
+                    try:
+                        history = controller.history()
+                        history.begin("Граница фона")
+                        history.record(step)
+                        history.commit()
+                    finally:
+                        controller.end_local_history_update()
+
+    def _apply_background_border_history(self, value):
+        """Восстановить значение «Границы» без создания новой записи истории."""
+        self._applying_background_border_history = True
+        try:
+            self.background_border_preview_timer.stop()
+            self.background_border_slider.blockSignals(True)
+            self.background_border_slider.setValue(int(value))
+            self.background_border_slider.blockSignals(False)
+            self.background_border_label.setText(f"Граница: {int(value)}%")
+            self._refresh_background_border_preview()
+            self._background_border_history_value = int(value)
+        finally:
+            self._applying_background_border_history = False
 
     def choose_background_replacement_color(self):
         # Запускаем отдельную глобальную пипетку
@@ -8616,6 +8673,7 @@ class PhotoStudio(QMainWindow):
             self.background_border_slider.setValue(border_value)
             self.background_border_slider.blockSignals(False)
             self.background_border_label.setText(f"Граница: {border_value}%")
+            self._background_border_history_value = border_value
         self._update_background_replacement_color_controls()
         if self.background_feathered_mask is not None:
             self.photo_view.set_editor_background_mask(self.background_feathered_mask.copy())
@@ -9207,12 +9265,17 @@ class PhotoStudio(QMainWindow):
     def _processing_stroke_event(self, active, event, phase):
         """Роутер от манипулятора холста: штрих активной кисти обработки."""
         if not self._processing_stroke_active():
-            if phase == "end" and getattr(self, "_eraser_gesture_active", False):
-                self._eraser_gesture_active = False
-                self._eraser_stamped_point = None
+            if phase == "end":
                 controller = getattr(self, "processing_controller", None)
-                if controller is not None:
-                    controller.end_gesture()
+                if getattr(self, "_warp_gesture_active", False):
+                    self._warp_gesture_active = False
+                    if controller is not None:
+                        controller.end_interactive_preview()
+                if getattr(self, "_eraser_gesture_active", False):
+                    self._eraser_gesture_active = False
+                    self._eraser_stamped_point = None
+                    if controller is not None:
+                        controller.end_gesture()
             return False
         try:
             return self._handle_processing_stroke(event, phase)
@@ -9220,8 +9283,13 @@ class PhotoStudio(QMainWindow):
             if phase == "end":
                 controller = getattr(self, "processing_controller", None)
                 was_eraser_gesture = getattr(self, "_eraser_gesture_active", False)
+                was_warp_gesture = getattr(self, "_warp_gesture_active", False)
                 self._eraser_gesture_active = False
+                self._warp_gesture_active = False
                 self._eraser_stamped_point = None
+                if controller is not None and was_warp_gesture:
+                    # После отпускания мыши выполняется один точный полноразмерный рендер.
+                    controller.end_interactive_preview()
                 if controller is not None and (
                     was_eraser_gesture or controller.active_section() == "eraser"
                 ):
@@ -9363,6 +9431,9 @@ class PhotoStudio(QMainWindow):
         controller = self.processing_controller
         if phase == "start":
             self._processing_last_point = point
+            if controller.active_section() == "warp":
+                self._warp_gesture_active = True
+                controller.begin_interactive_preview(kind="warp")
             if controller.active_section() == "eraser":
                 # Один жест резинки = один пункт истории; начальная точка
                 # применяется сразу при нажатии (включая одиночный клик).

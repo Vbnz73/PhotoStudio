@@ -63,6 +63,26 @@ class BackgroundBrushUiTests(unittest.TestCase):
         timer.stop()
         self.assertTrue(predicate(), "timed out waiting for background brush work")
 
+    def test_background_border_slider_is_one_undoable_history_entry(self):
+        window = self.window
+        controller = window.processing_controller
+        initial_count = len(controller.history().entries())
+
+        # Несколько обновлений одного перетаскивания должны стать одной записью.
+        for value in (25, 55, 80):
+            window.background_border_slider.setValue(value)
+        window._refresh_background_border_preview()
+
+        self.assertEqual(len(controller.history().entries()), initial_count + 1)
+        self.assertEqual(controller.history().labels()[-1], "\u0413\u0440\u0430\u043d\u0438\u0446\u0430 \u0444\u043e\u043d\u0430")
+        self.assertEqual(window._background_border_history_value, 80)
+        self.assertTrue(controller.undo())
+        self.assertEqual(window.background_border_slider.value(), 0)
+        self.assertEqual(window._background_border_history_value, 0)
+        self.assertTrue(controller.redo())
+        self.assertEqual(window.background_border_slider.value(), 80)
+        self.assertEqual(window._background_border_history_value, 80)
+
     def test_both_brush_toggles_schedule_an_actual_paint(self):
         class PaintSpy(QObject):
             def __init__(self, view):

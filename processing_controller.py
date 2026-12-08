@@ -165,6 +165,7 @@ class ProcessingController(QObject):
         # Интерактивный уменьшенный предпросмотр для ползунков проявки:
         # один слот (коалесценция без очереди) + номер поколения (отсев устаревших).
         self._interactive_active = False
+        self._interactive_kind = "develop"
         self._interactive_dirty = False
         self._interactive_gen = 0
         self._interactive_lock = threading.Lock()
@@ -184,14 +185,16 @@ class ProcessingController(QObject):
         self._settle_timer.timeout.connect(self._flush_interactive_to_full)
 
     # ---- интерактивный предпросмотр проявки ------------------------------
-    def begin_interactive_preview(self) -> None:
-        """Начать интерактивное перетаскивание ползунка (уменьшенный предпросмотр)."""
+    def begin_interactive_preview(self, kind: str = "develop") -> None:
+        """Начать интерактивный предпросмотр в фоне (ползунок или пластика)."""
+        self._interactive_kind = str(kind or "develop")
         self._interactive_active = True
         self._settle_timer.stop()
 
     def end_interactive_preview(self) -> None:
         """Завершить перетаскивание и выполнить точный полноразмерный пересчёт."""
         self._interactive_active = False
+        self._interactive_kind = "develop"
         self._settle_timer.stop()
         if self._interactive_dirty:
             self._flush_interactive_to_full()
@@ -200,6 +203,7 @@ class ProcessingController(QObject):
         """Отменить ожидающий интерактивный предпросмотр и отбросить устаревшие кадры."""
         self._settle_timer.stop()
         self._interactive_dirty = False
+        self._interactive_kind = "develop"
         with self._interactive_cond:
             self._interactive_gen += 1
             self._interactive_pending_task = None
@@ -268,6 +272,7 @@ class ProcessingController(QObject):
                 effective = deepcopy(committed) if committed else None
             pre_recipe = None
             dev_params = None
+            proxy_recipe = None
             if effective:
                 dev = effective.get("develop")
                 if dev and not is_neutral_develop(dev):
@@ -275,7 +280,25 @@ class ProcessingController(QObject):
                 geom = effective.get("geometry")
                 warp = effective.get("warp")
                 retouch = effective.get("retouch")
-                if not (
+                use_proxy_warp = (
+                    self._interactive_kind == "warp"
+                    and lid == self._active_layer
+                )
+                if use_proxy_warp:
+                    # Геометрию оставляем в полноразмерной базе, а пластику
+                    # и ретушь активного слоя считаем уже на уменьшенной копии.
+                    base_recipe = {
+                        key: value for key, value in effective.items()
+                        if key not in ("develop", "warp", "retouch")
+                    }
+                    proxy_recipe = self._scale_interactive_recipe(
+                        warp, retouch,
+                        proxy_size.width() / float(self._document.canvas_size.width()),
+                        proxy_size.height() / float(self._document.canvas_size.height()),
+                    )
+                    if not is_neutral_geometry(geom):
+                        pre_recipe = base_recipe
+                elif not (
                     is_neutral_geometry(geom)
                     and is_neutral_warp(warp)
                     and is_neutral_retouch(retouch)
@@ -296,6 +319,7 @@ class ProcessingController(QObject):
                 pre_recipe,
                 pre_key,
                 dev_params,
+                proxy_recipe,
             ))
         with self._interactive_cond:
             if self._interactive_closing:
@@ -312,6 +336,33 @@ class ProcessingController(QObject):
                 self._interactive_thread = thread
                 thread.start()
             self._interactive_cond.notify()
+
+    @staticmethod
+    def _scale_interactive_recipe(warp, retouch, scale_x: float, scale_y: float):
+        """Перевести координаты штрихов на уменьшенную копию холста."""
+        scale_radius = max(0.001, (float(scale_x) * float(scale_y)) ** 0.5)
+        result = {}
+        if not is_neutral_warp(warp):
+            scaled_warp = deepcopy(warp)
+            for stroke in scaled_warp.get("strokes", ()):
+                for key in ("x0", "x1"):
+                    stroke[key] = float(stroke[key]) * scale_x
+                for key in ("y0", "y1"):
+                    stroke[key] = float(stroke[key]) * scale_y
+                stroke["radius"] = max(1.0, float(stroke.get("radius", 1.0)) * scale_radius)
+            for point in scaled_warp.get("protection", ()):
+                point["x"] = float(point["x"]) * scale_x
+                point["y"] = float(point["y"]) * scale_y
+                point["radius"] = max(1.0, float(point.get("radius", 1.0)) * scale_radius)
+            result["warp"] = scaled_warp
+        if not is_neutral_retouch(retouch):
+            scaled_retouch = deepcopy(retouch)
+            for stroke in scaled_retouch.get("strokes", ()):
+                stroke["x"] = float(stroke["x"]) * scale_x
+                stroke["y"] = float(stroke["y"]) * scale_y
+                stroke["radius"] = max(1.0, float(stroke.get("radius", 1.0)) * scale_radius)
+            result["retouch"] = scaled_retouch
+        return result or None
 
     def _interactive_worker_loop(self) -> None:
         while True:
@@ -357,6 +408,7 @@ class ProcessingController(QObject):
                 pre_recipe,
                 pre_key,
                 dev_params,
+                proxy_recipe,
             ) in layer_specs:
                 if not self._is_interactive_gen_current(gen):
                     return None
@@ -398,10 +450,12 @@ class ProcessingController(QObject):
                     with self._interactive_lock:
                         if not self._interactive_closing:
                             self._interactive_proxy_cache[lid] = (cache_key, base_img)
-                if dev_params:
-                    processed = apply_develop(base_img, dev_params)
+                if proxy_recipe:
+                    processed = apply_recipe(base_img, proxy_recipe)
                 else:
                     processed = base_img
+                if dev_params:
+                    processed = apply_develop(processed, dev_params)
                 if not self._is_interactive_gen_current(gen):
                     return None
                 premul = processed.convertToFormat(
@@ -585,6 +639,8 @@ class ProcessingController(QObject):
         не закрывают жест раньше времени.
         """
         if self._gesture_depth == 0:
+            if self._active_layer in self._pending:
+                self.accept_pending_as_history(self._active_layer)
             self._history.begin(label, coalesce_key=coalesce_key)
         self._gesture_depth += 1
 
@@ -819,6 +875,9 @@ class ProcessingController(QObject):
             return False
         if not is_tool_compatible(SECTION_ERASER, layer):
             return False
+        if target in self._pending and self._gesture_depth == 0:
+            self.accept_pending_as_history(target)
+            layer = self._document.get_layer(target)
 
         inverted, scale = self._doc_to_layer_transform(layer)
         if scale <= 0.0:
@@ -987,8 +1046,45 @@ class ProcessingController(QObject):
         self._sync_layer_to_preview(layer_id)
         self._rebuild_preview()
 
+    def snapshot_layers(self):
+        """Снять дешёвый copy-on-write снимок порядка и состава слоёв."""
+        if self._document is None:
+            return []
+        return [layer._snapshot_copy() for layer in self._document.layers]
+
+    def record_layer_structure_change(self, label: str, before_layers) -> object:
+        """Записать уже выполненное добавление/удаление/замену слоя в историю."""
+        if self._document is None:
+            return None
+        after_layers = self.snapshot_layers()
+        if len(before_layers) == len(after_layers) and all(
+            before.layer_id == after.layer_id
+            and before.image.cacheKey() == after.image.cacheKey()
+            and before.mask.cacheKey() == after.mask.cacheKey()
+            and before.metadata == after.metadata
+            and before.visible == after.visible
+            and before.opacity == after.opacity
+            for before, after in zip(before_layers, after_layers)
+        ):
+            return None
+        self.begin_local_history_update()
+        try:
+            self._history.begin(label)
+            self._history.record(DocumentSnapshotStep(before_layers, after_layers))
+            entry = self._history.commit()
+        finally:
+            self.end_local_history_update()
+        return entry
+
     def restore_layers(self, layers) -> None:
         self._document.restore_layers(layers)
+        valid_ids = {layer.layer_id for layer in self._document.layers}
+        self._pending = {
+            layer_id: recipe for layer_id, recipe in self._pending.items()
+            if layer_id in valid_ids
+        }
+        if self._active_layer not in valid_ids:
+            self._active_layer = self._default_layer()
         self._preview_doc_key = None
         self._rebuild_preview()
 
@@ -1296,7 +1392,7 @@ class ProcessingController(QObject):
     def _rebuild_preview(self, *, emit: bool = False) -> None:
         """Пересобрать документ предпросмотра из подтверждённого состояния.
 
-        ``emit=True`` — сразу отправить результат подписчикам ``preview_changed``.
+            # Explicit emit bypasses the unchanged-render cache.
         Флаг нужен внешним вызовам (кисть фона), которые меняют документ
         напрямую и обязаны обновить изображение, не дублируя логику показа.
         """
@@ -1324,6 +1420,9 @@ class ProcessingController(QObject):
                 effective["geometry"] = self._committed_geometry(layer_id)
                 self._preview.update_layer_metadata(layer_id, {RECIPE_KEY: effective})
         if emit:
+            # Внешний редактор маски может изменить изображение вне контроллера.
+            # Explicit emit bypasses the unchanged-render cache.
+            self._last_preview_key = None
             self._emit_preview()
 
     def _preview_key(self) -> Optional[tuple]:
@@ -1405,30 +1504,43 @@ class ProcessingController(QObject):
         self._touch()
 
     # ---- принятие сессии в историю --------------------------------------
-    def accept_pending_as_history(self) -> bool:
-        """Зафиксировать незавершённые настройки как пункт единой истории.
-
-        Смена раздела, нажатие «Отменить» в меню или «Принять» не должны
-        терять уже сделанную работу: всё, что накоплено в предпросмотре,
-        становится одной записью истории.
-        """
+    def accept_pending_as_history(self, layer_id: Optional[str] = None) -> bool:
+        """Зафиксировать предпросмотр одного слоя или всех слоёв в истории."""
         if not self._pending:
             return False
+        if layer_id is None:
+            pending_items = list(self._pending.items())
+        else:
+            recipe = self._pending.get(layer_id)
+            if recipe is None:
+                return False
+            pending_items = [(layer_id, recipe)]
         entries = []
-        for layer_id, recipe in list(self._pending.items()):
+        for pending_layer_id, recipe in pending_items:
             to_commit = deepcopy(recipe)
-            to_commit["geometry"] = self._committed_geometry(layer_id)
-            before = self._document.get_layer(layer_id).metadata.get(RECIPE_KEY)
-            entries.append(RecipeReplaceStep(layer_id, before, to_commit))
-            self._document.update_layer_metadata(layer_id, {RECIPE_KEY: to_commit})
-        self._pending = {}
-        label = LABELS.get(self._active_section, "Обработка")
+            to_commit["geometry"] = self._committed_geometry(pending_layer_id)
+            before = self._document.get_layer(pending_layer_id).metadata.get(RECIPE_KEY)
+            entries.append(RecipeReplaceStep(pending_layer_id, before, to_commit))
+            self._document.update_layer_metadata(
+                pending_layer_id, {RECIPE_KEY: to_commit}
+            )
+            self._pending.pop(pending_layer_id, None)
+        # Подпись отражает фактическую обработку, а не случайно выбранную
+        # в момент фиксации вкладку (например, пластику перед резинкой).
+        used_sections = []
+        for _pending_layer_id, recipe in pending_items:
+            if not is_neutral_develop(recipe.get("develop")) and LABELS["develop"] not in used_sections:
+                used_sections.append(LABELS["develop"])
+            if not is_neutral_warp(recipe.get("warp")) and LABELS["warp"] not in used_sections:
+                used_sections.append(LABELS["warp"])
+            if not is_neutral_retouch(recipe.get("retouch")) and LABELS["retouch"] not in used_sections:
+                used_sections.append(LABELS["retouch"])
+        label = " + ".join(used_sections) or LABELS.get(self._active_section, "Обработка")
         self._history.apply(label, entries)
         self._preview_doc_key = None
         self._rebuild_preview()
         return True
 
-    # ---- пластика (Э4) ---------------------------------------------------
     def add_warp_stroke(self, x0, y0, x1, y1, radius, strength) -> None:
         if not self._can_apply_image_processing(self._active_layer):
             return
@@ -1438,6 +1550,11 @@ class ProcessingController(QObject):
             "x0": float(x0), "y0": float(y0), "x1": float(x1), "y1": float(y1),
             "radius": float(radius), "strength": float(strength),
         })
+        if self._interactive_active and self._interactive_kind == "warp":
+            self._preview_stale = True
+            self._interactive_dirty = True
+            self._submit_interactive_preview()
+            return
         self._touch()
 
     def add_warp_protection(self, x, y, radius) -> None:
@@ -1448,6 +1565,11 @@ class ProcessingController(QObject):
         warp.setdefault("protection", []).append(
             {"x": float(x), "y": float(y), "radius": float(radius)}
         )
+        if self._interactive_active and self._interactive_kind == "warp":
+            self._preview_stale = True
+            self._interactive_dirty = True
+            self._submit_interactive_preview()
+            return
         self._touch()
 
     def reset_warp(self) -> None:
@@ -1473,6 +1595,10 @@ class ProcessingController(QObject):
         layer = self._document.get_layer(target)
         if is_protected(layer):
             raise ValueError("Защищённый слой нельзя редактировать")
+
+        if target in self._pending:
+            self.accept_pending_as_history(target)
+            layer = self._document.get_layer(target)
 
         committed = self._committed_recipe_or_default(target)
         geometry = committed.setdefault("geometry", neutral_geometry())

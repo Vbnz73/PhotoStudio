@@ -117,6 +117,22 @@ class PhotoLayer:
             metadata=self._metadata,
         )
 
+    def _snapshot_copy(self) -> "PhotoLayer":
+        """Снимок для истории: QImage разделяет буфер по механизму CoW.
+
+В отличие от публичного copy(), этот внутренний вариант нужен только
+для обратимых снимков стека слоёв. Любая последующая запись в QImage
+отсоединяет буфер, а metadata остаётся независимой копией."""
+        snapshot = object.__new__(PhotoLayer)
+        snapshot._image = QImage(self._image)
+        snapshot._id = self._id
+        snapshot._name = self._name
+        snapshot._visible = self._visible
+        snapshot._opacity = self._opacity
+        snapshot._metadata = deepcopy(self._metadata)
+        snapshot._mask = QImage(self._mask)
+        return snapshot
+
 
 class PhotoDocument:
     """One photo's immutable source, canvas geometry and ordered layer stack.
@@ -398,7 +414,7 @@ class PhotoDocument:
     def restore_layers(self, layers) -> None:
         """Восстановить стек слоёв из контрольного состояния истории.
 
-        ``layers`` — список ``PhotoLayer`` (снимки ``layer.copy()``).
+        ``layers`` — список ``PhotoLayer`` (снимки ``layer._snapshot_copy()``).
         Слои заменяются целиком, поэтому восстанавливаются и порядок, и
         видимость, и metadata, и маски. Пиксели базовых изображений в Qt
         копируются copy-on-write, отдельной копии памяти не создаётся.
@@ -409,7 +425,7 @@ class PhotoDocument:
                 raise TypeError("layers must contain PhotoLayer instances")
             if layer.image.size() != self._canvas_size:
                 raise ValueError("Every layer must match the document canvas size")
-            restored.append(layer.copy())
+            restored.append(layer._snapshot_copy())
         ids = [layer.layer_id for layer in restored]
         if len(set(ids)) != len(ids):
             raise ValueError("Duplicate layer id in snapshot")

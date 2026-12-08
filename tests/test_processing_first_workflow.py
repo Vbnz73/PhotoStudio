@@ -561,7 +561,8 @@ class ProcessingFirstWorkflowTests(unittest.TestCase):
         ctrl.end_gesture()
         suit = w.clothing_catalog.add_png(str(self.suit_path), name="Пиджак")
         clothing_id = sec.place_clothing(suit["id"])
-        self.assertEqual(len(ctrl.history().entries()), 2)
+        # Размещение одежды теперь тоже фиксируется третьим пунктом истории.
+        self.assertEqual(len(ctrl.history().entries()), 3)
 
         # Автосохранение активно после правок до фиксации и создаёт читаемый снимок.
         self.assertTrue(w._recovery_is_active())
@@ -576,7 +577,7 @@ class ProcessingFirstWorkflowTests(unittest.TestCase):
 
         # В режиме разметки undo_document_action / redo_document_action заблокированы.
         w.undo_document_action()
-        self.assertEqual(ctrl.history().index(), 2)
+        self.assertEqual(ctrl.history().index(), 3)
 
         # Сохранение НЕЗАФИКСИРОВАННОГО проекта (.psphoto и .pstudio).
         unlocked_psphoto = self.root / "before_lock.psphoto"
@@ -625,9 +626,13 @@ class ProcessingFirstWorkflowTests(unittest.TestCase):
         w.mode_actions["processing"].trigger()
         self.assertTrue(w.processing_controller.history().can_undo())
         w.undo_document_action()
-        self.assertEqual(w.processing_controller.history().index(), 1)
-        w.redo_document_action()
         self.assertEqual(w.processing_controller.history().index(), 2)
+        self.assertFalse(any(
+            layer.layer_id == clothing_id for layer in w.processing_document.layers
+        ))
+        w.redo_document_action()
+        self.assertEqual(w.processing_controller.history().index(), 3)
+        self.assertIsNotNone(w.processing_document.get_layer(clothing_id))
 
         # Открываем зафиксированный v2 .psphoto в третьем окне:
         # все неразрушающие слои, экспорт и возврат в разметку с поворотом работают.

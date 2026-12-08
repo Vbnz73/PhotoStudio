@@ -393,6 +393,15 @@ class EraserControllerTests(unittest.TestCase):
         self.assertTrue(controller.erase_stroke(70, 48, 70, 48, 8, 0.0, layer_id="cloth"))
         self.assertEqual(controller.layer_alpha_at("cloth", 70, 48), 0)
         self.assertEqual(controller.current_render().pixelColor(70, 48).getRgb()[:3], (200, 120, 60))
+        self.assertEqual(
+            controller.history().labels(),
+            ["\u041f\u043b\u0430\u0441\u0442\u0438\u043a\u0430", "\u0420\u0435\u0437\u0438\u043d\u043a\u0430"],
+        )
+        # Сначала отменяется более поздняя резинка, затем более ранняя пластика.
+        self.assertTrue(controller.undo())
+        self.assertEqual(controller.layer_alpha_at("cloth", 70, 48), 255)
+        self.assertTrue(controller.undo())
+        self.assertIsNone(document.get_layer("cloth").metadata.get("recipe"))
 
 
 if __name__ == "__main__":

@@ -134,6 +134,49 @@ class ControllerWarpTests(unittest.TestCase):
         controller.add_warp_stroke(30, 16, 38, 16, 8, 5)
         self.assertEqual(len(controller.pending_recipe()["warp"]["strokes"]), 2)
 
+    def test_pending_warp_is_committed_before_later_layer_move(self):
+        controller, doc = make_controller()
+        controller.add_warp_stroke(10, 10, 18, 12, 8, 6)
+        self.assertTrue(controller.has_pending())
+
+        controller.set_geometry(dx=9, dy=3, layer_id="working-image")
+        self.assertFalse(controller.has_pending())
+        self.assertEqual(len(controller.history().entries()), 2)
+
+        # Первая отмена убирает только более позднее перемещение.
+        self.assertTrue(controller.undo())
+        recipe = doc.get_layer("working-image").metadata["recipe"]
+        self.assertEqual(recipe["geometry"]["dx"], 0.0)
+        self.assertEqual(len(recipe["warp"]["strokes"]), 1)
+        # Вторая отмена убирает более раннюю пластику.
+        self.assertTrue(controller.undo())
+        self.assertIsNone(doc.get_layer("working-image").metadata.get("recipe"))
+
+    def test_interactive_warp_preview_runs_in_worker_on_scaled_copy(self):
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+        photo = gradient(2400, 1600)
+        doc = PhotoDocument.from_working_copy(photo, photo.copy())
+        controller = ProcessingController()
+        controller.set_document(doc)
+        frames = []
+        controller.interactive_preview_changed.connect(frames.append)
+
+        try:
+            controller.begin_interactive_preview(kind="warp")
+            controller.add_warp_stroke(500, 350, 540, 365, 110, 22)
+            self.assertTrue(controller._interactive_dirty)
+            self.assertTrue(controller.wait_for_interactive_preview(timeout=10.0))
+            app.processEvents()
+            self.assertTrue(frames, "Фоновый предпросмотр пластики не выдал кадр")
+            self.assertEqual(max(frames[-1].width(), frames[-1].height()),
+                             controller.INTERACTIVE_PREVIEW_MAX_SIDE)
+            controller.end_interactive_preview()
+            self.assertFalse(controller._interactive_dirty)
+            self.assertTrue(controller.has_pending())
+        finally:
+            controller.shutdown_preview_worker()
+
     def test_warp_protection_recorded(self):
         controller, _ = make_controller()
         controller.add_warp_protection(24, 16, 10)

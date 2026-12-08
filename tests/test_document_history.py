@@ -18,7 +18,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
     import numpy as np
-    from PySide6.QtCore import QSize, QRectF
+    from PySide6.QtCore import QSize, QRect, QRectF
     from PySide6.QtGui import QImage
 except ImportError as error:  # pragma: no cover
     DEPENDENCY_ERROR = f"{type(error).__name__}: {error}"
@@ -360,16 +360,29 @@ class LayerStructureHistoryTests(unittest.TestCase):
                          ["working-image", "clothing-1"])
 
     def test_snapshot_does_not_duplicate_pixels(self):
-        """Снимок стека использует copy-on-write: байты не удваиваются."""
+        """Copy-on-write layer snapshots share pixel buffers until mutation."""
         photo = gradient(64, 48)
         document = PhotoDocument.from_working_copy(photo, photo.copy())
-        step = DocumentSnapshotStep(
-            [layer.copy() for layer in document.layers],
-            [layer.copy() for layer in document.layers],
+        before = [layer._snapshot_copy() for layer in document.layers]
+        after = [layer._snapshot_copy() for layer in document.layers]
+        step = DocumentSnapshotStep(before, after)
+        live_layer = document.get_layer("working-image")
+
+        # Before mutation, snapshots and the live document share QImage buffers.
+        self.assertEqual(before[0]._image.cacheKey(), live_layer._image.cacheKey())
+        self.assertEqual(before[0]._mask.cacheKey(), live_layer._mask.cacheKey())
+        expected_bytes = (live_layer._image.sizeInBytes()
+                          + live_layer._mask.sizeInBytes())
+        self.assertEqual(step.bytes_used(), expected_bytes)
+
+        # Before mutation, snapshots and the live document share QImage buffers.
+        saved_mask = before[0].mask
+        document.replace_layer_mask_region(
+            "working-image", QRect(0, 0, 8, 8), np.zeros((8, 8), dtype=np.uint8)
         )
-        # Снимок стека удерживает пиксели всех слоёв (before + after).
-        # Для 64×48 RGBA + маска: (64*48*4 + 64*48) * 2 слоя = 30720 байт.
-        self.assertGreater(step.bytes_used(), 0)
+        self.assertEqual(before[0].mask, saved_mask)
+        self.assertNotEqual(before[0]._mask.cacheKey(), live_layer._mask.cacheKey())
+
 
 
 if __name__ == "__main__":

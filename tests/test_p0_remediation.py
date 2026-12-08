@@ -606,9 +606,8 @@ class WorkflowP0RegressionTests(unittest.TestCase):
         self._wait_for_brush_idle()
         np.testing.assert_array_equal(self.window.background_mask_edit, raw1)
 
-        # Change border to 40%, Redo 2 steps, verify raw3 & feathered(raw3, 40)
-        self.window.background_border_slider.setValue(40)
-        self.window._refresh_background_border_preview()
+        # Redo both brush actions first. A later border change is itself a new
+        # history item and must not silently preserve a discarded redo branch.
         self.window.undo_background_brush(redo=True)
         self._wait_for_brush_idle()
         np.testing.assert_array_equal(self.window.background_mask_edit, raw2)
@@ -616,23 +615,38 @@ class WorkflowP0RegressionTests(unittest.TestCase):
         self._wait_for_brush_idle()
         np.testing.assert_array_equal(self.window.background_mask_edit, raw3)
 
+        # Change border to 40% -> one undoable history action.
+        self.window.background_border_slider.setValue(40)
+        self.window._refresh_background_border_preview()
         expected_40 = MaskFeather().apply(raw3, 40, self.window.background_protected_mask)
         actual_40 = _qimage_to_gray(
             self.window.photo_document.get_layer("working-image").mask
         )
         np.testing.assert_array_equal(actual_40, expected_40)
 
-        # Drop border to 0% -> exact raw3; Undo all -> exact raw0
+        # Drop border to 0% -> exact raw3. Undo must first reverse both border
+        # settings, then the two brush strokes, then the initial hard erase.
         self.window.background_border_slider.setValue(0)
         self.window._refresh_background_border_preview()
         np.testing.assert_array_equal(
             _qimage_to_gray(self.window.photo_document.get_layer("working-image").mask),
             raw3,
         )
-        for expected in (raw2, raw1, raw0):
+        for _ in range(2):
+            self.window.undo_background_brush()
+            self._wait_for_brush_idle()
+            np.testing.assert_array_equal(self.window.background_mask_edit, raw3)
+        for expected in (raw2, raw1):
             self.window.undo_background_brush()
             self._wait_for_brush_idle()
             np.testing.assert_array_equal(self.window.background_mask_edit, expected)
+        for _ in range(2):
+            self.window.undo_background_brush()
+            self._wait_for_brush_idle()
+            np.testing.assert_array_equal(self.window.background_mask_edit, raw1)
+        self.window.undo_background_brush()
+        self._wait_for_brush_idle()
+        np.testing.assert_array_equal(self.window.background_mask_edit, raw0)
 
     def test_stage3_external_layer_mask_edit_does_not_pollute_untouched_raw_edges(self):
         self._setup_masked_photo(border=100)
