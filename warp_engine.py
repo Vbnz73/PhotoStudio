@@ -394,7 +394,11 @@ class WarpEngine:
         if (left, top, right, bottom) == (0, 0, width, height):
             result = rgba_to_qimage(out)
         else:
-            result_pixels = qimage_to_rgba(image)
+            # base_pixels уже содержит независимую полную копию RGBA.
+            # Повторный qimage_to_rgba(image) здесь делал ещё одну полную
+            # конвертацию/копию 12-мегапиксельного слоя на каждом кадре.
+            # Используем уже подготовленный массив и отделяем его для результата.
+            result_pixels = base_pixels.copy()
             result_pixels[top:bottom, left:right] = out
             result = rgba_to_qimage(result_pixels)
 
