@@ -12,6 +12,7 @@
 #include <mutex>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -27,10 +28,27 @@ void set_error(const std::string &message) { last_error = message; }
 
 bool finite(float f) { return std::isfinite(static_cast<double>(f)); }
 
-struct ObjectUnref {
-    void operator()(GObject *object) const { if (object) g_object_unref(object); }
+// The GEGL constructors below return GObject-derived objects, but their
+// opaque C structs are not convertible to GObject* in C++. Keep deleters
+// parameterized on the actual API pointer type; g_object_unref accepts a
+// gpointer, so the conversion is the standard object-pointer-to-void-pointer
+// conversion (no reinterpret/static cast is involved).
+template<class T>
+struct GObjectUnref {
+    void operator()(T *object) const noexcept {
+        if (object) g_object_unref(object);
+    }
 };
-template<class T> using GRef = std::unique_ptr<T, ObjectUnref>;
+using BufferRef = std::unique_ptr<GeglBuffer, GObjectUnref<GeglBuffer>>;
+using NodeRef = std::unique_ptr<GeglNode, GObjectUnref<GeglNode>>;
+using PathRef = std::unique_ptr<GeglPath, GObjectUnref<GeglPath>>;
+static_assert(std::is_invocable_v<GObjectUnref<GeglBuffer>, GeglBuffer *>);
+static_assert(std::is_invocable_v<GObjectUnref<GeglNode>, GeglNode *>);
+static_assert(std::is_invocable_v<GObjectUnref<GeglPath>, GeglPath *>);
+static_assert(!std::is_invocable_v<GObjectUnref<GeglBuffer>, GObject *> &&
+              !std::is_invocable_v<GObjectUnref<GeglNode>, GObject *> &&
+              !std::is_invocable_v<GObjectUnref<GeglPath>, GObject *>,
+              "GEGL handles must not be passed through an untyped GObject* deleter");
 
 bool validate(const uint8_t *src, int32_t w, int32_t h, int32_t src_stride,
               const PSGStrokeV2 *strokes, uint32_t stroke_count,
@@ -119,23 +137,23 @@ bool run_warp_field(const float *src, int32_t w, int32_t h, int32_t src_stride,
     const GeglRectangle extent{0, 0, w, h};
     // gegl:warp itself operates on an unassociated float2 displacement map.
     const Babl *format = babl_format_n(babl_type("float"), 2);
-    GRef<GeglBuffer> input(gegl_buffer_new(&extent, format));
+    BufferRef input(gegl_buffer_new(&extent, format));
     if (!input) { set_error("GEGL could not allocate the displacement map"); return false; }
     gegl_buffer_set(input.get(), &extent, 0, format, src, src_stride);
-    GRef<GeglNode> graph(gegl_node_new());
+    NodeRef graph(gegl_node_new());
     if (!graph) { set_error("GEGL could not allocate a Warp graph"); return false; }
     GeglNode *source = gegl_node_new_child(graph.get(), "operation", "gegl:buffer-source",
                                             "buffer", input.get(), nullptr);
     GeglNode *warp = gegl_node_new_child(graph.get(), "operation", "gegl:warp", nullptr);
+    // gegl_node_new_child returns transfer-none children owned by `graph`.
+    // Let NodeRef release the parent graph on every return/exception path.
     if (!source || !warp || !gegl_node_get_operation(warp)) {
-        if (source) g_object_unref(source);
-        if (warp) g_object_unref(warp);
         set_error("GEGL operation gegl:warp is unavailable (check GEGL plugin runtime)");
         return false;
     }
     gegl_node_link(source, warp);
-    GRef<GeglPath> path(gegl_path_new());
-    if (!path) { g_object_unref(source); g_object_unref(warp); set_error("GEGL could not allocate a stroke path"); return false; }
+    PathRef path(gegl_path_new());
+    if (!path) { set_error("GEGL could not allocate a stroke path"); return false; }
     if (!build_canonical_path(stroke, path.get())) return false;
     // gegl:warp.size is the brush diameter; strength is a signed-user-intensity
     // conversion prepared by Python. Reversing path order implements Alt.
@@ -143,8 +161,7 @@ bool run_warp_field(const float *src, int32_t w, int32_t h, int32_t src_stride,
                   "strength", std::abs(stroke.strength_percent), "hardness", 0.5,
                   "behavior", 0, "spacing", 0.01, nullptr);
     gegl_node_blit(warp, 1.0, &extent, format, dst, dst_stride, GEGL_BLIT_DEFAULT);
-    g_object_unref(source);
-    g_object_unref(warp);
+    // `graph` owns both child nodes and releases them after the final blit.
     return true;
 }
 
@@ -154,12 +171,12 @@ bool apply_map_relative(const uint8_t *rgba, int32_t w, int32_t h, int32_t rgba_
     const GeglRectangle extent{0, 0, w, h};
     const Babl *rgba_format = babl_format("R'G'B'A u8");
     const Babl *field_format = babl_format_n(babl_type("float"), 2);
-    GRef<GeglBuffer> image_buffer(gegl_buffer_new(&extent, rgba_format));
-    GRef<GeglBuffer> field_buffer(gegl_buffer_new(&extent, field_format));
+    BufferRef image_buffer(gegl_buffer_new(&extent, rgba_format));
+    BufferRef field_buffer(gegl_buffer_new(&extent, field_format));
     if (!image_buffer || !field_buffer) { set_error("GEGL could not allocate map-relative input buffers"); return false; }
     gegl_buffer_set(image_buffer.get(), &extent, 0, rgba_format, rgba, rgba_stride);
     gegl_buffer_set(field_buffer.get(), &extent, 0, field_format, field, field_stride);
-    GRef<GeglNode> graph(gegl_node_new());
+    NodeRef graph(gegl_node_new());
     if (!graph) { set_error("GEGL could not allocate a map-relative graph"); return false; }
     GeglNode *image_source = gegl_node_new_child(graph.get(), "operation", "gegl:buffer-source",
                                                   "buffer", image_buffer.get(), nullptr);
@@ -167,23 +184,18 @@ bool apply_map_relative(const uint8_t *rgba, int32_t w, int32_t h, int32_t rgba_
                                                   "buffer", field_buffer.get(), nullptr);
     GeglNode *map = gegl_node_new_child(graph.get(), "operation", "gegl:map-relative",
                                          "scaling", 1.0, "sampler_type", 1, nullptr);
+    // These transfer-none nodes remain owned by `graph`; NodeRef cleans them
+    // up together, including any partially constructed graph on failure.
     if (!image_source || !field_source || !map || !gegl_node_get_operation(map)) {
-        if (image_source) g_object_unref(image_source);
-        if (field_source) g_object_unref(field_source);
-        if (map) g_object_unref(map);
         set_error("GEGL operation gegl:map-relative is unavailable");
         return false;
     }
     gegl_node_link(image_source, map);
     if (!gegl_node_connect(map, "aux", field_source, "output")) {
-        g_object_unref(image_source); g_object_unref(field_source); g_object_unref(map);
         set_error("Could not connect the displacement field to gegl:map-relative");
         return false;
     }
     gegl_node_blit(map, 1.0, &extent, rgba_format, out, out_stride, GEGL_BLIT_DEFAULT);
-    g_object_unref(image_source);
-    g_object_unref(field_source);
-    g_object_unref(map);
     return true;
 }
 

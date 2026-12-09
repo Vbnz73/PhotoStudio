@@ -88,12 +88,25 @@ cmake --build build-gegl --config Release
 ```
 
 The resulting DLL and a pinned private GEGL runtime are not included in this
-checkout. This Linux sandbox has no GEGL development SDK, CMake, or pkg-config,
-so the C++ bridge cannot be compiled or exercised here; the native GEGL tests
-will skip until the matching DLL/runtime are installed. Consequently the
-bridge's exact GEGL sign/interpolation behavior and Windows plugin deployment
-still require the documented ramp tests on Windows before this backend can be
-called verified or ship-ready. The default legacy backend is runnable without
+checkout. Run the native lifecycle smoke test after building with
+`ctest --test-dir build-gegl --output-on-failure`.
+
+Resource ownership follows GEGL 0.4.72's API contract: `gegl_buffer_new`,
+`gegl_node_new`, and `gegl_path_new` return reference-counted GObjects owned by
+the caller and are held by pointer-typed `unique_ptr` deleters. The opaque
+`GeglBuffer*`, `GeglNode*`, and `GeglPath*` are not cast to `GObject*`.
+`gegl_node_new_child` returns transfer-none nodes owned by their parent graph,
+so the bridge keeps them borrowed and lets the root graph release them on
+success, early return, or exception. The C++ source has compile-time checks for
+the typed deleter invocations; the CTest smoke test exercises repeated success,
+zero-stroke identity, and invalid-argument cleanup.
+
+This Linux sandbox has no GEGL development SDK, CMake, or pkg-config, so the
+C++ bridge cannot be compiled or exercised here; the native GEGL tests will
+remain unverified until built and run against the matching Windows runtime.
+Consequently the bridge's exact GEGL sign/interpolation behavior and Windows
+plugin deployment still require the documented ramp tests on Windows before
+this backend can be called verified or ship-ready. The default legacy backend is runnable without
 GEGL, and requesting GEGL safely falls back when the native probe fails.
 
 The bridge ABI returns the image rendered by `gegl:map-relative` and the exact
