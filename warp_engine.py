@@ -161,18 +161,23 @@ class WarpAccumulator:
         if not self._has_displacement:
             return base_pixels[top:bottom, left:right].copy()
 
-        local_h = bottom - top
-        local_w = right - left
-        yy, xx = np.mgrid[top:bottom, left:right].astype(np.float32)
+        # Координатные сетки храним как одномерные строки/столбцы:
+        # вычитание displacement автоматически создаёт нужный 2D-массив.
+        # Это не выделяет два дополнительных полноразмерных массива xx/yy.
+        yy = np.arange(top, bottom, dtype=np.float32)[:, None]
+        xx = np.arange(left, right, dtype=np.float32)[None, :]
 
         mx = xx - self.disp_x[top:bottom, left:right]
         my = yy - self.disp_y[top:bottom, left:right]
 
-        # Bilinear sample из base_pixels (H×W×4)
-        mx = np.clip(mx, 0.0, float(width - 1))
-        my = np.clip(my, 0.0, float(height - 1))
-        x0 = np.floor(mx).astype(np.int64)
-        y0 = np.floor(my).astype(np.int64)
+        # Bilinear sample из base_pixels (H×W×4).
+        # Clip выполняем на месте, не создавая ещё две копии координат.
+        np.clip(mx, 0.0, float(width - 1), out=mx)
+        np.clip(my, 0.0, float(height - 1), out=my)
+        # Для размеров обычных фотографий int32 достаточно и вдвое
+        # уменьшает память четырёх индексных массивов относительно int64.
+        x0 = np.floor(mx).astype(np.int32)
+        y0 = np.floor(my).astype(np.int32)
         x1 = np.clip(x0 + 1, 0, width - 1)
         y1 = np.clip(y0 + 1, 0, height - 1)
         x0 = np.clip(x0, 0, width - 1)
