@@ -285,7 +285,7 @@ def _install_instrumentation(studio, controller_module, view_module, layer_modul
 
     def measured_submit(self):
         start = time.perf_counter_ns()
-        expected_gen = self._interactive_gen + 1
+        expected_gen = self._interactive_request_id + 1
         trace.submit_ns[expected_gen] = start
         try:
             return original_submit(self)
@@ -297,9 +297,9 @@ def _install_instrumentation(studio, controller_module, view_module, layer_modul
 
     original_render_task = controller_module.ProcessingController._render_interactive_task
 
-    def measured_render_task(self, gen, proxy_size, layer_specs):
+    def measured_render_task(self, gen, request_id, proxy_size, layer_specs):
         started = time.perf_counter_ns()
-        submitted = trace.submit_ns.get(gen)
+        submitted = trace.submit_ns.get(request_id)
         if submitted is not None:
             trace.append(trace.queue_wait_ms, (started - submitted) / 1e6)
         result = original_render_task(self, gen, proxy_size, layer_specs)
@@ -309,8 +309,8 @@ def _install_instrumentation(studio, controller_module, view_module, layer_modul
         ended = time.perf_counter_ns()
         trace.append(trace.preview_build_ms, (ended - started) / 1e6)
         if result is not None and not result.isNull():
-            trace.image_key_to_gen[int(result.cacheKey())] = gen
-            trace.build_end_ns[gen] = ended
+            trace.image_key_to_gen[int(result.cacheKey())] = request_id
+            trace.build_end_ns[request_id] = ended
             trace.proxy_dimensions = [int(result.width()), int(result.height())]
         return result
 
@@ -319,16 +319,16 @@ def _install_instrumentation(studio, controller_module, view_module, layer_modul
 
     original_ready = controller_module.ProcessingController._on_interactive_render_ready
 
-    def measured_ready(self, gen, image):
+    def measured_ready(self, gen, request_id, image):
         trace.interactive_ready_callbacks += 1
         now = time.perf_counter_ns()
-        built = trace.build_end_ns.get(gen)
+        built = trace.build_end_ns.get(request_id)
         if built is not None:
             trace.append(trace.render_to_slot_ms, (now - built) / 1e6)
         previous_gen = trace.current_delivery_gen
-        trace.current_delivery_gen = gen
+        trace.current_delivery_gen = request_id
         try:
-            return original_ready(self, gen, image)
+            return original_ready(self, gen, request_id, image)
         finally:
             trace.current_delivery_gen = previous_gen
 
@@ -523,6 +523,11 @@ def _run_worker(args):
         if controller.active_section() != "warp" or controller.active_tool() != "warp_brush":
             raise RuntimeError("Could not activate the liquify brush")
         view = window.photo_view
+        # This fixture enters through the processing tab directly rather than
+        # the application's top-level mode switch; enable the same canvas gate
+        # that the real processing mode sets before routing brush events.
+        if not view.is_processing_active():
+            view.set_processing_active(True)
 
         baseline_memory = memory.read()
         trace.memory_baseline = baseline_memory
@@ -603,6 +608,11 @@ def _run_worker(args):
         if args.instrumented and trace.mouse_event_count != moves:
             raise RuntimeError(
                 f"Expected {moves} mouse-move callbacks, got {trace.mouse_event_count}"
+            )
+        if args.instrumented and trace.preview_render_attempts == 0:
+            raise RuntimeError(
+                "The UI fixture did not submit any interactive preview renders; "
+                "this run cannot be used to measure preview latency."
             )
 
         final_memory = memory.read()

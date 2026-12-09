@@ -3,6 +3,7 @@
 import os
 import sys
 import time
+import threading
 import unittest
 from pathlib import Path
 
@@ -19,7 +20,7 @@ from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
 import develop_engine
-from photo_document import PhotoDocument, PhotoLayer
+from photo_document import CompositeRenderer, PhotoDocument, PhotoLayer
 from processing_controller import ProcessingController
 from processing_section import ProcessingSection
 
@@ -202,8 +203,106 @@ class InteractiveDevelopPreviewTests(unittest.TestCase):
         ctrl.cancel()
 
         dummy = QImage(100, 100, QImage.Format.Format_ARGB32_Premultiplied)
-        ctrl._on_interactive_render_ready(stale_gen, dummy)
+        ctrl._on_interactive_render_ready(stale_gen, ctrl._interactive_request_id, dummy)
         self.assertEqual(len(proxy_frames), 0)
+
+    def test_rapid_warp_segments_do_not_starve_latest_proxy_frame(self):
+        doc = self._make_large_doc(2400, 1600)
+        ctrl = ProcessingController()
+        self.addCleanup(ctrl.shutdown_preview_worker)
+        ctrl.set_document(doc)
+        ctrl.begin_interactive_preview(kind="warp")
+
+        frames = []
+        ctrl.interactive_preview_changed.connect(lambda image: frames.append(image))
+        original_render = ctrl._render_interactive_task
+        render_calls = []
+
+        def deliberately_slow_render(gen, proxy_size, layer_specs):
+            time.sleep(0.06)
+            render_calls.append(gen)
+            return original_render(gen, proxy_size, layer_specs)
+
+        ctrl._render_interactive_task = deliberately_slow_render
+        for value in range(30):
+            x = 120.0 + value * 3.0
+            ctrl.add_warp_stroke(x, 800.0, x + 5.0, 800.0, 55.0, 24.0)
+
+        latest_request = ctrl._interactive_request_id
+        self.assertTrue(ctrl.wait_for_interactive_preview(timeout=8.0))
+        self.app.processEvents()
+
+        # First in-flight request may finish stale, but the latest pending
+        # request must run and be the one delivered to the canvas.
+        self.assertGreaterEqual(len(render_calls), 1)
+        self.assertLessEqual(len(render_calls), 2)
+        self.assertGreaterEqual(len(frames), 1)
+        self.assertEqual(ctrl._interactive_request_id, latest_request)
+
+    def test_warp_release_renders_full_resolution_off_gui_thread(self):
+        doc = self._make_large_doc(1600, 1200)
+        ctrl = ProcessingController()
+        self.addCleanup(ctrl.shutdown_preview_worker)
+        ctrl.set_document(doc)
+        ctrl.begin_warp_gesture()
+        ctrl.begin_interactive_preview(kind="warp")
+        ctrl.add_warp_stroke(300, 600, 360, 600, 55, 24)
+
+        frames = []
+        render_threads = []
+        ctrl.preview_changed.connect(lambda image: frames.append(image))
+        original_render = CompositeRenderer.render
+
+        def deliberately_slow_render(renderer, source):
+            render_threads.append(threading.current_thread().name)
+            time.sleep(0.20)
+            return original_render(renderer, source)
+
+        CompositeRenderer.render = deliberately_slow_render
+        try:
+            started = time.perf_counter()
+            ctrl.end_warp_gesture()
+            release_call_ms = (time.perf_counter() - started) * 1000.0
+            # The GUI-side release/commit must not wait for the full image render.
+            self.assertLess(release_call_ms, 150.0)
+            self.assertEqual(len(frames), 0)
+            self.assertTrue(ctrl.wait_for_full_preview(timeout=8.0))
+            self.app.processEvents()
+            self.assertEqual(render_threads, ["photostudio-full-preview"])
+            self.assertEqual(len(frames), 1)
+            self.assertEqual((frames[0].width(), frames[0].height()), (1600, 1200))
+            self.assertEqual(len(ctrl.history().entries()), 1)
+        finally:
+            CompositeRenderer.render = original_render
+
+    def test_stale_full_render_is_discarded_after_document_switch(self):
+        first = self._make_large_doc(1600, 1200)
+        second = self._make_large_doc(800, 600)
+        ctrl = ProcessingController()
+        self.addCleanup(ctrl.shutdown_preview_worker)
+        ctrl.set_document(first)
+        ctrl.begin_warp_gesture()
+        ctrl.begin_interactive_preview(kind="warp")
+        ctrl.add_warp_stroke(300, 600, 360, 600, 55, 24)
+
+        frames = []
+        ctrl.preview_changed.connect(lambda image: frames.append((image.width(), image.height())))
+        original_render = CompositeRenderer.render
+
+        def slow_render(renderer, source):
+            time.sleep(0.20)
+            return original_render(renderer, source)
+
+        CompositeRenderer.render = slow_render
+        try:
+            ctrl.end_warp_gesture()
+            ctrl.set_document(second)
+            self.assertTrue(ctrl.wait_for_full_preview(timeout=8.0))
+            self.app.processEvents()
+            self.assertIn((800, 600), frames)
+            self.assertNotIn((1600, 1200), frames)
+        finally:
+            CompositeRenderer.render = original_render
 
     def test_section_non_drag_rapid_ticks_settle_to_exact_full_res(self):
         doc = self._make_large_doc(1600, 1200)

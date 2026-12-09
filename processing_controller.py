@@ -138,7 +138,8 @@ class ProcessingController(QObject):
 
     preview_changed = Signal(QImage)
     interactive_preview_changed = Signal(QImage)
-    _interactive_render_ready = Signal(int, object)
+    _interactive_render_ready = Signal(int, int, object)
+    _full_preview_render_ready = Signal(int, object, object)
     state_changed = Signal()
     committed = Signal()
     history_changed = Signal()
@@ -171,7 +172,11 @@ class ProcessingController(QObject):
         self._interactive_active = False
         self._interactive_kind = "develop"
         self._interactive_dirty = False
+        # Номер запроса меняется на каждом движении кисти.
+        # Поколение жизненного цикла меняется только при отмене или смене документа.
+        # Новые события не должны обрывать текущий расчёт.
         self._interactive_gen = 0
+        self._interactive_request_id = 0
         self._interactive_lock = threading.Lock()
         self._interactive_cond = threading.Condition(self._interactive_lock)
         self._interactive_pending_task = None
@@ -181,6 +186,17 @@ class ProcessingController(QObject):
         self._interactive_proxy_cache: Dict[str, tuple] = {}
         self._interactive_render_ready.connect(
             self._on_interactive_render_ready,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self._full_render_generation = 0
+        self._full_render_lock = threading.Lock()
+        self._full_render_cond = threading.Condition(self._full_render_lock)
+        self._full_render_pending = None
+        self._full_render_busy = False
+        self._full_render_closing = False
+        self._full_render_thread: Optional[threading.Thread] = None
+        self._full_preview_render_ready.connect(
+            self._on_full_preview_render_ready,
             Qt.ConnectionType.QueuedConnection,
         )
         self._settle_timer = QTimer(self)
@@ -245,6 +261,19 @@ class ProcessingController(QObject):
         with self._interactive_cond:
             if self._interactive_thread is thread and (thread is None or not thread.is_alive()):
                 self._interactive_thread = None
+        with self._full_render_cond:
+            self._full_render_generation += 1
+            self._full_render_pending = None
+            self._full_render_closing = True
+            full_thread = self._full_render_thread
+            self._full_render_cond.notify_all()
+        if full_thread is not None and full_thread.is_alive():
+            full_thread.join(timeout=timeout)
+        with self._full_render_cond:
+            if self._full_render_thread is full_thread and (
+                full_thread is None or not full_thread.is_alive()
+            ):
+                self._full_render_thread = None
 
     def _is_interactive_gen_current(self, gen: int) -> bool:
         with self._interactive_lock:
@@ -328,9 +357,13 @@ class ProcessingController(QObject):
         with self._interactive_cond:
             if self._interactive_closing:
                 return
-            self._interactive_gen += 1
+            self._interactive_request_id += 1
+            request_id = self._interactive_request_id
+            # Один расчёт в работе + один последний ожидающий запрос.
+            # Lifecycle generation не меняем: текущий расчёт должен завершиться,
+            # иначе частые события будут бесконечно обнулять предпросмотр.
             gen = self._interactive_gen
-            self._interactive_pending_task = (gen, proxy_size, layer_specs)
+            self._interactive_pending_task = (gen, request_id, proxy_size, layer_specs)
             if self._interactive_thread is None or not self._interactive_thread.is_alive():
                 thread = threading.Thread(
                     target=self._interactive_worker_loop,
@@ -379,18 +412,27 @@ class ProcessingController(QObject):
                 self._interactive_pending_task = None
                 self._interactive_busy = True
             try:
-                gen, proxy_size, layer_specs = task
+                gen, request_id, proxy_size, layer_specs = task
                 image = self._render_interactive_task(gen, proxy_size, layer_specs)
-                if image is not None and self._is_interactive_gen_current(gen):
+                with self._interactive_cond:
+                    is_latest = (
+                        not self._interactive_closing
+                        and gen == self._interactive_gen
+                        and request_id == self._interactive_request_id
+                        and self._interactive_pending_task is None
+                    )
+                if image is not None and is_latest:
                     try:
-                        self._interactive_render_ready.emit(gen, image)
+                        self._interactive_render_ready.emit(gen, request_id, image)
                     except RuntimeError:
                         return
             except Exception:
                 pass
             finally:
                 with self._interactive_cond:
-                    self._interactive_busy = False
+                    # Если во время рендера пришёл новый запрос, worker остаёт
+                    # busy и сразу забирает последний ожидающий task.
+                    self._interactive_busy = self._interactive_pending_task is not None
                     self._interactive_cond.notify_all()
 
     def _render_interactive_task(
@@ -471,9 +513,10 @@ class ProcessingController(QObject):
             painter.end()
         return result
 
-    def _on_interactive_render_ready(self, gen: int, image) -> None:
+    def _on_interactive_render_ready(self, gen: int, request_id: int, image) -> None:
         if (
             gen != self._interactive_gen
+            or request_id != self._interactive_request_id
             or self._document is None
             or self._before_after
             or not self._interactive_dirty
@@ -482,6 +525,87 @@ class ProcessingController(QObject):
             return
         self._last_preview_key = None
         self.interactive_preview_changed.emit(image)
+
+    def _submit_full_preview_render(self) -> None:
+        if self._document is None:
+            return
+        source = self.current_source_document()
+        if source is None:
+            return
+        key = self._preview_key()
+        if key is not None and key == self._last_preview_key:
+            return
+        snapshot = source.copy()
+        with self._full_render_cond:
+            if self._full_render_closing:
+                return
+            self._full_render_generation += 1
+            generation = self._full_render_generation
+            self._full_render_pending = (generation, key, snapshot)
+            if self._full_render_thread is None or not self._full_render_thread.is_alive():
+                self._full_render_thread = threading.Thread(
+                    target=self._full_preview_worker_loop,
+                    name="photostudio-full-preview",
+                    daemon=True,
+                )
+                self._full_render_thread.start()
+            self._full_render_cond.notify()
+
+    def _full_preview_worker_loop(self) -> None:
+        while True:
+            with self._full_render_cond:
+                while self._full_render_pending is None and not self._full_render_closing:
+                    self._full_render_cond.wait()
+                if self._full_render_closing:
+                    return
+                task = self._full_render_pending
+                self._full_render_pending = None
+                self._full_render_busy = True
+            try:
+                generation, key, snapshot = task
+                image = CompositeRenderer().render(snapshot)
+                with self._full_render_cond:
+                    is_latest = (
+                        not self._full_render_closing
+                        and generation == self._full_render_generation
+                        and self._full_render_pending is None
+                    )
+                if image is not None and is_latest:
+                    try:
+                        self._full_preview_render_ready.emit(generation, key, image)
+                    except RuntimeError:
+                        return
+            except Exception:
+                pass
+            finally:
+                with self._full_render_cond:
+                    self._full_render_busy = self._full_render_pending is not None
+                    self._full_render_cond.notify_all()
+
+    def wait_for_full_preview(self, timeout: float = 10.0) -> bool:
+        with self._full_render_cond:
+            if self._full_render_thread is None:
+                return True
+            import time
+            deadline = time.monotonic() + float(timeout)
+            while self._full_render_pending is not None or self._full_render_busy:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._full_render_cond.wait(remaining)
+            return True
+
+    def _on_full_preview_render_ready(self, generation: int, key, image) -> None:
+        if (
+            generation != self._full_render_generation
+            or self._document is None
+            or image is None
+            or key != self._preview_key()
+        ):
+            return
+        self._last_preview_key = key
+        self.preview_changed.emit(image)
+        self.state_changed.emit()
 
     def _flush_interactive_to_full(self) -> None:
         self._settle_timer.stop()
@@ -690,19 +814,21 @@ class ProcessingController(QObject):
         was_open = self._warp_open
         self._warp_open = False
         if was_open:
-            # Интерактивный предпросмотр завершается до записи истории,
-            # чтобы запись не зависела от сброшенного флага.
             self._interactive_active = False
             self._interactive_kind = "develop"
             self.cancel_interactive_preview(clear_cache=False)
-            if self._gesture_depth > 0:
-                if self._pending:
-                    self.accept_pending_as_history(self._active_layer)
-                return self.end_gesture()
-            return None
-        # Жест уже закрыт (например, отменён Ctrl+Z во время рисования),
-        # но сегменты могли накопиться — фиксируем их отдельной записью,
-        # чтобы мазок не слился со следующим.
+            result = None
+            self.begin_local_history_update()
+            try:
+                if self._gesture_depth > 0:
+                    if self._pending:
+                        self.accept_pending_as_history(self._active_layer)
+                    result = self.end_gesture()
+            finally:
+                self.end_local_history_update()
+            self._rebuild_preview()
+            self._submit_full_preview_render()
+            return result
         if self._active_layer in self._pending:
             return self.accept_pending_as_history(self._active_layer)
         return None
@@ -1467,6 +1593,11 @@ class ProcessingController(QObject):
         Флаг нужен внешним вызовам (кисть фона), которые меняют документ
         напрямую и обязаны обновить изображение, не дублируя логику показа.
         """
+        # Новое состояние композиции отменяет устаревший полный рендер.
+        with self._full_render_cond:
+            self._full_render_generation += 1
+            self._full_render_pending = None
+            self._full_render_cond.notify_all()
         self._preview_stale = False
         if self._document is None:
             self._preview = None
