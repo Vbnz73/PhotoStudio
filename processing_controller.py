@@ -184,6 +184,9 @@ class ProcessingController(QObject):
         self._interactive_closing = False
         self._interactive_thread: Optional[threading.Thread] = None
         self._interactive_proxy_cache: Dict[str, tuple] = {}
+        # Кэш масштабированных мазков пластики: при движении кисти добавляем
+        # только новый сегмент, а не пересчитываем координаты всей истории.
+        self._warp_proxy_stroke_cache: Dict[Tuple[str, float, float], tuple] = {}
         self._interactive_render_ready.connect(
             self._on_interactive_render_ready,
             Qt.ConnectionType.QueuedConnection,
@@ -229,6 +232,7 @@ class ProcessingController(QObject):
             self._interactive_pending_task = None
             if clear_cache:
                 self._interactive_proxy_cache.clear()
+                self._warp_proxy_stroke_cache.clear()
 
     def wait_for_interactive_preview(self, timeout: float = 5.0) -> bool:
         """Дождаться завершения текущего фонового кадра предпросмотра (для тестов)."""
@@ -292,17 +296,32 @@ class ProcessingController(QObject):
         if self._document is None or self._before_after:
             return
         proxy_size = self._compute_proxy_size(self._document.canvas_size)
+        scale_x = proxy_size.width() / float(self._document.canvas_size.width())
+        scale_y = proxy_size.height() / float(self._document.canvas_size.height())
         layer_specs = []
         for layer in self._document.layers:
             if not layer.visible or layer.opacity <= 0:
                 continue
             lid = layer.layer_id
             committed = layer._metadata.get(RECIPE_KEY)
+            use_proxy_warp = (
+                self._interactive_kind == "warp"
+                and lid == self._active_layer
+            )
             if lid in self._pending:
-                effective = deepcopy(self._pending[lid])
+                # Во время пластики не копируем весь рецепт: его поля только
+                # читаются предпросмотром, а список мазков обслуживает отдельный кэш.
+                effective = (
+                    dict(self._pending[lid])
+                    if use_proxy_warp else deepcopy(self._pending[lid])
+                )
                 effective["geometry"] = self._committed_geometry(lid)
             else:
-                effective = deepcopy(committed) if committed else None
+                effective = (
+                    dict(committed)
+                    if committed and use_proxy_warp
+                    else deepcopy(committed) if committed else None
+                )
             pre_recipe = None
             dev_params = None
             proxy_recipe = None
@@ -313,10 +332,6 @@ class ProcessingController(QObject):
                 geom = effective.get("geometry")
                 warp = effective.get("warp")
                 retouch = effective.get("retouch")
-                use_proxy_warp = (
-                    self._interactive_kind == "warp"
-                    and lid == self._active_layer
-                )
                 if use_proxy_warp:
                     # Геометрию оставляем в полноразмерной базе, а пластику
                     # и ретушь активного слоя считаем уже на уменьшенной копии.
@@ -324,10 +339,8 @@ class ProcessingController(QObject):
                         key: value for key, value in effective.items()
                         if key not in ("develop", "warp", "retouch")
                     }
-                    proxy_recipe = self._scale_interactive_recipe(
-                        warp, retouch,
-                        proxy_size.width() / float(self._document.canvas_size.width()),
-                        proxy_size.height() / float(self._document.canvas_size.height()),
+                    proxy_recipe = self._scale_interactive_recipe_cached(
+                        lid, warp, retouch, scale_x, scale_y
                     )
                     if not is_neutral_geometry(geom):
                         pre_recipe = base_recipe
@@ -373,6 +386,59 @@ class ProcessingController(QObject):
                 self._interactive_thread = thread
                 thread.start()
             self._interactive_cond.notify()
+
+    def _scale_interactive_recipe_cached(
+        self, layer_id: str, warp, retouch, scale_x: float, scale_y: float
+    ):
+        """Масштабировать только новые сегменты текущего мазка пластики."""
+        result = {}
+        if not is_neutral_warp(warp):
+            source_strokes = warp.get("strokes", ())
+            key = (str(layer_id), float(scale_x), float(scale_y))
+            cached_source, cached_count, cached_scaled = self._warp_proxy_stroke_cache.get(
+                key, (None, 0, [])
+            )
+            # Список мазков при рисовании только дополняется. При замене списка
+            # или откате его длины кэш строится заново.
+            if cached_source is not source_strokes or len(source_strokes) < cached_count:
+                cached_count = 0
+                cached_scaled = []
+            scale_radius = max(0.001, (float(scale_x) * float(scale_y)) ** 0.5)
+            for stroke in source_strokes[cached_count:]:
+                cached_scaled.append({
+                    "x0": float(stroke["x0"]) * scale_x,
+                    "y0": float(stroke["y0"]) * scale_y,
+                    "x1": float(stroke["x1"]) * scale_x,
+                    "y1": float(stroke["y1"]) * scale_y,
+                    "radius": max(1.0, float(stroke.get("radius", 1.0)) * scale_radius),
+                    "strength": float(stroke.get("strength", 0.0)),
+                })
+            self._warp_proxy_stroke_cache[key] = (
+                source_strokes, len(source_strokes), cached_scaled
+            )
+            # Снимок списка отделён от кэша; элементы не изменяются рендерером.
+            scaled_warp = {
+                "strokes": list(cached_scaled),
+                "protection": [
+                    {
+                        "x": float(point["x"]) * scale_x,
+                        "y": float(point["y"]) * scale_y,
+                        "radius": max(1.0, float(point.get("radius", 1.0)) * scale_radius),
+                    }
+                    for point in warp.get("protection", ())
+                ],
+            }
+            result["warp"] = scaled_warp
+        if not is_neutral_retouch(retouch):
+            # Ретушь пока оставляем на проверенном пути без изменения поведения.
+            scaled_retouch = deepcopy(retouch)
+            scale_radius = max(0.001, (float(scale_x) * float(scale_y)) ** 0.5)
+            for stroke in scaled_retouch.get("strokes", ()):
+                stroke["x"] = float(stroke["x"]) * scale_x
+                stroke["y"] = float(stroke["y"]) * scale_y
+                stroke["radius"] = max(1.0, float(stroke.get("radius", 1.0)) * scale_radius)
+            result["retouch"] = scaled_retouch
+        return result or None
 
     @staticmethod
     def _scale_interactive_recipe(warp, retouch, scale_x: float, scale_y: float):
@@ -625,6 +691,7 @@ class ProcessingController(QObject):
         self._warp_open = False
         self._document = document
         self._pending = {}
+        self._warp_proxy_stroke_cache.clear()
         self._eraser_ceilings.clear()
         self._preview_doc_key = None
         self._preview_stale = False
@@ -701,6 +768,7 @@ class ProcessingController(QObject):
             self._suppress_history_preview -= 1
 
     def _on_history_changed(self, _history=None) -> None:
+        self._warp_proxy_stroke_cache.clear()
         if self._suppress_history_preview:
             self._preview_doc_key = None
             if not self._pending:
@@ -1650,6 +1718,7 @@ class ProcessingController(QObject):
         self.preview_changed.emit(result)
 
     def _touch(self) -> None:
+        self._warp_proxy_stroke_cache.clear()
         self.cancel_interactive_preview(clear_cache=False)
         self._rebuild_preview()
         self._emit_preview()
