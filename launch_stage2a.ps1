@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 
 $repoRoot = $PSScriptRoot
@@ -56,6 +56,22 @@ try {
 
     foreach ($relative in @('.venv\Scripts\python.exe', 'venv\Scripts\python.exe')) {
         Add-Candidate (Join-Path $repoRoot $relative) @() $relative
+    }
+
+    # Дополнительное готовое окружение можно указать явно.
+    if ($env:PHOTOSTUDIO_PYTHON) {
+        Add-Candidate $env:PHOTOSTUDIO_PYTHON @() 'PHOTOSTUDIO_PYTHON'
+    }
+
+    # Ищем существующие экспериментальные checkout PhotoStudio без привязки
+    # к конкретному имени папки или номеру Stage 1.
+    $experimentsRoot = 'Z:\PhotoStudio\02_Эксперименты'
+    if (Test-Path -LiteralPath $experimentsRoot -PathType Container) {
+        Get-ChildItem -LiteralPath $experimentsRoot -Directory -Filter 'PhotoStudio-stage1-*' |
+            Sort-Object LastWriteTime -Descending |
+            ForEach-Object {
+                Add-Candidate (Join-Path $_.FullName '.venv\Scripts\python.exe') @() 'окружение PhotoStudio из экспериментального checkout'
+            }
     }
 
     $pyCommand = Get-Command 'py.exe' -ErrorAction SilentlyContinue |
@@ -150,12 +166,12 @@ $details
         return $dialog.FileName
     }
 
-    $largeImage = Select-Photo 'Выберите БОЛЬШУЮ фотографию 5472 × 3648'
+    $largeImage = Select-Photo 'Выберите БОЛЬШУЮ фотографию (желательно от 10 Мп)'
     if (-not $largeImage) {
         Show-Message 'Выбор отменён. Бенчмарк не запускался.' 'Stage 2A' ([System.Windows.Forms.MessageBoxIcon]::Information)
         exit 0
     }
-    $smallImage = Select-Photo 'Выберите МАЛЕНЬКУЮ фотографию примерно 1200 × 800'
+    $smallImage = Select-Photo 'Выберите МАЛЕНЬКУЮ фотографию (например 1–3 Мп)'
     if (-not $smallImage) {
         Show-Message 'Выбор отменён. Бенчмарк не запускался.' 'Stage 2A' ([System.Windows.Forms.MessageBoxIcon]::Information)
         exit 0
@@ -178,11 +194,11 @@ def dimensions(path):
     return size.width(), size.height()
 large = dimensions(paths[0])
 small = dimensions(paths[1])
-if large != (5472, 3648):
-    raise RuntimeError(f'Большая фотография должна быть 5472×3648, выбрано {large[0]}×{large[1]}.')
-if not (1080 <= small[0] <= 1320 and 720 <= small[1] <= 880):
-    raise RuntimeError(f'Маленькая фотография должна быть примерно 1200×800 (±10%), выбрано {small[0]}×{small[1]}.')
-print(f'Большая: {large[0]}×{large[1]}; маленькая: {small[0]}×{small[1]}')
+if min(large) < 640 or min(small) < 640:
+    raise RuntimeError(f'Обе фотографии должны быть не меньше 640×640 по короткой стороне: large={large}, small={small}.')
+if large[0] * large[1] <= small[0] * small[1]:
+    raise RuntimeError(f'Первая фотография должна быть больше второй по числу пикселей: large={large}, small={small}.')
+print(f'Large: {large[0]}x{large[1]} ({large[0]*large[1]/1_000_000:.1f} MP); small: {small[0]}x{small[1]} ({small[0]*small[1]/1_000_000:.1f} MP)')
 '@
     $imageCheck = Invoke-Python $selectedPython @('-c', $sizeCheck, $largeImage, $smallImage)
     if ($imageCheck.ExitCode -ne 0) {

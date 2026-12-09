@@ -116,9 +116,18 @@ def _write_markdown_report(report, path):
             f"p95 {_format_ms(row['release_to_full_paint_ms']['p95_ms'])}, "
             f"max {_format_ms(row['release_to_full_paint_ms']['max_ms'])}",
             f"- Нарисованные preview-кадры за запуск: "
-            f"median {row['preview_frames_painted']['median_ms']:.1f}, "
-            f"p95 {row['preview_frames_painted']['p95_ms']:.1f}, "
-            f"max {row['preview_frames_painted']['max_ms']:.1f}",
+            + (
+                f"median {row['preview_frames_painted']['median_ms']:.1f}, "
+                f"p95 {row['preview_frames_painted']['p95_ms']:.1f}, "
+                f"max {row['preview_frames_painted']['max_ms']:.1f}"
+                if row["preview_frames_painted"]["count"] else "не измерялись в контрольном запуске"
+            ),
+            f"- Отброшено устаревших кадров: "
+            + (
+                f"median {row['preview_render_discarded']['median_ms']:.1f} из "
+                f"{row['preview_render_attempts']['median_ms']:.1f} попыток"
+                if row["preview_render_discarded"]["count"] else "не измерялось в контрольном запуске"
+            ),
             f"- Peak Working Set: median {_format_mib(row['memory_peak_working_set_bytes']['median_ms'])}, "
             f"p95 {_format_mib(row['memory_peak_working_set_bytes']['p95_ms'])}, "
             f"max {_format_mib(row['memory_peak_working_set_bytes']['max_ms'])}",
@@ -239,6 +248,10 @@ class _Trace:
         self.dimensions = None
         self.proxy_dimensions = None
         self.mouse_event_count = 0
+        # Явно считаем кадры, отброшенные из-за смены поколения во время рендера.
+        self.preview_render_attempts = 0
+        self.preview_render_discarded = 0
+        self.interactive_ready_callbacks = 0
 
     def append(self, target, value):
         with self.lock:
@@ -290,6 +303,9 @@ def _install_instrumentation(studio, controller_module, view_module, layer_modul
         if submitted is not None:
             trace.append(trace.queue_wait_ms, (started - submitted) / 1e6)
         result = original_render_task(self, gen, proxy_size, layer_specs)
+        trace.preview_render_attempts += 1
+        if result is None:
+            trace.preview_render_discarded += 1
         ended = time.perf_counter_ns()
         trace.append(trace.preview_build_ms, (ended - started) / 1e6)
         if result is not None and not result.isNull():
@@ -304,6 +320,7 @@ def _install_instrumentation(studio, controller_module, view_module, layer_modul
     original_ready = controller_module.ProcessingController._on_interactive_render_ready
 
     def measured_ready(self, gen, image):
+        trace.interactive_ready_callbacks += 1
         now = time.perf_counter_ns()
         built = trace.build_end_ns.get(gen)
         if built is not None:
@@ -394,7 +411,7 @@ def _install_instrumentation(studio, controller_module, view_module, layer_modul
 
     patch_method(studio.PhotoStudio, "_handle_processing_stroke", measured_stroke)
 
-    original_paint = view_module.PhotoView.paintEvent
+    original_paint = view_module.MarkupView.paintEvent
 
     def measured_paint(self, event):
         start = time.perf_counter_ns()
@@ -421,7 +438,7 @@ def _install_instrumentation(studio, controller_module, view_module, layer_modul
             trace.final_paint_ns = end
         return result
 
-    patch_method(view_module.PhotoView, "paintEvent", measured_paint)
+    patch_method(view_module.MarkupView, "paintEvent", measured_paint)
     return patches
 
 
@@ -444,7 +461,9 @@ def _run_worker(args):
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+    project_root = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(project_root))
+    sys.path.insert(0, str(project_root / "tests"))
     import test_photo_export_ui as fixture
     from layer_interaction import document_to_view
     import processing_controller as controller_module
@@ -472,15 +491,8 @@ def _run_worker(args):
             raise ValueError(f"Cannot open image: {args.image}")
         image = image.convertToFormat(QImage.Format.Format_RGBA8888)
         actual = (int(image.width()), int(image.height()))
-        if args.size_name == "large" and actual != (5472, 3648):
-            raise ValueError(f"large image must be (5472, 3648), got {actual}")
-        if args.size_name == "small" and not (
-            1080 <= actual[0] <= 1320 and 720 <= actual[1] <= 880
-        ):
-            raise ValueError(
-                "small image should be approximately 1200x800 "
-                f"(within 10 percent), got {actual}"
-            )
+        if actual[0] < 640 or actual[1] < 480:
+            raise ValueError(f"image is too small for a meaningful UI benchmark: {actual}")
         trace.dimensions = [actual[0], actual[1]]
         pixmap = QPixmap.fromImage(image)
         window.original_pixmap = pixmap.copy()
@@ -609,7 +621,8 @@ def _run_worker(args):
             "image": trace.dimensions,
             "scenario": args.scenario,
             "moves_requested": moves,
-            "moves_handled": trace.mouse_event_count,
+            "moves_injected": cursor[0],
+            "moves_handled": trace.mouse_event_count if args.instrumented else None,
             "move_interval_ms": MOVE_INTERVAL_MS,
             "path_document_px": [
                 [round(start_doc.x(), 2), round(start_doc.y(), 2)],
@@ -649,7 +662,10 @@ def _run_worker(args):
                 "final_full_render_ms": list(trace.final_full_render_ms),
                 "preview_paint_interval_ms": list(trace.preview_paint_intervals_ms),
             },
-            "preview_frames_painted": trace.preview_frames,
+            "preview_frames_painted": trace.preview_frames if args.instrumented else None,
+            "preview_render_attempts": trace.preview_render_attempts if args.instrumented else None,
+            "preview_render_discarded": trace.preview_render_discarded if args.instrumented else None,
+            "interactive_ready_callbacks": trace.interactive_ready_callbacks if args.instrumented else None,
             "preview_fps_from_paint_intervals": (
                 1000.0 / statistics.median(trace.preview_paint_intervals_ms)
                 if trace.preview_paint_intervals_ms else 0.0
@@ -762,7 +778,13 @@ def _run_suite(args):
                 r["release_to_full_paint_ms"] for r in group
             ]),
             "preview_frames_painted": _summary([
-                r["preview_frames_painted"] for r in group
+                r.get("preview_frames_painted") for r in group
+            ]),
+            "preview_render_attempts": _summary([
+                r.get("preview_render_attempts") for r in group
+            ]),
+            "preview_render_discarded": _summary([
+                r.get("preview_render_discarded") for r in group
             ]),
             "memory_peak_working_set_bytes": _summary([
                 r["memory"]["process_peak_working_set_bytes"] for r in group
@@ -799,6 +821,7 @@ def _run_suite(args):
             "Peak counters are process-lifetime peaks; each scenario/repeat is isolated in a fresh worker process.",
             "Sampled current memory is sampled every 50 ms only in instrumented runs.",
             "Paint-event completion measures application painting, not physical monitor scan-out.",
+            "Instrumented runs count preview renders that return None because their generation became stale before completion.",
             "Control runs execute the same event schedule without diagnostic wrappers or memory sampling.",
         ],
     }
