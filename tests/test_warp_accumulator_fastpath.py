@@ -1,6 +1,8 @@
 import numpy as np
+from PySide6.QtGui import QImage
 
-from warp_engine import WarpAccumulator
+from develop_engine import qimage_to_rgba, rgba_to_qimage
+from warp_engine import WarpAccumulator, WarpEngine, _affected_region
 
 
 def _base_image(width=48, height=40):
@@ -124,3 +126,32 @@ def test_compact_coordinate_grids_and_int32_indices_are_pixel_exact():
     )
 
     assert np.array_equal(actual, expected)
+
+
+
+def test_partial_warp_result_writes_only_roi_and_preserves_source():
+    base = _base_image()
+    image = rgba_to_qimage(base)
+    recipe = {
+        "strokes": [
+            {"x0": 15.0, "y0": 13.0, "x1": 28.0, "y1": 22.0,
+             "radius": 8.0, "strength": 5.0}
+        ],
+        "protection": [],
+    }
+    region = _affected_region(recipe["strokes"], [], 48, 40)
+    assert region is not None
+    left, top, right, bottom = region
+
+    accumulator = WarpAccumulator(48, 40)
+    accumulator.add_strokes(recipe["strokes"], 0, 0, 48, 40)
+    expected_pixels = base.copy()
+    expected_pixels[top:bottom, left:right] = accumulator.apply_to_region(
+        base, left, top, right, bottom, 48, 40
+    )
+
+    actual = WarpEngine._apply_locked(image, recipe)
+
+    assert np.array_equal(qimage_to_rgba(actual), expected_pixels)
+    assert np.array_equal(qimage_to_rgba(image), base)
+    assert actual.format() == QImage.Format.Format_RGBA8888

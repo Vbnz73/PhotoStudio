@@ -182,6 +182,8 @@ class WarpAccumulator:
         y1 = np.clip(y0 + 1, 0, height - 1)
         x0 = np.clip(x0, 0, width - 1)
         y0 = np.clip(y0, 0, height - 1)
+        # NumPy повышает разность float32 и int32 до float64,
+        # сохраняя прежнюю точность билинейной интерполяции.
         fx = (mx - x0)[..., None]
         fy = (my - y0)[..., None]
         top_s = base_pixels[y0, x0] * (1.0 - fx) + base_pixels[y0, x1] * fx
@@ -404,13 +406,16 @@ class WarpEngine:
         if (left, top, right, bottom) == (0, 0, width, height):
             result = rgba_to_qimage(out)
         else:
-            # base_pixels уже содержит независимую полную копию RGBA.
-            # Повторный qimage_to_rgba(image) здесь делал ещё одну полную
-            # конвертацию/копию 12-мегапиксельного слоя на каждом кадре.
-            # Используем уже подготовленный массив и отделяем его для результата.
-            result_pixels = base_pixels.copy()
-            result_pixels[top:bottom, left:right] = out
-            result = rgba_to_qimage(result_pixels)
+            # Для частичного региона не создаём ещё две полноразмерные
+            # копии NumPy-массива. Копируем QImage (Qt делает detach при
+            # получении writable bits) и записываем только изменённый ROI.
+            result = image.convertToFormat(QImage.Format.Format_RGBA8888)
+            result_rows = np.frombuffer(
+                result.bits(), dtype=np.uint8, count=result.sizeInBytes()
+            ).reshape(height, result.bytesPerLine())
+            result_rows[top:bottom, left * 4:right * 4] = out.reshape(
+                bottom - top, (right - left) * 4
+            )
 
         acc._cached_result = result
         return result
