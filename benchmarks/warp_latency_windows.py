@@ -251,6 +251,7 @@ class _Trace:
         # Явно считаем кадры, отброшенные из-за смены поколения во время рендера.
         self.preview_render_attempts = 0
         self.preview_render_discarded = 0
+        self.preview_render_errors = []
         self.interactive_ready_callbacks = 0
 
     def append(self, target, value):
@@ -297,20 +298,25 @@ def _install_instrumentation(studio, controller_module, view_module, layer_modul
 
     original_render_task = controller_module.ProcessingController._render_interactive_task
 
-    def measured_render_task(self, gen, request_id, proxy_size, layer_specs):
+    def measured_render_task(self, gen, proxy_size, layer_specs):
+        # Сигнатура рендерера: (generation, proxy_size, layer_specs).
+        # Привязываем время завершения к самому QImage, а не request_id:
+        # worker может показать уже готовый кадр, пока следующий запрос ждёт.
         started = time.perf_counter_ns()
-        submitted = trace.submit_ns.get(request_id)
-        if submitted is not None:
-            trace.append(trace.queue_wait_ms, (started - submitted) / 1e6)
-        result = original_render_task(self, gen, proxy_size, layer_specs)
+        try:
+            result = original_render_task(self, gen, proxy_size, layer_specs)
+        except Exception as error:
+            trace.preview_render_attempts += 1
+            trace.preview_render_errors.append(repr(error))
+            print("Interactive preview render failed:", repr(error), flush=True)
+            raise
         trace.preview_render_attempts += 1
         if result is None:
             trace.preview_render_discarded += 1
         ended = time.perf_counter_ns()
         trace.append(trace.preview_build_ms, (ended - started) / 1e6)
         if result is not None and not result.isNull():
-            trace.image_key_to_gen[int(result.cacheKey())] = request_id
-            trace.build_end_ns[request_id] = ended
+            trace.build_end_ns[int(result.cacheKey())] = ended
             trace.proxy_dimensions = [int(result.width()), int(result.height())]
         return result
 
@@ -322,7 +328,7 @@ def _install_instrumentation(studio, controller_module, view_module, layer_modul
     def measured_ready(self, gen, request_id, image):
         trace.interactive_ready_callbacks += 1
         now = time.perf_counter_ns()
-        built = trace.build_end_ns.get(request_id)
+        built = trace.build_end_ns.get(int(image.cacheKey()))
         if built is not None:
             trace.append(trace.render_to_slot_ms, (now - built) / 1e6)
         previous_gen = trace.current_delivery_gen
@@ -339,7 +345,7 @@ def _install_instrumentation(studio, controller_module, view_module, layer_modul
 
     def measured_interactive_slot(self, image):
         start = time.perf_counter_ns()
-        gen = trace.image_key_to_gen.get(int(image.cacheKey()))
+        gen = trace.current_delivery_gen
         previous_gen = trace.active_view_gen
         trace.active_view_gen = gen
         try:
@@ -608,6 +614,11 @@ def _run_worker(args):
         if args.instrumented and trace.mouse_event_count != moves:
             raise RuntimeError(
                 f"Expected {moves} mouse-move callbacks, got {trace.mouse_event_count}"
+            )
+        if args.instrumented and trace.preview_render_errors:
+            raise RuntimeError(
+                "The interactive preview worker raised an exception: "
+                + "; ".join(trace.preview_render_errors)
             )
         if args.instrumented and trace.preview_render_attempts == 0:
             raise RuntimeError(

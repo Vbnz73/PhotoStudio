@@ -217,14 +217,22 @@ class InteractiveDevelopPreviewTests(unittest.TestCase):
         ctrl.interactive_preview_changed.connect(lambda image: frames.append(image))
         original_render = ctrl._render_interactive_task
         render_calls = []
+        first_render_started = threading.Event()
 
         def deliberately_slow_render(gen, proxy_size, layer_specs):
+            first_render_started.set()
             time.sleep(0.06)
             render_calls.append(gen)
             return original_render(gen, proxy_size, layer_specs)
 
         ctrl._render_interactive_task = deliberately_slow_render
-        for value in range(30):
+        first_x = 120.0
+        ctrl.add_warp_stroke(first_x, 800.0, first_x + 5.0, 800.0, 55.0, 24.0)
+        # Ensure the first request is already in flight before newer segments
+        # arrive. Its result must still be displayed while the latest request
+        # waits in the coalescing slot.
+        self.assertTrue(first_render_started.wait(timeout=2.0))
+        for value in range(1, 30):
             x = 120.0 + value * 3.0
             ctrl.add_warp_stroke(x, 800.0, x + 5.0, 800.0, 55.0, 24.0)
 
@@ -232,11 +240,10 @@ class InteractiveDevelopPreviewTests(unittest.TestCase):
         self.assertTrue(ctrl.wait_for_interactive_preview(timeout=8.0))
         self.app.processEvents()
 
-        # First in-flight request may finish stale, but the latest pending
-        # request must run and be the one delivered to the canvas.
-        self.assertGreaterEqual(len(render_calls), 1)
-        self.assertLessEqual(len(render_calls), 2)
-        self.assertGreaterEqual(len(frames), 1)
+        # The in-flight frame is shown even though a newer request is queued;
+        # the worker then renders and delivers the latest coalesced frame too.
+        self.assertEqual(len(render_calls), 2)
+        self.assertGreaterEqual(len(frames), 2)
         self.assertEqual(ctrl._interactive_request_id, latest_request)
 
     def test_warp_release_renders_full_resolution_off_gui_thread(self):

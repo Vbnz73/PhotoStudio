@@ -481,13 +481,16 @@ class ProcessingController(QObject):
                 gen, request_id, proxy_size, layer_specs = task
                 image = self._render_interactive_task(gen, proxy_size, layer_specs)
                 with self._interactive_cond:
-                    is_latest = (
+                    # Показываем завершившийся кадр текущего жизненного цикла,
+                    # даже если во время его расчёта уже накопился следующий
+                    # запрос. Worker последовательно покажет этот кадр, затем
+                    # последний ожидающий; отбрасывать каждый кадр при частом
+                    # движении мыши означало бы полностью лишить кисть preview.
+                    is_current_lifecycle = (
                         not self._interactive_closing
                         and gen == self._interactive_gen
-                        and request_id == self._interactive_request_id
-                        and self._interactive_pending_task is None
                     )
-                if image is not None and is_latest:
+                if image is not None and is_current_lifecycle:
                     try:
                         self._interactive_render_ready.emit(gen, request_id, image)
                     except RuntimeError:
@@ -580,9 +583,11 @@ class ProcessingController(QObject):
         return result
 
     def _on_interactive_render_ready(self, gen: int, request_id: int, image) -> None:
+        # request_id может отставать от последнего запроса: готовый кадр
+        # того же жизненного цикла всё равно полезен для отображения.
+        # Отмена/смена документа меняет gen и по-прежнему отсекает stale-кадры.
         if (
             gen != self._interactive_gen
-            or request_id != self._interactive_request_id
             or self._document is None
             or self._before_after
             or not self._interactive_dirty
