@@ -224,7 +224,10 @@ class WarpDeltaStep:
         host.write_recipe(self.layer_id, recipe)
 
     def bytes_used(self) -> int:
-        return 128 + 400 * (len(self.strokes) + len(self.protection))
+        # Account for Python recipe payload as well as the variable-size path.
+        point_count = sum(len(s.get("points", ())) for s in self.strokes)
+        return (128 + 256 * len(self.strokes) + 48 * point_count
+                + 128 * len(self.protection))
 
 
 class DocumentSnapshotStep:

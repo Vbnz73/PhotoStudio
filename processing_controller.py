@@ -163,9 +163,10 @@ class ProcessingController(QObject):
         self._history = DocumentHistory(self)
         self._history.add_listener(self._on_history_changed)
         self._gesture_depth = 0
-        # Жест одного мазка пластики: открыт, пока main штампует сегменты
-        # от нажатия до отпускания кнопки мыши (см. begin_warp_gesture).
+        # Один объект points-полилинии на весь жест mouse press→release.
+        # Draft изменяется в preview и фиксируется одной записью при отпускании.
         self._warp_open = False
+        self._warp_draft = None
         self._suppress_history_preview = 0
         # Интерактивный уменьшенный предпросмотр для ползунков проявки:
         # один слот (коалесценция без очереди) + номер поколения (отсев устаревших).
@@ -184,8 +185,8 @@ class ProcessingController(QObject):
         self._interactive_closing = False
         self._interactive_thread: Optional[threading.Thread] = None
         self._interactive_proxy_cache: Dict[str, tuple] = {}
-        # Кэш масштабированных мазков пластики: при движении кисти добавляем
-        # только новый сегмент, а не пересчитываем координаты всей истории.
+        # Кэш масштабированных мазков: во время жеста пересчитывается только
+        # изменяемая последняя полилиния, предыдущие завершённые пути переиспользуются.
         self._warp_proxy_stroke_cache: Dict[Tuple[str, float, float], tuple] = {}
         self._interactive_render_ready.connect(
             self._on_interactive_render_ready,
@@ -206,6 +207,10 @@ class ProcessingController(QObject):
         self._settle_timer.setSingleShot(True)
         self._settle_timer.setInterval(self.INTERACTIVE_SETTLE_MS)
         self._settle_timer.timeout.connect(self._flush_interactive_to_full)
+        self._warp_preview_last_submit = 0.0
+        self._warp_preview_timer = QTimer(self)
+        self._warp_preview_timer.setSingleShot(True)
+        self._warp_preview_timer.timeout.connect(self._submit_interactive_preview)
 
     # ---- интерактивный предпросмотр проявки ------------------------------
     def begin_interactive_preview(self, kind: str = "develop") -> None:
@@ -225,6 +230,7 @@ class ProcessingController(QObject):
     def cancel_interactive_preview(self, *, clear_cache: bool = False) -> None:
         """Отменить ожидающий интерактивный предпросмотр и отбросить устаревшие кадры."""
         self._settle_timer.stop()
+        self._warp_preview_timer.stop()
         self._interactive_dirty = False
         self._interactive_kind = "develop"
         with self._interactive_cond:
@@ -251,6 +257,7 @@ class ProcessingController(QObject):
     def shutdown_preview_worker(self, timeout: float = 2.0) -> None:
         """Корректно остановить фоновый поток интерактивного предпросмотра."""
         self._settle_timer.stop()
+        self._warp_preview_timer.stop()
         self._interactive_active = False
         self._interactive_dirty = False
         with self._interactive_cond:
@@ -295,6 +302,17 @@ class ProcessingController(QObject):
     def _submit_interactive_preview(self) -> None:
         if self._document is None or self._before_after:
             return
+        if self._interactive_kind == "warp":
+            # GEGL replays a complete stroke graph. Coalesce mouse events and
+            # cap proxy graph rebuilds at 20 fps; the worker always snapshots
+            # the latest complete points list, while the final render is exact.
+            import time
+            now = time.monotonic()
+            remaining = 0.05 - (now - self._warp_preview_last_submit)
+            if remaining > 0:
+                self._warp_preview_timer.start(max(1, int(remaining * 1000)))
+                return
+            self._warp_preview_last_submit = now
         proxy_size = self._compute_proxy_size(self._document.canvas_size)
         scale_x = proxy_size.width() / float(self._document.canvas_size.width())
         scale_y = proxy_size.height() / float(self._document.canvas_size.height())
@@ -390,7 +408,7 @@ class ProcessingController(QObject):
     def _scale_interactive_recipe_cached(
         self, layer_id: str, warp, retouch, scale_x: float, scale_y: float
     ):
-        """Масштабировать только новые сегменты текущего мазка пластики."""
+        """Масштабировать завершённый префикс и обновляемую точку текущего пути."""
         result = {}
         if not is_neutral_warp(warp):
             source_strokes = warp.get("strokes", ())
@@ -398,21 +416,31 @@ class ProcessingController(QObject):
             cached_source, cached_count, cached_scaled = self._warp_proxy_stroke_cache.get(
                 key, (None, 0, [])
             )
-            # Список мазков при рисовании только дополняется. При замене списка
-            # или откате его длины кэш строится заново.
-            if cached_source is not source_strokes or len(source_strokes) < cached_count:
-                cached_count = 0
+            if cached_source is source_strokes and len(source_strokes) >= cached_count:
+                # Completed paths are immutable; only the current final path
+                # changes on mouseMove, so retain the scaled prefix and rebuild it.
+                preserve = min(cached_count, len(source_strokes))
+                if preserve == len(source_strokes) and preserve:
+                    preserve -= 1
+                cached_scaled = list(cached_scaled[:preserve])
+            else:
+                preserve = 0
                 cached_scaled = []
             scale_radius = max(0.001, (float(scale_x) * float(scale_y)) ** 0.5)
-            for stroke in source_strokes[cached_count:]:
-                cached_scaled.append({
-                    "x0": float(stroke["x0"]) * scale_x,
-                    "y0": float(stroke["y0"]) * scale_y,
-                    "x1": float(stroke["x1"]) * scale_x,
-                    "y1": float(stroke["y1"]) * scale_y,
-                    "radius": max(1.0, float(stroke.get("radius", 1.0)) * scale_radius),
-                    "strength": float(stroke.get("strength", 0.0)),
-                })
+            for stroke in source_strokes[preserve:]:
+                scaled_stroke = deepcopy(stroke)
+                if stroke.get("points"):
+                    scaled_stroke["points"] = [
+                        [float(pt[0]) * scale_x, float(pt[1]) * scale_y]
+                        for pt in stroke["points"]
+                    ]
+                else:  # old saved x0/y0/x1/y1 recipes
+                    for key in ("x0", "x1"):
+                        scaled_stroke[key] = float(stroke[key]) * scale_x
+                    for key in ("y0", "y1"):
+                        scaled_stroke[key] = float(stroke[key]) * scale_y
+                scaled_stroke["radius"] = max(1.0, float(stroke.get("radius", 1.0)) * scale_radius)
+                cached_scaled.append(scaled_stroke)
             self._warp_proxy_stroke_cache[key] = (
                 source_strokes, len(source_strokes), cached_scaled
             )
@@ -448,10 +476,16 @@ class ProcessingController(QObject):
         if not is_neutral_warp(warp):
             scaled_warp = deepcopy(warp)
             for stroke in scaled_warp.get("strokes", ()):
-                for key in ("x0", "x1"):
-                    stroke[key] = float(stroke[key]) * scale_x
-                for key in ("y0", "y1"):
-                    stroke[key] = float(stroke[key]) * scale_y
+                if stroke.get("points"):
+                    stroke["points"] = [
+                        [float(pt[0]) * scale_x, float(pt[1]) * scale_y]
+                        for pt in stroke["points"]
+                    ]
+                else:
+                    for key in ("x0", "x1"):
+                        stroke[key] = float(stroke[key]) * scale_x
+                    for key in ("y0", "y1"):
+                        stroke[key] = float(stroke[key]) * scale_y
                 stroke["radius"] = max(1.0, float(stroke.get("radius", 1.0)) * scale_radius)
             for point in scaled_warp.get("protection", ()):
                 point["x"] = float(point["x"]) * scale_x
@@ -694,6 +728,7 @@ class ProcessingController(QObject):
         self._interactive_active = False
         self._gesture_depth = 0
         self._warp_open = False
+        self._warp_draft = None
         self._document = document
         self._pending = {}
         self._warp_proxy_stroke_cache.clear()
@@ -729,6 +764,7 @@ class ProcessingController(QObject):
         self._interactive_active = False
         self._gesture_depth = 0
         self._warp_open = False
+        self._warp_draft = None
         self._document = session.get("document")
         self._pending = {}
         self._preview = None
@@ -794,7 +830,11 @@ class ProcessingController(QObject):
         # Ctrl+Z во время рисования: открытый мазок фиксируется, а отмена
         # снимает ровно его последнюю запись; предыдущие записи не трогаются.
         # Без открытого жеста поведение не меняется.
-        self.finish_warp_gesture_if_open()
+        finished_warp = self.finish_warp_gesture_if_open()
+        if had_warp_gesture and finished_warp is None:
+            # Empty click/no-op consumes this shortcut; do not undo the prior
+            # completed action while a user still holds the current gesture.
+            return False
         if not had_warp_gesture:
             self.accept_pending_as_history()
         self.begin_local_history_update()
@@ -813,7 +853,10 @@ class ProcessingController(QObject):
         # Незаконченный мазок фиксируется до повтора; его запись сбрасывает
         # хвост повтора (хвост уже потерян при фиксации в undo), поэтому
         # повтор после фиксации мазка возврата не даёт.
-        self.finish_warp_gesture_if_open()
+        had_warp_gesture = self._warp_open
+        finished_warp = self.finish_warp_gesture_if_open()
+        if had_warp_gesture and finished_warp is None:
+            return False
         self.begin_local_history_update()
         try:
             changed = self._history.redo()
@@ -886,6 +929,8 @@ class ProcessingController(QObject):
         """Завершить жест пластики: снять прокси-кадры и записать мазок."""
         was_open = self._warp_open
         self._warp_open = False
+        draft = self._warp_draft
+        self._warp_draft = None
         if was_open:
             self._interactive_active = False
             self._interactive_kind = "develop"
@@ -894,6 +939,19 @@ class ProcessingController(QObject):
             self.begin_local_history_update()
             try:
                 if self._gesture_depth > 0:
+                    if draft is None or len(draft.get("points", ())) < 2:
+                        # Click/no movement is not a deformation; discard just the
+                        # transient draft recipe without disturbing previous edits.
+                        if self._active_layer in self._pending:
+                            pending = self._pending[self._active_layer]
+                            warp = pending.get("warp") or {}
+                            strokes = warp.get("strokes") or []
+                            if draft is not None and strokes and strokes[-1] is draft:
+                                strokes.pop()
+                            if not pending.get("warp", {}).get("strokes") and not pending.get("warp", {}).get("protection"):
+                                pending.pop("warp", None)
+                            if pending == default_recipe():
+                                self._pending.pop(self._active_layer, None)
                     if self._pending:
                         self.accept_pending_as_history(self._active_layer)
                     result = self.end_gesture()
@@ -906,10 +964,11 @@ class ProcessingController(QObject):
             return self.accept_pending_as_history(self._active_layer)
         return None
 
-    def finish_warp_gesture_if_open(self) -> None:
-        """Фиксировать незаконченный жест пластики, если он открыт (no-op иначе)."""
+    def finish_warp_gesture_if_open(self):
+        """Закрыть открытый жест и вернуть его пункт истории (None для пустого)."""
         if self._warp_open:
-            self.end_warp_gesture()
+            return self.end_warp_gesture()
+        return None
 
     def is_warp_gesture_open(self) -> bool:
         return bool(self._warp_open)
@@ -1424,6 +1483,7 @@ class ProcessingController(QObject):
         self._interactive_active = False
         self._gesture_depth = 0
         self._warp_open = False
+        self._warp_draft = None
         self._document = document
         self._pending = {}
         self._preview_doc_key = None
@@ -1861,7 +1921,48 @@ class ProcessingController(QObject):
             before_had_warp=before is not None and "warp" in before,
         )
 
+    def begin_warp_stroke(self, x, y, radius, strength) -> None:
+        """Начать один полилинейный мазок; последующие события добавляют точки."""
+        if not self._can_apply_image_processing(self._active_layer):
+            return
+        recipe = self._ensure_pending(self._active_layer)
+        warp = recipe.setdefault("warp", empty_warp())
+        stroke = {"points": [[float(x), float(y)]],
+                  "radius": float(radius), "strength": float(strength)}
+        warp.setdefault("strokes", []).append(stroke)
+        self._warp_draft = stroke
+        self._touch_warp_preview()
+
+    def add_warp_point(self, x, y) -> None:
+        """Добавить упорядоченную точку к текущему пользовательскому мазку."""
+        stroke = self._warp_draft
+        if not self._warp_open or stroke is None:
+            return
+        point = [float(x), float(y)]
+        if not stroke["points"] or point != stroke["points"][-1]:
+            stroke["points"].append(point)
+            self._touch_warp_preview()
+
+    def _touch_warp_preview(self) -> None:
+        if self._interactive_active and self._interactive_kind == "warp":
+            self._preview_stale = True
+            self._interactive_dirty = True
+            self._submit_interactive_preview()
+        else:
+            self._touch()
+
     def add_warp_stroke(self, x0, y0, x1, y1, radius, strength) -> None:
+        """Compatibility entry point for old callers supplying a mouse segment.
+
+        During an open gesture it appends the segment endpoint to a single stroke.
+        Outside a gesture it writes a one-segment legacy-format stroke, preserving
+        compatibility with callers and saved recipes from earlier PhotoStudio.
+        """
+        if self._warp_open:
+            if self._warp_draft is None:
+                self.begin_warp_stroke(x0, y0, radius, strength)
+            self.add_warp_point(x1, y1)
+            return
         if not self._can_apply_image_processing(self._active_layer):
             return
         recipe = self._ensure_pending(self._active_layer)
@@ -1870,11 +1971,6 @@ class ProcessingController(QObject):
             "x0": float(x0), "y0": float(y0), "x1": float(x1), "y1": float(y1),
             "radius": float(radius), "strength": float(strength),
         })
-        if self._interactive_active and self._interactive_kind == "warp":
-            self._preview_stale = True
-            self._interactive_dirty = True
-            self._submit_interactive_preview()
-            return
         self._touch()
 
     def add_warp_protection(self, x, y, radius) -> None:
@@ -2030,6 +2126,7 @@ class ProcessingController(QObject):
             # Открытый мазок пластики отменяется целиком, как и весь
             # предпросмотр: жест закрывается без записи.
             self._warp_open = False
+            self._warp_draft = None
             if self._gesture_depth > 0:
                 self.end_gesture()
         self._rebuild_preview()

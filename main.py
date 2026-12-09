@@ -9456,6 +9456,13 @@ class PhotoStudio(QMainWindow):
                 controller.begin_warp_gesture()
                 self._warp_gesture_active = True
                 controller.begin_interactive_preview(kind="warp")
+                if not section.warp_protect.isChecked():
+                    initial_strength = section.warp_strength.value()
+                    if event.modifiers() & Qt.KeyboardModifier.AltModifier:
+                        initial_strength = -initial_strength
+                    controller.begin_warp_stroke(
+                        point[0], point[1], section.warp_radius.value(), initial_strength
+                    )
             if controller.active_section() == "eraser":
                 # Один жест резинки = один пункт истории; начальная точка
                 # применяется сразу при нажатии (включая одиночный клик).
@@ -9527,9 +9534,13 @@ class PhotoStudio(QMainWindow):
             # (зеркало резинки): идентичность пикселей сохраняется, а после
             # Ctrl+Z во время рисования не создаётся мусорная запись.
             if phase != "end" or last != point:
-                section.dispatcher.brush_stroke(
-                    "warp", last[0], last[1], point[0], point[1],
-                    radius, strength, protect=protect)
+                if protect:
+                    # Защитная кисть остаётся набором отдельных круговых зон.
+                    section.dispatcher.brush_stroke(
+                        "warp", last[0], last[1], point[0], point[1],
+                        radius, strength, protect=True)
+                else:
+                    controller.add_warp_point(point[0], point[1])
         else:
             radius = section.retouch_radius.value()
             strength = section.retouch_strength.value()

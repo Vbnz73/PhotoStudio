@@ -185,13 +185,39 @@ class WarpGestureHistoryTests(unittest.TestCase):
         history = controller.history()
         self.assertEqual(history.labels(), ["Пластика"])
         self.assertEqual(history.index(), 1)
-        self.assertEqual(stroke_count(controller), 3)
+        self.assertEqual(stroke_count(controller), 1)
+        self.assertEqual(len(committed_recipe(controller)["warp"]["strokes"][0]["points"]), 4)
         self.assertFalse(controller.has_pending("working-image"))
         self.assertFalse(controller.is_warp_gesture_open())
         # Запись состоит из компактной дельты пластики, а не полной замены.
         for entry in history.entries():
             for step in entry.steps:
                 self.assertIsInstance(step, WarpDeltaStep)
+
+    def test_three_mouse_events_in_one_gesture_are_one_recipe_stroke(self):
+        controller, _ = make_controller()
+        controller.begin_warp_gesture()
+        controller.begin_warp_stroke(18.0, 22.0, 12.0, 18.0)
+        controller.add_warp_point(23.0, 24.0)
+        controller.add_warp_point(28.0, 26.0)
+        controller.end_warp_gesture()
+        self.assertEqual(stroke_count(controller), 1)
+        path = committed_recipe(controller)["warp"]["strokes"][0]
+        self.assertEqual(path["points"], [[18.0, 22.0], [23.0, 24.0], [28.0, 26.0]])
+        self.assertEqual(controller.history().labels(), ["Пластика"])
+        self.assertEqual(controller.history().index(), 1)
+
+    def test_empty_click_undo_does_not_undo_previous_stroke(self):
+        controller, _ = make_controller()
+        gesture(controller, segments=2)
+        before = snapshot(controller)
+        controller.begin_warp_gesture()
+        controller.begin_warp_stroke(40.0, 30.0, 12.0, 18.0)
+        self.assertFalse(controller.undo())
+        self.assertFalse(controller.is_warp_gesture_open())
+        self.assertEqual(stroke_count(controller), 1)
+        self.assertEqual(controller.history().index(), 1)
+        self.assertTrue(np.array_equal(before, snapshot(controller)))
 
     def test_three_gestures_three_entries(self):
         controller, _ = make_controller()
@@ -200,7 +226,7 @@ class WarpGestureHistoryTests(unittest.TestCase):
         history = controller.history()
         self.assertEqual(history.labels(), ["Пластика"] * 3)
         self.assertEqual(history.index(), 3)
-        self.assertEqual(stroke_count(controller), 6)
+        self.assertEqual(stroke_count(controller), 3)
 
     # ---- критерии 2 и 3 -------------------------------------------------
 
@@ -208,14 +234,14 @@ class WarpGestureHistoryTests(unittest.TestCase):
         controller, _ = make_controller()
         for k in range(3):
             gesture(controller, segments=2, shift=k * 12.0)
-        self.assertEqual(stroke_count(controller), 6)
-
-        self.assertTrue(controller.undo())
-        self.assertEqual(stroke_count(controller), 4)
-        self.assertEqual(controller.history().index(), 2)
+        self.assertEqual(stroke_count(controller), 3)
 
         self.assertTrue(controller.undo())
         self.assertEqual(stroke_count(controller), 2)
+        self.assertEqual(controller.history().index(), 2)
+
+        self.assertTrue(controller.undo())
+        self.assertEqual(stroke_count(controller), 1)
         self.assertEqual(controller.history().index(), 1)
 
         self.assertTrue(controller.undo())
@@ -224,11 +250,11 @@ class WarpGestureHistoryTests(unittest.TestCase):
         self.assertIsNone(committed_recipe(controller))
 
         self.assertTrue(controller.redo())
+        self.assertEqual(stroke_count(controller), 1)
+        self.assertTrue(controller.redo())
         self.assertEqual(stroke_count(controller), 2)
         self.assertTrue(controller.redo())
-        self.assertEqual(stroke_count(controller), 4)
-        self.assertTrue(controller.redo())
-        self.assertEqual(stroke_count(controller), 6)
+        self.assertEqual(stroke_count(controller), 3)
         self.assertEqual(controller.history().labels(), ["Пластика"] * 3)
         self.assertFalse(controller.history().can_redo())
         self.assertFalse(controller.redo())
@@ -259,7 +285,7 @@ class WarpGestureHistoryTests(unittest.TestCase):
         redone = snapshot(controller)
         self.assertTrue(np.array_equal(after_all, redone),
                         "после повтора рендер не совпал с состоянием до отмены")
-        self.assertEqual(stroke_count(controller), 12)
+        self.assertEqual(stroke_count(controller), 6)
 
         # Повторный цикл — стабильность повторных последовательностей.
         for _ in range(6):
@@ -274,33 +300,33 @@ class WarpGestureHistoryTests(unittest.TestCase):
         for k in range(3):
             gesture(controller, segments=2, shift=k * 12.0)
         self.assertTrue(controller.undo())
-        self.assertEqual(stroke_count(controller), 4)
+        self.assertEqual(stroke_count(controller), 2)
         self.assertTrue(controller.history().can_redo())
 
         gesture(controller, segments=2, shift=99.0)
         history = controller.history()
         # Отменённые мазки не вернулись: отредактированный мазок в конце.
-        self.assertEqual(stroke_count(controller), 6)
+        self.assertEqual(stroke_count(controller), 3)
         self.assertEqual(history.labels(), ["Пластика"] * 3)
         self.assertFalse(history.can_redo())
         self.assertFalse(controller.redo())
-        self.assertEqual(stroke_count(controller), 6)
+        self.assertEqual(stroke_count(controller), 3)
 
         # Отмена после нового мазка снимает только его.
         self.assertTrue(controller.undo())
-        self.assertEqual(stroke_count(controller), 4)
+        self.assertEqual(stroke_count(controller), 2)
 
     def test_jump_to_history_among_strokes(self):
         controller, _ = make_controller()
         for k in range(4):
             gesture(controller, segments=2, shift=k * 12.0)
         self.assertTrue(controller.jump_to_history(2))
-        self.assertEqual(stroke_count(controller), 4)
+        self.assertEqual(stroke_count(controller), 2)
         self.assertEqual(controller.history().index(), 2)
         self.assertTrue(controller.jump_to_history(4))
-        self.assertEqual(stroke_count(controller), 8)
+        self.assertEqual(stroke_count(controller), 4)
         self.assertTrue(controller.jump_to_history(1))
-        self.assertEqual(stroke_count(controller), 2)
+        self.assertEqual(stroke_count(controller), 1)
         # Прыжок не удаляет записи: полный список меток сохраняется.
         self.assertEqual(controller.history().labels(), ["Пластика"] * 4)
         self.assertEqual(active_labels(controller), ["Пластика"])
@@ -312,19 +338,19 @@ class WarpGestureHistoryTests(unittest.TestCase):
         # Два завершённых мазка.
         gesture(controller, segments=2, shift=0.0)
         gesture(controller, segments=2, shift=20.0)
-        self.assertEqual(stroke_count(controller), 4)
+        self.assertEqual(stroke_count(controller), 2)
 
         # Третий мазок начат, но не завершён (кнопка мыши ещё нажата).
         controller.begin_warp_gesture()
         stroke(controller, segments=3, shift=40.0)
-        self.assertEqual(stroke_count(controller), 4)  # pending, не в документе
+        self.assertEqual(stroke_count(controller), 2)  # pending мазок не закреплён
 
         # Один Ctrl+Z: жест завершается, отменяется ровно он.
         self.assertTrue(controller.undo())
         self.assertFalse(controller.is_warp_gesture_open())
         self.assertEqual(controller.history().index(), 2)
         self.assertEqual(active_labels(controller), ["Пластика"] * 2)
-        self.assertEqual(stroke_count(controller), 4,
+        self.assertEqual(stroke_count(controller), 2,
                          "предыдущие мазки должны остаться нетронутыми")
         self.assertTrue(controller.history().can_undo())
 
@@ -332,12 +358,12 @@ class WarpGestureHistoryTests(unittest.TestCase):
         self.assertIsNone(controller.end_warp_gesture())
         self.assertEqual(controller.history().index(), 2)
         self.assertEqual(active_labels(controller), ["Пластика"] * 2)
-        self.assertEqual(stroke_count(controller), 4)
+        self.assertEqual(stroke_count(controller), 2)
 
         # Красный хвост после Ctrl+Z сохранён: повтор возвращает мазок целиком.
         self.assertTrue(controller.redo())
         self.assertEqual(controller.history().index(), 3)
-        self.assertEqual(stroke_count(controller), 7)
+        self.assertEqual(stroke_count(controller), 3)
         self.assertEqual(controller.history().labels(), ["Пластика"] * 3)
 
     def test_api_stamps_without_gesture_commit_as_own_entry(self):
@@ -358,13 +384,13 @@ class WarpGestureHistoryTests(unittest.TestCase):
         history = controller.history()
         self.assertEqual(active_labels(controller), ["Пластика", "Пластика"])
         self.assertEqual(history.index(), 2)
-        self.assertEqual(stroke_count(controller), 4)
+        self.assertEqual(stroke_count(controller), 3)
         self.assertFalse(history.can_redo())
 
         self.assertTrue(controller.undo())
-        self.assertEqual(stroke_count(controller), 2)
+        self.assertEqual(stroke_count(controller), 1)
         self.assertTrue(controller.redo())
-        self.assertEqual(stroke_count(controller), 4)
+        self.assertEqual(stroke_count(controller), 3)
 
     # ---- критерий 7: инструменты, вкладки, сессия, проект ---------------
 
@@ -377,7 +403,7 @@ class WarpGestureHistoryTests(unittest.TestCase):
         controller.set_active_tool(None)
         self.assertFalse(controller.is_warp_gesture_open())
         self.assertEqual(controller.history().labels(), ["Пластика"] * 2)
-        self.assertEqual(stroke_count(controller), 4)
+        self.assertEqual(stroke_count(controller), 2)
         self.assertFalse(controller.has_pending("working-image"))
 
         # Повторное переключение ничего не добавляет.
@@ -393,7 +419,7 @@ class WarpGestureHistoryTests(unittest.TestCase):
         controller.set_active_section("eraser")
         self.assertFalse(controller.is_warp_gesture_open())
         self.assertEqual(controller.history().labels(), ["Пластика"] * 2)
-        self.assertEqual(stroke_count(controller), 4)
+        self.assertEqual(stroke_count(controller), 2)
 
         controller.set_active_section("warp")
         self.assertEqual(controller.history().index(), 2)
@@ -409,12 +435,12 @@ class WarpGestureHistoryTests(unittest.TestCase):
         history = restored.history()
         self.assertEqual(history.labels(), ["Пластика"] * 2)
         self.assertEqual(history.index(), 2)
-        self.assertEqual(stroke_count(restored), 4)
+        self.assertEqual(stroke_count(restored), 2)
         # История работает и после восстановления сессии.
         self.assertTrue(restored.undo())
-        self.assertEqual(stroke_count(restored), 2)
+        self.assertEqual(stroke_count(restored), 1)
         self.assertTrue(restored.redo())
-        self.assertEqual(stroke_count(restored), 4)
+        self.assertEqual(stroke_count(restored), 2)
 
     def test_project_save_reopen_keeps_result_and_history_works(self):
         controller, doc = make_controller()
@@ -431,7 +457,7 @@ class WarpGestureHistoryTests(unittest.TestCase):
         # Результат пластики в рецепте переживает переоткрытие (бит-в-бит).
         fresh = ProcessingController()
         fresh.set_document(reopened)
-        self.assertEqual(stroke_count(fresh), 4)
+        self.assertEqual(stroke_count(fresh), 2)
         self.assertTrue(np.array_equal(before, snapshot(fresh)),
                         "после переоткрытия рендер не совпал")
         # Формат проекта не меняется: история на диск по-прежнему не пишется.
@@ -440,11 +466,11 @@ class WarpGestureHistoryTests(unittest.TestCase):
         # Новый мазок после открытия создаёт запись и отменяется/повторяется.
         gesture(fresh, segments=1)
         self.assertEqual(fresh.history().labels(), ["Пластика"])
-        self.assertEqual(stroke_count(fresh), 5)
+        self.assertEqual(stroke_count(fresh), 3)
         self.assertTrue(fresh.undo())
-        self.assertEqual(stroke_count(fresh), 4)
+        self.assertEqual(stroke_count(fresh), 2)
         self.assertTrue(fresh.redo())
-        self.assertEqual(stroke_count(fresh), 5)
+        self.assertEqual(stroke_count(fresh), 3)
 
     def test_legacy_api_without_gesture_keeps_pending_semantics(self):
         # Прямые вызовы add_warp_stroke без жеста (внутренний API, обвязка
@@ -516,7 +542,7 @@ class WarpGestureHistoryTests(unittest.TestCase):
         for k in range(30):
             gesture(controller, segments=2, shift=(k % 10) * 6.0 + k * 0.5)
         self.assertEqual(controller.history().labels(), ["Пластика"] * 30)
-        self.assertEqual(stroke_count(controller), 60)
+        self.assertEqual(stroke_count(controller), 30)
         after_all = snapshot(controller)
         self.assertTrue(np.array_equal(
             after_all, snapshot_without_warp_cache(controller)))
@@ -529,11 +555,11 @@ class WarpGestureHistoryTests(unittest.TestCase):
 
         for _ in range(30):
             self.assertTrue(controller.redo())
-        self.assertEqual(stroke_count(controller), 60)
+        self.assertEqual(stroke_count(controller), 30)
         self.assertTrue(np.array_equal(after_all, snapshot(controller)))
 
         self.assertTrue(controller.jump_to_history(15))
-        self.assertEqual(stroke_count(controller), 30)
+        self.assertEqual(stroke_count(controller), 15)
         mid = snapshot(controller)
         self.assertTrue(np.array_equal(mid, snapshot_without_warp_cache(controller)))
 
@@ -543,9 +569,9 @@ class WarpGestureHistoryTests(unittest.TestCase):
         # Новый мазок после прыжка в конец: запись растёт, рендер меняется.
         gesture(controller, segments=1, shift=77.0)
         self.assertEqual(controller.history().labels(), ["Пластика"] * 31)
-        self.assertEqual(stroke_count(controller), 61)
+        self.assertEqual(stroke_count(controller), 31)
         self.assertTrue(controller.undo())
-        self.assertEqual(stroke_count(controller), 60)
+        self.assertEqual(stroke_count(controller), 30)
         self.assertTrue(np.array_equal(after_all, snapshot(controller)))
 
 

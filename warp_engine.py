@@ -18,7 +18,17 @@ from copy import deepcopy
 from threading import RLock
 
 import numpy as np
+import os
+import logging
 from PySide6.QtGui import QImage
+
+_LOG = logging.getLogger(__name__)
+_gegl_fallback_logged = False
+
+
+def _gegl_selected() -> bool:
+    return os.environ.get("PHOTOSTUDIO_WARP_BACKEND", "legacy").strip().lower() == "gegl"
+
 
 from develop_engine import qimage_to_rgba, rgba_to_qimage
 
@@ -72,10 +82,7 @@ class WarpAccumulator:
             return False
         for i, old in enumerate(self.applied_strokes):
             new = new_strokes[i]
-            if (old.get("x0") != new.get("x0") or old.get("y0") != new.get("y0")
-                    or old.get("x1") != new.get("x1") or old.get("y1") != new.get("y1")
-                    or old.get("radius") != new.get("radius")
-                    or old.get("strength") != new.get("strength")):
+            if old != new:
                 return False
         return True
 
@@ -97,6 +104,24 @@ class WarpAccumulator:
         self.applied_strokes, и накапливает их в self.disp_x / self.disp_y.
         """
         for stroke in new_strokes[len(self.applied_strokes):]:
+            if stroke.get("points"):
+                points = np.asarray(stroke["points"], dtype=np.float32).reshape(-1, 2)
+                radius = max(1.0, float(stroke.get("radius", 40.0)))
+                strength = float(stroke.get("strength", 20.0))
+                min_x = max(0, int(np.floor(points[:, 0].min() - radius)) - left)
+                max_x = min(self.width, int(np.ceil(points[:, 0].max() + radius)) + 1 - left)
+                min_y = max(0, int(np.floor(points[:, 1].min() - radius)) - top)
+                max_y = min(self.height, int(np.ceil(points[:, 1].max() + radius)) + 1 - top)
+                if max_x > min_x and max_y > min_y and len(points) >= 2:
+                    yy, xx = np.mgrid[min_y:max_y, min_x:max_x].astype(np.float32)
+                    xx += left; yy += top
+                    dx, dy = _polyline_displacement(xx, yy, points, radius, strength)
+                    self.disp_x[min_y:max_y, min_x:max_x] += dx
+                    self.disp_y[min_y:max_y, min_x:max_x] += dy
+                    if strength and (np.any(dx != 0.0) or np.any(dy != 0.0)):
+                        self._has_displacement = True
+                self.applied_strokes.append(deepcopy(stroke))
+                continue
             x0 = float(stroke["x0"])
             y0 = float(stroke["y0"])
             x1 = float(stroke["x1"])
@@ -207,6 +232,27 @@ _warp_accumulator_cache: Optional[WarpAccumulator] = None
 _warp_cache_key: Optional[Tuple[int, str]] = None
 
 
+def _polyline_displacement(xx, yy, points, radius, strength):
+    """One force field per polyline; collinear event subdivisions do not add force."""
+    shape = np.broadcast_shapes(np.shape(xx), np.shape(yy))
+    best_dist = np.full(shape, np.inf, dtype=np.float32)
+    best_x = np.zeros(shape, dtype=np.float32)
+    best_y = np.zeros(shape, dtype=np.float32)
+    pts = np.asarray(points, dtype=np.float32).reshape(-1, 2)
+    for a, b in zip(pts[:-1], pts[1:]):
+        vx, vy = float(b[0] - a[0]), float(b[1] - a[1])
+        length = float(np.hypot(vx, vy))
+        if length <= 1e-6:
+            continue
+        dist, _, _ = _segment_distance(xx, yy, float(a[0]), float(a[1]),
+                                       float(b[0]), float(b[1]))
+        take = dist < best_dist
+        best_dist[take] = dist[take]
+        best_x[take], best_y[take] = vx / length, vy / length
+    amount = float(strength) * np.clip(1.0 - best_dist / max(1.0, float(radius)), 0.0, 1.0) ** 2
+    return best_x * amount, best_y * amount
+
+
 def _segment_distance(xx, yy, x0, y0, x1, y1):
     """Расстояние от точек сетки до отрезка (x0,y0)-(x1,y1)."""
     vx, vy = x1 - x0, y1 - y0
@@ -227,10 +273,18 @@ def _affected_region(strokes, protection, width, height):
     boxes = []
     for stroke in strokes:
         radius = max(1.0, float(stroke.get("radius", 40.0)))
-        x0, y0 = float(stroke["x0"]), float(stroke["y0"])
-        x1, y1 = float(stroke["x1"]), float(stroke["y1"])
-        boxes.append((min(x0, x1) - radius, min(y0, y1) - radius,
-                      max(x0, x1) + radius, max(y0, y1) + radius))
+        if stroke.get("points"):
+            points = np.asarray(stroke["points"], dtype=np.float32).reshape(-1, 2)
+            if len(points):
+                boxes.append((float(points[:, 0].min()) - radius,
+                              float(points[:, 1].min()) - radius,
+                              float(points[:, 0].max()) + radius,
+                              float(points[:, 1].max()) + radius))
+        else:
+            x0, y0 = float(stroke["x0"]), float(stroke["y0"])
+            x1, y1 = float(stroke["x1"]), float(stroke["y1"])
+            boxes.append((min(x0, x1) - radius, min(y0, y1) - radius,
+                          max(x0, x1) + radius, max(y0, y1) + radius))
     for area in protection:
         radius = max(1.0, float(area.get("radius", 40.0)))
         cx, cy = float(area["x"]), float(area["y"])
@@ -265,6 +319,16 @@ def warp_displacement(xx: np.ndarray, yy: np.ndarray, recipe: Optional[Dict]):
     max_gy = float(yy_f.max())
 
     for stroke in recipe.get("strokes", ()):
+        if stroke.get("points"):
+            points = np.asarray(stroke["points"], dtype=np.float32).reshape(-1, 2)
+            if len(points) >= 2:
+                radius = max(1.0, float(stroke.get("radius", 40.0)))
+                strength = float(stroke.get("strength", 20.0))
+                if (points[:, 0].max() + radius >= min_gx and points[:, 0].min() - radius <= max_gx
+                        and points[:, 1].max() + radius >= min_gy and points[:, 1].min() - radius <= max_gy):
+                    dx, dy = _polyline_displacement(xx_f, yy_f, points, radius, strength)
+                    disp_x += dx; disp_y += dy
+            continue
         x0 = float(stroke["x0"])
         y0 = float(stroke["y0"])
         x1 = float(stroke["x1"])
@@ -311,6 +375,31 @@ def warp_source_coords(xx: np.ndarray, yy: np.ndarray, recipe: Optional[Dict],
     """
     xx_f = np.asarray(xx, dtype=np.float32)
     yy_f = np.asarray(yy, dtype=np.float32)
+    recipe_strokes = (recipe or {}).get("strokes", ())
+    if (_gegl_selected() and recipe_strokes and all(
+            stroke.get("points") for stroke in recipe_strokes)):
+        try:
+            from gegl_warp_backend import displacement_for_recipe
+            field = displacement_for_recipe(recipe, int(width), int(height))
+            qx = np.clip(xx_f, 0.0, float(max(0, int(width) - 1)))
+            qy = np.clip(yy_f, 0.0, float(max(0, int(height) - 1)))
+            x0 = np.floor(qx).astype(np.int32); y0 = np.floor(qy).astype(np.int32)
+            x1 = np.minimum(x0 + 1, int(width) - 1)
+            y1 = np.minimum(y0 + 1, int(height) - 1)
+            fx = (qx - x0)[..., None]; fy = (qy - y0)[..., None]
+            top = field[y0, x0] * (1.0 - fx) + field[y0, x1] * fx
+            bottom = field[y1, x0] * (1.0 - fx) + field[y1, x1] * fx
+            sampled = top * (1.0 - fy) + bottom * fy
+            delta_x = sampled[..., 0]
+            delta_y = sampled[..., 1]
+            moved = (delta_x != 0.0) | (delta_y != 0.0)
+            return ((xx_f + delta_x).astype(np.float32, copy=False),
+                    (yy_f + delta_y).astype(np.float32, copy=False), moved)
+        except Exception as exc:
+            global _gegl_fallback_logged
+            if not _gegl_fallback_logged:
+                _LOG.warning("GEGL displacement field unavailable; using legacy coordinates: %s", exc)
+                _gegl_fallback_logged = True
     disp_x, disp_y = warp_displacement(xx_f, yy_f, recipe)
     moved = (disp_x != 0.0) | (disp_y != 0.0)
     if not np.any(moved):
@@ -345,6 +434,29 @@ class WarpEngine:
 
     @staticmethod
     def apply(image: QImage, recipe: Optional[Dict]) -> QImage:
+        global _gegl_fallback_logged
+        if is_neutral_warp(recipe):
+            return image
+        recipe_strokes = (recipe or {}).get("strokes", ())
+        # Never reinterpret historical segment recipes through a newer graph.
+        # Mixed recipes stay on the legacy engine as a whole, preserving order
+        # and exact old-file behavior.
+        use_gegl = (_gegl_selected() and bool(recipe_strokes) and all(
+            stroke.get("points") for stroke in recipe_strokes
+        ))
+        if use_gegl:
+            try:
+                from gegl_warp_backend import availability, process_rgba
+                ready, detail = availability()
+                if not ready:
+                    raise RuntimeError(detail)
+                rgba = qimage_to_rgba(image)
+                out, _field = process_rgba(rgba, recipe)
+                return rgba_to_qimage(out)
+            except Exception as exc:
+                if not _gegl_fallback_logged:
+                    _LOG.warning("GEGL Warp unavailable; using compatible CPU warp backend: %s", exc)
+                    _gegl_fallback_logged = True
         with _warp_lock:
             return WarpEngine._apply_locked(image, recipe)
 
@@ -426,10 +538,8 @@ def _warp_recipe_fingerprint(strokes: List[Dict],
     """Лёгкий отпечаток рецепта пластики для ключа кэша."""
     parts = []
     for s in strokes:
-        parts.append(
-            f"S:{s.get('x0')},{s.get('y0')},{s.get('x1')},{s.get('y1')}"
-            f":{s.get('radius')}:{s.get('strength')}"
-        )
+        parts.append(f"S:{s.get('points', (s.get('x0'), s.get('y0'), s.get('x1'), s.get('y1')))}"
+                     f":{s.get('radius')}:{s.get('strength')}")
     for p in protection:
         parts.append(f"P:{p.get('x')},{p.get('y')}:{p.get('radius')}")
     return "|".join(parts)
