@@ -198,6 +198,30 @@ class OnedirVerifierAndPackagerTests(unittest.TestCase):
                 self.assertIn("PhotoStudio/_internal/formats_ru.json", names)
                 self.assertIn("PhotoStudio/_internal/face_landmarker.task", names)
 
+    def test_gegl_runtime_is_warning_by_default_and_required_for_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = _make_valid_onedir_bundle(Path(tmp))
+            report = verify_onedir_build.verify_onedir_bundle(bundle)
+            self.assertTrue(report.passed, report.format_text())
+            self.assertTrue(any("GEGL runtime отсутствует" in item for item in report.warnings))
+            strict = verify_onedir_build.verify_onedir_bundle(
+                bundle, require_gegl_runtime=True
+            )
+            self.assertFalse(strict.passed)
+            self.assertTrue(any("GEGL runtime отсутствует" in item for item in strict.errors))
+
+            runtime = bundle / "_internal" / "gegl-runtime"
+            (runtime / "bin").mkdir(parents=True)
+            (runtime / "bin" / "photostudio_gegl_warp.dll").write_bytes(b"test")
+            (runtime / "lib" / "gegl-0.4").mkdir(parents=True)
+            (runtime / "lib" / "babl-0.1").mkdir(parents=True)
+            (runtime / "LICENSES").mkdir()
+            (runtime / "runtime-manifest.json").write_text("{}", encoding="utf-8")
+            strict = verify_onedir_build.verify_onedir_bundle(
+                bundle, require_gegl_runtime=True
+            )
+            self.assertTrue(strict.passed, strict.format_text())
+
     def test_verifier_detects_missing_items_and_forbidden_mediapipe(self):
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _make_valid_onedir_bundle(Path(tmp))

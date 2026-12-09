@@ -13,7 +13,7 @@ from photo_document import PhotoDocument, PhotoLayer, CompositeRenderer
 from processing_controller import ProcessingController
 from markup_view import MarkupView
 from warp_engine import WarpEngine
-import warp_engine
+import gegl_warp_backend as gegl_backend
 
 
 def image():
@@ -65,10 +65,13 @@ class OptimizationsRegression(unittest.TestCase):
             self.assertEqual(count, render.call_count)
         c.shutdown_preview_worker()
 
-    def test_incremental_warp_matches_fresh_and_protection(self):
+    def test_sequential_gegl_warp_is_deterministic_and_protected(self):
+        available, detail = gegl_backend.availability()
+        if not available:
+            self.skipTest("GEGL ABI v2 runtime unavailable: " + detail)
         src = image()
-        a = dict(x0=10, y0=25, x1=24, y1=25, radius=9, strength=8)
-        b = dict(x0=20, y0=25, x1=36, y1=25, radius=9, strength=7)
+        a = {"points": [[10, 25], [24, 25]], "radius": 9, "strength": 8}
+        b = {"points": [[20, 25], [36, 25]], "radius": 9, "strength": 7}
         protection = [dict(x=25, y=25, radius=4)]
         first = {'strokes': [a], 'protection': protection}
         one = WarpEngine.apply(src, first)
@@ -80,11 +83,9 @@ class OptimizationsRegression(unittest.TestCase):
                     {'strokes': [dict(a, strength=3), b], 'protection': protection},
                     first, {'strokes': [a, b], 'protection': []}, both]
         for recipe in variants:
-            cached = qimage_to_rgba(WarpEngine.apply(src, recipe))
-            warp_engine._warp_accumulator_cache = None
-            warp_engine._warp_cache_key = None
-            fresh = qimage_to_rgba(WarpEngine.apply(src, deepcopy(recipe)))
-            np.testing.assert_array_equal(cached, fresh)
+            first_render = qimage_to_rgba(WarpEngine.apply(src, recipe))
+            repeated_render = qimage_to_rgba(WarpEngine.apply(src, deepcopy(recipe)))
+            np.testing.assert_array_equal(first_render, repeated_render)
 
     def test_getter_and_composite_color(self):
         img = image()

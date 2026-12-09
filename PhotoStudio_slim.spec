@@ -71,12 +71,31 @@ def _collect_vcruntime_dlls() -> list[tuple[str, str]]:
 
 _SPEC_DIR = os.path.dirname(os.path.abspath(SPEC))
 _EXTRA_DLLS = _collect_vcruntime_dlls()
+_GEGL_RUNTIME_ROOT = os.environ.get(
+    "PHOTOSTUDIO_GEGL_ROOT", os.path.join(_SPEC_DIR, "gegl-runtime")
+)
+_GEGL_RUNTIME_DATAS = []
+if os.path.isdir(_GEGL_RUNTIME_ROOT):
+    from PyInstaller.building.datastruct import Tree
+
+    _bridge = os.path.join(_GEGL_RUNTIME_ROOT, "bin", "photostudio_gegl_warp.dll")
+    if not os.path.isfile(_bridge):
+        raise RuntimeError(
+            "PHOTOSTUDIO_GEGL_ROOT must contain bin/photostudio_gegl_warp.dll"
+        )
+    _GEGL_RUNTIME_DATAS = Tree(_GEGL_RUNTIME_ROOT, prefix="gegl-runtime")
+else:
+    print(
+        "WARNING: no staged GEGL runtime; this artifact will not provide "
+        "working plasticity until gegl-runtime is supplied"
+    )
 
 a = Analysis(
     ["main.py"],
     pathex=[_SPEC_DIR],
     binaries=_EXTRA_DLLS,
-    datas=[("face_landmarker.task", "."), ("formats_ru.json", ".")],
+    datas=[("face_landmarker.task", "."), ("formats_ru.json", ".")]
+    + _GEGL_RUNTIME_DATAS,
     hiddenimports=[
         "ai_edge_litert",
         "ai_edge_litert._pywrap_litert_interpreter_wrapper",
@@ -95,6 +114,7 @@ a = Analysis(
         "document_history",
         "eraser_engine",
         "face_landmarker_lite",
+        "gegl_warp_backend",
         "history_panel",
         "layer_interaction",
         "layer_recipe",

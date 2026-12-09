@@ -29,6 +29,7 @@ from typing import Optional
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:
     import numpy as np
@@ -69,6 +70,21 @@ else:
     from photo_document import CompositeRenderer, PhotoDocument, PhotoLayer
     from processing_controller import ProcessingController, layer_role
     from processing_section import ProcessingSection
+
+
+_WARP_TEST_CLEANUP = None
+
+
+def setUpModule():
+    global _WARP_TEST_CLEANUP
+    if DEPENDENCY_ERROR is None:
+        from warp_test_support import install_identity_gegl_if_unavailable
+        _WARP_TEST_CLEANUP = install_identity_gegl_if_unavailable()
+
+
+def tearDownModule():
+    if _WARP_TEST_CLEANUP is not None:
+        _WARP_TEST_CLEANUP()
 
 
 ALL_SECTIONS = ("develop", "background", "retouch", "warp", "clothing")

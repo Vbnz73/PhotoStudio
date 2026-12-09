@@ -78,7 +78,10 @@ jobs:
             tests/test_p0_remediation.py `
             tests/test_p1_develop_preview.py `
             tests/test_p2_ui_fixes.py `
-            tests/test_optimization_regressions.py -v 2>&1 | ForEach-Object { "$_" })
+            tests/test_optimization_regressions.py `
+            tests/test_gegl_warp_backend_contract.py `
+            tests/test_warp_polyline.py `
+            tests/test_warp_stroke_history.py -v 2>&1 | ForEach-Object { "$_" })
           $rc = $LASTEXITCODE
           $out | ForEach-Object { Write-Host $_ }
           if ($rc -ne 0) {

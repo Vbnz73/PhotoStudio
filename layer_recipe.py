@@ -201,7 +201,7 @@ def apply_retouch(image: QImage, retouch: Optional[Dict]) -> QImage:
     return result
 
 
-def apply_recipe(image: QImage, recipe: Optional[Dict]) -> QImage:
+def apply_recipe(image: QImage, recipe: Optional[Dict], *, warp_diagnostic: bool = True) -> QImage:
     """Применить полный рецепт слоя к базовому изображению.
 
     Нейтральный рецепт возвращает базу без изменений (точная identity).
@@ -213,7 +213,9 @@ def apply_recipe(image: QImage, recipe: Optional[Dict]) -> QImage:
     recipe = recipe or {}
     working = image.convertToFormat(QImage.Format.Format_RGBA8888)
     working = apply_geometry(working, recipe.get("geometry"))
-    working = WarpEngine.apply(working, recipe.get("warp"))
+    working = WarpEngine.apply(
+        working, recipe.get("warp"), diagnostic=warp_diagnostic
+    )
     working = apply_retouch(working, recipe.get("retouch"))
     working = apply_develop(working, recipe.get("develop"))
     return working

@@ -19,6 +19,7 @@ metadata слоёв документа (базовое изображение н
 """
 
 from copy import deepcopy
+import logging
 import sys
 import threading
 from typing import Dict, List, Optional, Tuple
@@ -70,11 +71,14 @@ from tool_compat import (
 )
 from tool_compat import is_protected as _is_protected
 from warp_engine import (
+    WarpBackendError,
     _affected_region as _warp_affected_region,
     empty_warp,
     is_neutral_warp,
     warp_source_coords,
 )
+
+_LOG = logging.getLogger(__name__)
 
 
 def is_protected(layer) -> bool:
@@ -143,6 +147,7 @@ class ProcessingController(QObject):
     state_changed = Signal()
     committed = Signal()
     history_changed = Signal()
+    warp_error = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -167,6 +172,7 @@ class ProcessingController(QObject):
         # Draft изменяется в preview и фиксируется одной записью при отпускании.
         self._warp_open = False
         self._warp_draft = None
+        self._reported_warp_errors = set()
         self._suppress_history_preview = 0
         # Интерактивный уменьшенный предпросмотр для ползунков проявки:
         # один слот (коалесценция без очереди) + номер поколения (отсев устаревших).
@@ -211,6 +217,24 @@ class ProcessingController(QObject):
         self._warp_preview_timer = QTimer(self)
         self._warp_preview_timer.setSingleShot(True)
         self._warp_preview_timer.timeout.connect(self._submit_interactive_preview)
+
+    def _report_warp_error(self, error: WarpBackendError) -> None:
+        message = str(error)
+        if message in self._reported_warp_errors:
+            return
+        self._reported_warp_errors.add(message)
+        _LOG.error("GEGL Warp unavailable or failed: %s", message)
+        try:
+            self.warp_error.emit(message)
+        except RuntimeError:
+            pass
+
+    def _map_warp_source_coords(self, *args):
+        try:
+            return warp_source_coords(*args)
+        except WarpBackendError as exc:
+            self._report_warp_error(exc)
+            return None
 
     # ---- интерактивный предпросмотр проявки ------------------------------
     def begin_interactive_preview(self, kind: str = "develop") -> None:
@@ -429,16 +453,10 @@ class ProcessingController(QObject):
             scale_radius = max(0.001, (float(scale_x) * float(scale_y)) ** 0.5)
             for stroke in source_strokes[preserve:]:
                 scaled_stroke = deepcopy(stroke)
-                if stroke.get("points"):
-                    scaled_stroke["points"] = [
-                        [float(pt[0]) * scale_x, float(pt[1]) * scale_y]
-                        for pt in stroke["points"]
-                    ]
-                else:  # old saved x0/y0/x1/y1 recipes
-                    for key in ("x0", "x1"):
-                        scaled_stroke[key] = float(stroke[key]) * scale_x
-                    for key in ("y0", "y1"):
-                        scaled_stroke[key] = float(stroke[key]) * scale_y
+                scaled_stroke["points"] = [
+                    [float(pt[0]) * scale_x, float(pt[1]) * scale_y]
+                    for pt in stroke["points"]
+                ]
                 scaled_stroke["radius"] = max(1.0, float(stroke.get("radius", 1.0)) * scale_radius)
                 cached_scaled.append(scaled_stroke)
             self._warp_proxy_stroke_cache[key] = (
@@ -476,16 +494,10 @@ class ProcessingController(QObject):
         if not is_neutral_warp(warp):
             scaled_warp = deepcopy(warp)
             for stroke in scaled_warp.get("strokes", ()):
-                if stroke.get("points"):
-                    stroke["points"] = [
-                        [float(pt[0]) * scale_x, float(pt[1]) * scale_y]
-                        for pt in stroke["points"]
-                    ]
-                else:
-                    for key in ("x0", "x1"):
-                        stroke[key] = float(stroke[key]) * scale_x
-                    for key in ("y0", "y1"):
-                        stroke[key] = float(stroke[key]) * scale_y
+                stroke["points"] = [
+                    [float(pt[0]) * scale_x, float(pt[1]) * scale_y]
+                    for pt in stroke["points"]
+                ]
                 stroke["radius"] = max(1.0, float(stroke.get("radius", 1.0)) * scale_radius)
             for point in scaled_warp.get("protection", ()):
                 point["x"] = float(point["x"]) * scale_x
@@ -529,8 +541,10 @@ class ProcessingController(QObject):
                         self._interactive_render_ready.emit(gen, request_id, image)
                     except RuntimeError:
                         return
+            except WarpBackendError as exc:
+                self._report_warp_error(exc)
             except Exception:
-                pass
+                _LOG.exception("Interactive image preview failed")
             finally:
                 with self._interactive_cond:
                     # Если во время рендера пришёл новый запрос, worker остаёт
@@ -585,7 +599,9 @@ class ProcessingController(QObject):
                         base_img = CompositeRenderer._masked_image(small_img, small_mask)
                     else:
                         masked_full = CompositeRenderer._masked_image(raw_img, raw_mask)
-                        pre_full = apply_recipe(masked_full, pre_recipe)
+                        pre_full = apply_recipe(
+                            masked_full, pre_recipe, warp_diagnostic=False
+                        )
                         if pre_full.size() != proxy_size:
                             base_img = pre_full.scaled(
                                 proxy_size,
@@ -600,7 +616,9 @@ class ProcessingController(QObject):
                         if not self._interactive_closing:
                             self._interactive_proxy_cache[lid] = (cache_key, base_img)
                 if proxy_recipe:
-                    processed = apply_recipe(base_img, proxy_recipe)
+                    processed = apply_recipe(
+                        base_img, proxy_recipe, warp_diagnostic=False
+                    )
                 else:
                     processed = base_img
                 if dev_params:
@@ -680,8 +698,10 @@ class ProcessingController(QObject):
                         self._full_preview_render_ready.emit(generation, key, image)
                     except RuntimeError:
                         return
+            except WarpBackendError as exc:
+                self._report_warp_error(exc)
             except Exception:
-                pass
+                _LOG.exception("Full-resolution preview render failed")
             finally:
                 with self._full_render_cond:
                     self._full_render_busy = self._full_render_pending is not None
@@ -1069,7 +1089,10 @@ class ProcessingController(QObject):
         if not np.any(active):
             return None
 
-        src_x, src_y, moved = warp_source_coords(xx, yy, warp, cw, ch)
+        mapped = self._map_warp_source_coords(xx, yy, warp, cw, ch)
+        if mapped is None:
+            return False
+        src_x, src_y, moved = mapped
         if not np.any(moved & active):
             return None  # вызывающий может использовать быстрый аффинный путь
 
@@ -1115,7 +1138,10 @@ class ProcessingController(QObject):
             keep = cov_vals > 0.0
             if not np.any(keep):
                 return None
-            gx, gy, _ = warp_source_coords(sub_x[keep], sub_y[keep], warp, cw, ch)
+            mapped = self._map_warp_source_coords(sub_x[keep], sub_y[keep], warp, cw, ch)
+            if mapped is None:
+                return False
+            gx, gy, _ = mapped
             cov_vals = cov_vals[keep]
 
         lx, ly = self._map_arrays_doc_to_layer(inverted, gx, gy)
@@ -1242,6 +1268,8 @@ class ProcessingController(QObject):
                     projected = self._warped_stroke_coverage(
                         doc_stroke, warp, inverted, scale, mask_view.shape
                     )
+                    if projected is False:
+                        return False
                     if projected is not None:
                         used_warp = True
                         layer_rect, cov_layer = projected
@@ -1298,13 +1326,16 @@ class ProcessingController(QObject):
         sx, sy = float(doc_x), float(doc_y)
         warp = self._effective_warp(target, layer)
         if warp is not None:
-            wx, wy, _ = warp_source_coords(
+            mapped = self._map_warp_source_coords(
                 np.array([sx], dtype=np.float32),
                 np.array([sy], dtype=np.float32),
                 warp,
                 cw,
                 ch,
             )
+            if mapped is None:
+                return None
+            wx, wy, _ = mapped
             sx, sy = float(wx[0]), float(wy[0])
         inverted, scale = self._doc_to_layer_transform(layer)
         if scale <= 0.0:
@@ -1441,7 +1472,11 @@ class ProcessingController(QObject):
         source = self.current_source_document()
         if source is None:
             return QImage()
-        return self._renderer.render(source)
+        try:
+            return self._renderer.render(source)
+        except WarpBackendError as exc:
+            self._report_warp_error(exc)
+            return QImage()
 
     def sync_from_document(self, *, emit_preview: bool = True) -> None:
         """Синхронизировать контроллер после внешних изменений PhotoDocument
@@ -1778,7 +1813,11 @@ class ProcessingController(QObject):
         key = self._preview_key()
         if key is not None and key == self._last_preview_key:
             return  # Ничего не изменилось — пропускаем рендеринг превью
-        result = self._renderer.render(source)
+        try:
+            result = self._renderer.render(source)
+        except WarpBackendError as exc:
+            self._report_warp_error(exc)
+            return
         self._last_preview_key = key
         self.preview_changed.emit(result)
 
@@ -1952,12 +1991,7 @@ class ProcessingController(QObject):
             self._touch()
 
     def add_warp_stroke(self, x0, y0, x1, y1, radius, strength) -> None:
-        """Compatibility entry point for old callers supplying a mouse segment.
-
-        During an open gesture it appends the segment endpoint to a single stroke.
-        Outside a gesture it writes a one-segment legacy-format stroke, preserving
-        compatibility with callers and saved recipes from earlier PhotoStudio.
-        """
+        """Compatibility entry point converting a mouse segment to one GEGL path."""
         if self._warp_open:
             if self._warp_draft is None:
                 self.begin_warp_stroke(x0, y0, radius, strength)
@@ -1968,7 +2002,7 @@ class ProcessingController(QObject):
         recipe = self._ensure_pending(self._active_layer)
         warp = recipe.setdefault("warp", empty_warp())
         warp.setdefault("strokes", []).append({
-            "x0": float(x0), "y0": float(y0), "x1": float(x1), "y1": float(y1),
+            "points": [[float(x0), float(y0)], [float(x1), float(y1)]],
             "radius": float(radius), "strength": float(strength),
         })
         self._touch()

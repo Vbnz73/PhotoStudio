@@ -3,10 +3,8 @@ from processing_controller import ProcessingController
 
 def _stroke(index):
     return {
-        "x0": float(index),
-        "y0": float(index + 1),
-        "x1": float(index + 2),
-        "y1": float(index + 3),
+        "points": [[float(index), float(index + 1)],
+                   [float(index + 2), float(index + 3)]],
         "radius": 80.0,
         "strength": 0.55,
     }
@@ -36,7 +34,7 @@ def test_cached_warp_scaling_matches_reference_for_large_history():
     assert actual == expected
 
 
-def test_cached_warp_scaling_appends_only_new_segment_and_keeps_exact_result():
+def test_cached_warp_scaling_appends_only_new_path_and_keeps_exact_result():
     controller = _controller()
     source = [_stroke(i) for i in range(100)]
     warp = {"strokes": source, "protection": []}
@@ -74,7 +72,7 @@ def test_cached_warp_scaling_rebuilds_after_source_list_replacement():
         "layer-a", {"strokes": replacement, "protection": []}, None, 0.5, 0.5
     )
 
-    assert actual["warp"]["strokes"][0]["x0"] == 4.5
+    assert actual["warp"]["strokes"][0]["points"][0][0] == 4.5
     assert len(actual["warp"]["strokes"]) == 1
 
 
@@ -84,12 +82,10 @@ def test_cache_clear_rebuilds_after_history_restores_recipe_in_place():
     warp = {"strokes": source, "protection": []}
     controller._scale_interactive_recipe_cached("layer-a", warp, None, 0.5, 0.5)
 
-    # Отмена/повтор истории сбрасывает кэш; восстановленный рецепт может
-    # использовать тот же список, но содержать другие сегменты.
     controller._warp_proxy_stroke_cache.clear()
     source[:] = [_stroke(7)]
     actual = controller._scale_interactive_recipe_cached(
         "layer-a", warp, None, 0.5, 0.5
     )
 
-    assert actual["warp"]["strokes"][0]["x0"] == 3.5
+    assert actual["warp"]["strokes"][0]["points"][0][0] == 3.5

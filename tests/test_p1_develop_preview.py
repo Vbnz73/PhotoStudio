@@ -13,6 +13,9 @@ os.environ.setdefault("MPLBACKEND", "Agg")
 _ROOT_DIR = str(Path(__file__).resolve().parent.parent)
 if _ROOT_DIR not in sys.path:
     sys.path.insert(0, _ROOT_DIR)
+_TEST_DIR = str(Path(__file__).resolve().parent)
+if _TEST_DIR not in sys.path:
+    sys.path.insert(0, _TEST_DIR)
 
 import numpy as np
 from PySide6.QtCore import QEventLoop, QRectF, QSize, QTimer
@@ -23,6 +26,20 @@ import develop_engine
 from photo_document import CompositeRenderer, PhotoDocument, PhotoLayer
 from processing_controller import ProcessingController
 from processing_section import ProcessingSection
+
+
+from warp_test_support import install_identity_gegl_if_unavailable
+_WARP_TEST_CLEANUP = None
+
+
+def setUpModule():
+    global _WARP_TEST_CLEANUP
+    _WARP_TEST_CLEANUP = install_identity_gegl_if_unavailable()
+
+
+def tearDownModule():
+    if _WARP_TEST_CLEANUP is not None:
+        _WARP_TEST_CLEANUP()
 
 
 def _reference_apply_develop(image: QImage, params) -> np.ndarray:

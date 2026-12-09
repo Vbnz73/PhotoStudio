@@ -1,18 +1,19 @@
-"""Optional ctypes client for PhotoStudio's GEGL Warp bridge ABI v2.
+"""ctypes client for PhotoStudio's mandatory GEGL Warp bridge ABI v2.
 
-No dependency is imported at application startup. Configure a private runtime
-with PHOTOSTUDIO_GEGL_ROOT and select it with PHOTOSTUDIO_WARP_BACKEND=gegl.
-If the bridge/runtime is missing or rejects a request, callers can safely use
-warp_engine's legacy backend.
+A private runtime can be selected with PHOTOSTUDIO_GEGL_ROOT. In a packaged
+Windows build the default is the sibling ``gegl-runtime`` directory.
 """
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 from collections import OrderedDict
 import platform
 import struct
+import sys
 import threading
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -45,6 +46,8 @@ class Protection(ctypes.Structure):
                 ("radius_px", ctypes.c_float)]
 
 
+_LOG = logging.getLogger(__name__)
+_diagnostics = None
 _lock = threading.RLock()
 _process_lock = threading.RLock()
 _lib = None
@@ -57,11 +60,33 @@ _FIELD_CACHE_MAX_ENTRIES = 4
 _probe_done = False
 
 
-def _runtime_dirs() -> list[Path]:
-    root = os.environ.get("PHOTOSTUDIO_GEGL_ROOT")
-    if not root:
-        return []
-    base = Path(root).expanduser().resolve()
+def _record_diagnostic(event: str, **fields) -> None:
+    global _diagnostics
+    try:
+        if _diagnostics is None:
+            from diagnostics import PhotoDiagnostics
+            _diagnostics = PhotoDiagnostics()
+        _diagnostics.event(event, **fields)
+    except Exception:
+        pass
+
+
+def _runtime_root() -> Path:
+    configured = os.environ.get("PHOTOSTUDIO_GEGL_ROOT")
+    if configured:
+        return Path(configured).expanduser().resolve()
+    if getattr(sys, "frozen", False):
+        app_dir = Path(sys.executable).resolve().parent
+        candidates = [app_dir / "gegl-runtime"]
+        frozen_root = getattr(sys, "_MEIPASS", None)
+        if frozen_root:
+            candidates.append(Path(frozen_root) / "gegl-runtime")
+        return next((path for path in candidates if path.is_dir()), candidates[0])
+    return Path(__file__).resolve().parent / "gegl-runtime"
+
+
+def _runtime_dirs(base: Path) -> list[Path]:
+    base = Path(base).expanduser().resolve()
     candidates = [base, base / "bin", base / "lib", base / "lib" / "gegl-0.4",
                   base / "lib" / "babl-0.1", base / "lib" / "gdk-pixbuf-2.0" / "2.10.0" / "loaders"]
     return [p for p in candidates if p.is_dir()]
@@ -120,13 +145,12 @@ def _load_library():
             return None
         bridge_name = "photostudio_gegl_warp.dll" if os.name == "nt" else "libphotostudio_gegl_warp.so"
         bridge_value = os.environ.get("PHOTOSTUDIO_GEGL_BRIDGE")
-        root_value = os.environ.get("PHOTOSTUDIO_GEGL_ROOT")
-        root = Path(root_value).expanduser() if root_value else Path()
+        root = _runtime_root()
         bridge = Path(bridge_value).expanduser() if bridge_value else root / "bin" / bridge_name
         if not bridge.is_file():
             _load_error = f"GEGL bridge not found: {bridge}"
             return None
-        dirs = _runtime_dirs()
+        dirs = _runtime_dirs(root)
         try:
             if os.name == "nt":
                 _check_windows_pe_architecture(bridge)
@@ -138,9 +162,8 @@ def _load_library():
                 # GEGL/Babl read plugin paths during initialization. Initialize
                 # via the ABI handshake while private values are in scope.
                 old_gegl, old_babl = os.environ.get("GEGL_PATH"), os.environ.get("BABL_PATH")
-                if root_value:
-                    os.environ["GEGL_PATH"] = str(root / "lib" / "gegl-0.4")
-                    os.environ["BABL_PATH"] = str(root / "lib" / "babl-0.1")
+                os.environ["GEGL_PATH"] = str(root / "lib" / "gegl-0.4")
+                os.environ["BABL_PATH"] = str(root / "lib" / "babl-0.1")
                 try:
                     for dll in ("libglib-2.0-0.dll", "libgobject-2.0-0.dll",
                                 "libbabl-0.1-0.dll", "libgegl-0.4-0.dll"):
@@ -172,7 +195,7 @@ def _load_library():
                 if abi != ABI_VERSION:
                     raise RuntimeError("GEGL bridge ABI version mismatch (expected v2)")
             _lib = lib
-        except Exception as exc:  # DLL/plugin failures are an optional-backend condition.
+        except Exception as exc:  # Caller surfaces this as a mandatory-backend failure.
             _load_error = f"Unable to initialize GEGL Warp backend: {exc}"
             return None
         return _lib
@@ -218,7 +241,9 @@ def _validated_recipe(recipe: dict):
     for data in source_strokes:
         points = data.get("points")
         if points is None:
-            raise ValueError("Legacy x0/y0/x1/y1 recipes must stay on the legacy warp backend")
+            raise ValueError(
+                "Unsupported warp recipe: strokes must be ordered GEGL polyline paths"
+            )
         if len(points) < 2:
             continue
         p = np.asarray(points, dtype=np.float32)
@@ -269,8 +294,9 @@ def _remember_field(key, field):
             _field_cache.popitem(last=False)
 
 
-def process_rgba(rgba: np.ndarray, recipe: dict):
-    """Run finished user strokes; return (RGBA uint8, HxWx2 map-relative float2)."""
+def process_rgba(rgba: np.ndarray, recipe: dict, *, diagnostic: bool = False):
+    """Run finished user strokes; return RGBA uint8 and map-relative float2 field."""
+    started = time.perf_counter()
     lib = _load_library()
     if lib is None:
         raise RuntimeError(_load_error or "GEGL backend unavailable")
@@ -299,6 +325,17 @@ def process_rgba(rgba: np.ndarray, recipe: dict):
     if not np.isfinite(field).all():
         raise RuntimeError("GEGL bridge returned non-finite displacement values")
     _remember_field(_fingerprint(recipe, width, height), field)
+    if diagnostic:
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        stroke_count = len((recipe or {}).get("strokes", ()))
+        _LOG.info(
+            "GEGL Warp ABI v2 processed image successfully: %dx%d, %d strokes, %.2f ms",
+            width, height, stroke_count, elapsed_ms,
+        )
+        _record_diagnostic(
+            "warp.gegl_processed", width=width, height=height,
+            strokes=stroke_count, elapsed_ms=elapsed_ms, backend="GEGL ABI v2",
+        )
     return out, field
 
 

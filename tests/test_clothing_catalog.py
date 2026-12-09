@@ -29,6 +29,16 @@ else:
         replace_clothing,
     )
     from develop_engine import qimage_to_rgba
+    import gegl_warp_backend as gegl_backend
+
+
+def require_gegl(test):
+    def wrapped(self, *args, **kwargs):
+        available, detail = gegl_backend.availability()
+        if not available:
+            self.skipTest("GEGL ABI v2 runtime unavailable: " + detail)
+        return test(self, *args, **kwargs)
+    return wrapped
 
 
 def make_png(path, width=40, height=50, alpha=128):
@@ -71,6 +81,7 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(item["width"], 40)
         self.assertTrue(item["has_alpha"])
 
+    @require_gegl
     def test_original_unchanged_after_import_and_edit(self):
         src = make_png(os.path.join(self.tmp.name, "shirt.png"))
         item = self.catalog.add_png(src)
@@ -83,7 +94,7 @@ class CatalogTests(unittest.TestCase):
             "version": 1, "geometry": {"dx": 5, "dy": 3, "scale": 1.1, "rotation": 0},
             "develop": {"exposure": 40, "brightness": 0, "contrast": 0,
                         "highlights": 0, "shadows": 0, "white_balance": 0, "saturation": 0},
-            "warp": {"strokes": [{"x0": 30, "y0": 40, "x1": 35, "y1": 40,
+            "warp": {"strokes": [{"points": [[30, 40], [35, 40]],
                                   "radius": 8, "strength": 5}], "protection": []},
             "retouch": {"strokes": []}}}
         doc.update_layer_metadata(layer_id, recipe)

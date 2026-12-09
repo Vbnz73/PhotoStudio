@@ -7,6 +7,7 @@
 - `PhotoStudio_slim.spec` — настроен на режим **`onedir`** (`EXE(..., exclude_binaries=True)` + `COLLECT(..., name="PhotoStudio")`), без жёстко прописанного пути `C:\windows\system32` (поиск VC++ Runtime выполняется по `PySide6`, `shiboken6`, каталогу Python и `%SystemRoot%\System32`).
 - `build_tools/verify_onedir_build.py` — проверка наличия `PhotoStudio.exe`, `python3xx.dll`, `base_library.zip`, VC++ Runtime DLL, Qt6 DLL (`Qt6Core`, `Qt6Gui`, `Qt6Widgets`, `Qt6PrintSupport`, `Qt6Svg`), Qt-плагинов (`qwindows.dll`, `qmodernwindowsstyle.dll`, `qjpeg.dll`, `qico.dll`, `qsvg.dll`, `qsvgicon.dll`), LiteRT (`_pywrap_litert_interpreter_wrapper*.pyd`, `pywrap_litert_common.dll`), OpenCV (`cv2*.pyd`), NumPy, ресурсов (`face_landmarker.task`, `formats_ru.json`), отсутствия `mediapipe`/`.pth`, а также опциональный изолированный дымовой запуск (`--run-smoke`).
 - `build_tools/package_portable_zip.py` — упаковка `dist/PhotoStudio` в portable ZIP-архив с валидацией архива и генерацией файла `.sha256`.
+- GEGL Warp — единственный движок пластики. Native runtime не включён в репозиторий; для обычного пользователя перед release-сборкой нужно предоставить готовую лицензированную папку runtime через `PHOTOSTUDIO_GEGL_ROOT` (см. `docs/GEGL_WARP.md`). Без неё `PhotoStudio_slim.spec` явно предупреждает, а artifact нельзя выпускать как готовый для пластики.
 - `.github/workflows/build-windows.yml` — автоматическая сборка и проверка на `windows-2022` (Python 3.12 x64) с публикацией ZIP и `.sha256` как GitHub Actions Artifacts.
 
 `build_tools/wine_icuuc_stub.c` нужен только при экспериментальной сборке под Wine на Linux.
@@ -26,13 +27,20 @@ Copy-Item build_tools\cv2.cp312-win_amd64.pyd .venv\Lib\site-packages\ -Force
 # Опционально (полный набор прототипа):
 .\.venv\Scripts\python.exe run_prototype_tests.py
 
-# 2. Сборка onedir-каталога dist\PhotoStudio
+# 2. Для поставки пластики задайте путь к заранее проверенному private runtime,
+#    собранному и задокументированному по docs/GEGL_WARP.md.
+$env:PHOTOSTUDIO_GEGL_ROOT = 'C:\PhotoStudio\staging\gegl-runtime'
+
+# 3. Сборка onedir-каталога dist\PhotoStudio
 .\.venv\Scripts\pyinstaller.exe --noconfirm --clean PhotoStudio_slim.spec
 
-# 3. Проверка комплектности и дымовой запуск в изолированном окружении
+# 4. Release-проверка требует bridge, GEGL/Babl plugins, manifest и LICENSES.
+.\.venv\Scripts\python.exe build_tools\verify_onedir_build.py dist\PhotoStudio --require-gegl-runtime
+
+# 5. Дымовой запуск в изолированном окружении
 .\.venv\Scripts\python.exe build_tools\verify_onedir_build.py dist\PhotoStudio --run-smoke
 
-# 4. Упаковка portable ZIP и расчёт SHA-256
+# 6. Упаковка portable ZIP и расчёт SHA-256
 .\.venv\Scripts\python.exe build_tools\package_portable_zip.py dist\PhotoStudio dist\PhotoStudio-windows-x64-portable.zip
 ```
 

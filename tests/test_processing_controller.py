@@ -8,9 +8,11 @@
 возврат фото к подготовленному состоянию сохраняет базу.
 """
 import os
+import sys
 import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:
     import numpy as np
@@ -24,6 +26,21 @@ else:
     from photo_document import PhotoDocument, PhotoLayer, CompositeRenderer
     from processing_controller import ProcessingController, is_protected
     from clothing_import import import_clothing
+
+
+_WARP_TEST_CLEANUP = None
+
+
+def setUpModule():
+    global _WARP_TEST_CLEANUP
+    if DEPENDENCY_ERROR is None:
+        from warp_test_support import install_identity_gegl_if_unavailable
+        _WARP_TEST_CLEANUP = install_identity_gegl_if_unavailable()
+
+
+def tearDownModule():
+    if _WARP_TEST_CLEANUP is not None:
+        _WARP_TEST_CLEANUP()
 
 
 def gradient(width, height, alpha=255):

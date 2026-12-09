@@ -35,6 +35,7 @@ try:
     from PySide6.QtGui import QImage, QKeySequence
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
+    from unittest.mock import patch
 except ImportError as error:  # pragma: no cover
     DEPENDENCY_ERROR = f"{type(error).__name__}: {error}"
     np = None
@@ -45,7 +46,16 @@ else:
     from photo_document import CompositeRenderer, PhotoDocument
     from processing_controller import ProcessingController
     import psphoto
-    import warp_engine
+    import gegl_warp_backend as gegl_backend
+
+    def _identity_gegl_process(rgba, recipe, *, diagnostic=False):
+        pixels = np.ascontiguousarray(rgba, dtype=np.uint8)
+        return pixels.copy(), np.zeros((*pixels.shape[:2], 2), dtype=np.float32)
+
+    _GEGL_TEST_PATCHES = [
+        patch.object(gegl_backend, "availability", return_value=(True, "test ABI v2")),
+        patch.object(gegl_backend, "process_rgba", side_effect=_identity_gegl_process),
+    ]
 
     # main.py на не-Windows платформе требует заглушки thumbnail_provider
     # (паттерн из test_layer_mouse_interaction).
@@ -67,6 +77,16 @@ else:
 
 # Координаты вкладок/кнопок общего окна (как в test_layer_mouse_interaction).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+
+def setUpModule():
+    for _patch in globals().get("_GEGL_TEST_PATCHES", ()):
+        _patch.start()
+
+
+def tearDownModule():
+    for _patch in globals().get("_GEGL_TEST_PATCHES", ()):
+        _patch.stop()
 
 
 def gradient(width, height, alpha=255):
@@ -128,13 +148,6 @@ def active_labels(controller):
 def snapshot(controller):
     """Бит-в-бит рендер документа свежим рендерером (без кэшей контроллера)."""
     return qimage_to_rgba(CompositeRenderer().render(controller.document()))
-
-
-def snapshot_without_warp_cache(controller):
-    """То же после сброса модульных кэшей пластики."""
-    warp_engine._warp_accumulator_cache = None
-    warp_engine._warp_cache_key = None
-    return snapshot(controller)
 
 
 def make_portrait(width=240, height=300):
@@ -265,13 +278,13 @@ class WarpGestureHistoryTests(unittest.TestCase):
         controller, _ = make_controller()
         initial = snapshot(controller)
         self.assertTrue(np.array_equal(
-            initial, snapshot_without_warp_cache(controller)))
+            initial, snapshot(controller)))
 
         for k in range(6):
             gesture(controller, segments=2, shift=k * 9.0)
         after_all = snapshot(controller)
         self.assertTrue(np.array_equal(
-            after_all, snapshot_without_warp_cache(controller)))
+            after_all, snapshot(controller)))
 
         for _ in range(6):
             self.assertTrue(controller.undo())
@@ -293,7 +306,7 @@ class WarpGestureHistoryTests(unittest.TestCase):
         for _ in range(6):
             self.assertTrue(controller.redo())
         self.assertTrue(np.array_equal(
-            after_all, snapshot_without_warp_cache(controller)))
+            after_all, snapshot(controller)))
 
     def test_new_stroke_after_undo_clears_redo(self):
         controller, _ = make_controller()
@@ -369,11 +382,9 @@ class WarpGestureHistoryTests(unittest.TestCase):
     def test_api_stamps_without_gesture_commit_as_own_entry(self):
         """Прямой API без мышного обработчика: прежняя pending-семантика.
 
-        Обработчик штриха в main.py не штампует без открытого жеста (см.
-        UI-тест test_ctrl_z_then_continue_drag_creates_nothing), но прямые
-        вызовы add_warp_stroke без жеста по-прежнему накапливают pending
-        и фиксируются end_warp_gesture отдельной записью — внутренний API
-        не меняется.
+        UI оборачивает мышиный мазок press/release в отдельную запись истории.
+        Прямые вызовы API вне жеста сохраняют pending-семантику, но всё равно
+        создают канонический GEGL points-путь.
         """
         controller, _ = make_controller()
         gesture(controller, segments=2, shift=0.0)
@@ -472,9 +483,8 @@ class WarpGestureHistoryTests(unittest.TestCase):
         self.assertTrue(fresh.redo())
         self.assertEqual(stroke_count(fresh), 3)
 
-    def test_legacy_api_without_gesture_keeps_pending_semantics(self):
-        # Прямые вызовы add_warp_stroke без жеста (внутренний API, обвязка
-        # кисти/ползунков) сохраняют прежнюю семантику pending-рецепта.
+    def test_segment_api_without_gesture_stores_canonical_gegl_path(self):
+        # API сохраняет pending-семантику и только GEGL-compatible recipe data.
         controller, _ = make_controller()
         stroke(controller, segments=2)
         self.assertTrue(controller.has_pending("working-image"))
@@ -482,13 +492,16 @@ class WarpGestureHistoryTests(unittest.TestCase):
         self.assertTrue(controller.accept_pending_as_history())
         self.assertEqual(controller.history().labels(), ["Пластика"])
         self.assertEqual(stroke_count(controller), 2)
+        strokes = committed_recipe(controller)["warp"]["strokes"]
+        self.assertTrue(all("points" in item for item in strokes))
         self.assertTrue(controller.undo())
         self.assertIsNone(committed_recipe(controller))
 
     def test_warp_delta_step_selection(self):
-        step1 = {"x0": 0, "y0": 0, "x1": 1, "y1": 1,
+        step1 = {"points": [[0, 0], [1, 1]],
                  "radius": 10.0, "strength": 5.0}
-        step2 = dict(step1, x0=2, x1=3)
+        step2 = {"points": [[2, 2], [3, 3]],
+                 "radius": 10.0, "strength": 5.0}
 
         def with_warp(strokes):
             recipe = default_recipe()
@@ -545,7 +558,7 @@ class WarpGestureHistoryTests(unittest.TestCase):
         self.assertEqual(stroke_count(controller), 30)
         after_all = snapshot(controller)
         self.assertTrue(np.array_equal(
-            after_all, snapshot_without_warp_cache(controller)))
+            after_all, snapshot(controller)))
 
         for _ in range(30):
             self.assertTrue(controller.undo())
@@ -561,7 +574,7 @@ class WarpGestureHistoryTests(unittest.TestCase):
         self.assertTrue(controller.jump_to_history(15))
         self.assertEqual(stroke_count(controller), 15)
         mid = snapshot(controller)
-        self.assertTrue(np.array_equal(mid, snapshot_without_warp_cache(controller)))
+        self.assertTrue(np.array_equal(mid, snapshot(controller)))
 
         self.assertTrue(controller.jump_to_history(30))
         self.assertTrue(np.array_equal(after_all, snapshot(controller)))

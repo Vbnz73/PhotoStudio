@@ -131,6 +131,7 @@ def verify_onedir_bundle(
     bundle_dir: str | Path,
     *,
     require_python_dll: Optional[re.Pattern[str]] = None,
+    require_gegl_runtime: bool = False,
 ) -> VerificationReport:
     root = Path(bundle_dir).resolve()
     internal_dir = root / "_internal"
@@ -235,6 +236,35 @@ def verify_onedir_bundle(
         except Exception as error:
             report.errors.append(f"Некорректный JSON в formats_ru.json: {error}")
 
+    gegl_candidates = [root / "gegl-runtime", runtime_dir / "gegl-runtime"]
+    gegl_root = next((candidate for candidate in gegl_candidates if candidate.is_dir()), None)
+    if gegl_root is None:
+        message = "GEGL runtime отсутствует: plasticity will not work in this bundle"
+        if require_gegl_runtime:
+            report.errors.append(message)
+        else:
+            report.warnings.append(message)
+    else:
+        required_runtime_paths = (
+            gegl_root / "bin" / "photostudio_gegl_warp.dll",
+            gegl_root / "lib" / "gegl-0.4",
+            gegl_root / "lib" / "babl-0.1",
+        )
+        missing_runtime = [str(path.relative_to(root)) for path in required_runtime_paths
+                           if not path.exists()]
+        if missing_runtime:
+            report.errors.append("Неполный GEGL runtime: " + ", ".join(missing_runtime))
+        else:
+            report.checks.append(f"GEGL runtime staged at {gegl_root.relative_to(root)}")
+        manifest = gegl_root / "runtime-manifest.json"
+        licenses = gegl_root / "LICENSES"
+        if not manifest.is_file() or not licenses.is_dir():
+            message = "GEGL runtime должен иметь runtime-manifest.json и LICENSES/"
+            if require_gegl_runtime:
+                report.errors.append(message)
+            else:
+                report.warnings.append(message)
+
     report.passed = not report.errors
     return report
 
@@ -297,6 +327,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument("bundle_dir", help="Путь к каталогу сборки (например, dist/PhotoStudio)")
     parser.add_argument(
+        "--require-gegl-runtime",
+        action="store_true",
+        help="Блокировать проверку release bundle без complete GEGL runtime, manifest и LICENSES",
+    )
+    parser.add_argument(
         "--run-smoke",
         action="store_true",
         help="Запустить PhotoStudio.exe --smoke-test в изолированном окружении (Windows)",
@@ -314,7 +349,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    report = verify_onedir_bundle(args.bundle_dir)
+    report = verify_onedir_bundle(
+        args.bundle_dir, require_gegl_runtime=args.require_gegl_runtime
+    )
     print(report.format_text())
     if not report.passed:
         return 1

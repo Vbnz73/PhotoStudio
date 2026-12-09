@@ -27,6 +27,16 @@ else:
     from photo_document import PhotoDocument, PhotoLayer
     from processing_controller import ProcessingController
     from tool_compat import SECTIONS, is_tool_compatible
+    import gegl_warp_backend as gegl_backend
+
+
+def require_gegl(test):
+    def wrapped(self, *args, **kwargs):
+        available, detail = gegl_backend.availability()
+        if not available:
+            self.skipTest("GEGL ABI v2 runtime unavailable: " + detail)
+        return test(self, *args, **kwargs)
+    return wrapped
 
 
 def solid(width=64, height=48, alpha=255):
@@ -292,6 +302,7 @@ class EraserControllerTests(unittest.TestCase):
         self.assertTrue(controller.erase_stroke(5, 20, 5, 20, 4, 0.0))
         self.assertEqual(controller.layer_alpha_at("working-image", 5, 20), 255)
 
+    @require_gegl
     def test_erase_and_restore_after_committed_warp_with_geometry_and_protection(self):
         """Резинка на слое после пластики + геометрии стирает строго под курсором."""
         photo = solid(160, 160, alpha=255)
@@ -371,6 +382,7 @@ class EraserControllerTests(unittest.TestCase):
             self.assertTrue(controller.undo())
         self.assertEqual(controller.current_render(), warped_render)
 
+    @require_gegl
     def test_erase_after_pending_uncommitted_warp(self):
         """Резинка учитывает и ещё не подтверждённую пластику в _pending."""
         photo = solid(140, 140, alpha=255)

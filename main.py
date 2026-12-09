@@ -87,6 +87,7 @@ from processing_controller import (
     layer_role,
 )
 from processing_section import ProcessingSection
+from warp_engine import set_error_handler as set_warp_error_handler
 from clothing_catalog import ClothingCatalog
 from photo_export import (
     MIN_DPI, MAX_DPI, calculate_export_size, estimate_print_size_mm,
@@ -2932,8 +2933,15 @@ class _ProjectDocumentView:
 
 
 class PhotoStudio(QMainWindow):
+    gegl_warp_error = Signal(str)
+
     def __init__(self):
         super().__init__()
+        self.gegl_warp_error.connect(
+            self._show_warp_error, Qt.ConnectionType.QueuedConnection
+        )
+        self._shown_warp_errors = set()
+        set_warp_error_handler(self.gegl_warp_error.emit)
         self.diagnostics = PhotoDiagnostics()
         self.diagnostics.event(
             "app.start", platform=sys.platform, python=sys.version.split()[0],
@@ -5128,6 +5136,7 @@ class PhotoStudio(QMainWindow):
         )
         self.processing_section.clothing_changed.connect(self._on_clothing_changed)
         self.processing_controller.committed.connect(self._on_processing_committed)
+        self.processing_controller.warp_error.connect(self._show_warp_error)
         # Контур кисти должен появляться/исчезать синхронно с включением
         # инструмента, сменой слоя и изменением размера/мягкости кисти.
         self.processing_controller.state_changed.connect(
@@ -9111,6 +9120,19 @@ class PhotoStudio(QMainWindow):
             if has_pending:
                 result_pixmap = QPixmap.fromImage(controller.current_render())
         return result_pixmap
+
+    def _show_warp_error(self, message):
+        """Сообщить об отказе единственного backend пластики и оставить лог."""
+        message = str(message)
+        if message in self._shown_warp_errors:
+            return
+        self._shown_warp_errors.add(message)
+        self.diagnostics.event("warp.user_error", message=message)
+        QMessageBox.warning(
+            self, "Ошибка пластики GEGL",
+            f"Не удалось обработать мазок. Результат не переключён на другой движок.\n\n{message}\n\n"
+            "Подробности сохранены в diagnostics.log.",
+        )
 
     def _show_processing_preview(self, image):
         """Показывает предпросмотр обработки или актуальное состояние слоёв в центре."""

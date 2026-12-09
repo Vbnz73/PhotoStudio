@@ -38,6 +38,7 @@ class _ThumbnailStub(types.ModuleType):
 
 
 sys.modules.setdefault("thumbnail_provider", _ThumbnailStub("thumbnail_provider"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:
     from PySide6.QtCore import QEvent, QPointF, QRectF, QSettings, QSize, Qt
@@ -50,6 +51,21 @@ else:
     from layer_recipe import RECIPE_KEY, is_neutral_recipe
     from photo_export import calculate_export_size
     import recovery
+
+
+_WARP_TEST_CLEANUP = None
+
+
+def setUpModule():
+    global _WARP_TEST_CLEANUP
+    if DEPENDENCY_ERROR is None:
+        from warp_test_support import install_identity_gegl_if_unavailable
+        _WARP_TEST_CLEANUP = install_identity_gegl_if_unavailable()
+
+
+def tearDownModule():
+    if _WARP_TEST_CLEANUP is not None:
+        _WARP_TEST_CLEANUP()
 
 
 def _make_portrait(path: Path, width: int = 240, height: int = 300) -> Path:

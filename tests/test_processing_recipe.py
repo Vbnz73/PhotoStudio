@@ -19,6 +19,7 @@ try:
 except ImportError as error:
     DEPENDENCY_ERROR = f"{type(error).__name__}: {error}"
     np = QRect = QSize = QColor = QImage = None
+    gegl_backend = None
 else:
     DEPENDENCY_ERROR = None
     from photo_document import CompositeRenderer, PhotoDocument, PhotoLayer
@@ -31,6 +32,7 @@ else:
     )
     from develop_engine import apply_develop, neutral_develop, qimage_to_rgba
     from warp_engine import WarpEngine, empty_warp
+    import gegl_warp_backend as gegl_backend
 
 
 def gradient_image(width, height, alpha=255):
@@ -70,6 +72,27 @@ def real_photo():
     if image.isNull():
         return None
     return image.convertToFormat(QImage.Format.Format_RGBA8888)
+
+
+def require_gegl(test):
+    if gegl_backend is None:
+        if isinstance(test, type):
+            return unittest.skip("Requires Qt, NumPy, and GEGL ABI v2")(test)
+        def skipped(self, *args, **kwargs):
+            self.skipTest("Requires Qt, NumPy, and GEGL ABI v2")
+        return skipped
+    if isinstance(test, type):
+        available, detail = gegl_backend.availability()
+        return unittest.skipUnless(
+            available, "GEGL ABI v2 runtime unavailable: " + detail
+        )(test)
+
+    def wrapped(self, *args, **kwargs):
+        available, detail = gegl_backend.availability()
+        if not available:
+            self.skipTest("GEGL ABI v2 runtime unavailable: " + detail)
+        return test(self, *args, **kwargs)
+    return wrapped
 
 
 @unittest.skipIf(DEPENDENCY_ERROR is not None,
@@ -128,12 +151,13 @@ class BaseImmutabilityTests(unittest.TestCase):
         CompositeRenderer().render(doc)
         self.assertEqual(doc.get_layer("working-image").image, base)
 
+    @require_gegl
     def test_warp_does_not_change_base(self):
         doc = two_layer_document()
         base = doc.get_layer("clothing-1").image
         recipe = default_recipe()
         recipe["warp"]["strokes"].append(
-            {"x0": 24, "y0": 16, "x1": 30, "y1": 16, "radius": 8, "strength": 6})
+            {"points": [[24, 16], [30, 16]], "radius": 8, "strength": 6})
         doc.update_layer_metadata("clothing-1", {"recipe": recipe})
         CompositeRenderer().render(doc)
         self.assertEqual(doc.get_layer("clothing-1").image, base)
@@ -177,22 +201,24 @@ class IndependenceTests(unittest.TestCase):
         self.assertEqual(doc.get_layer("working-image").image, photo_base)
         self.assertIsNone(doc.get_layer("working-image").metadata.get("recipe"))
 
+    @require_gegl
     def test_warp_photo_does_not_deform_clothing(self):
         doc = two_layer_document()
         clothing_base = doc.get_layer("clothing-1").image
         recipe = default_recipe()
         recipe["warp"]["strokes"].append(
-            {"x0": 10, "y0": 10, "x1": 20, "y1": 12, "radius": 10, "strength": 8})
+            {"points": [[10, 10], [20, 12]], "radius": 10, "strength": 8})
         doc.update_layer_metadata("working-image", {"recipe": recipe})
         CompositeRenderer().render(doc)
         self.assertEqual(doc.get_layer("clothing-1").image, clothing_base)
 
+    @require_gegl
     def test_warp_clothing_does_not_deform_photo(self):
         doc = two_layer_document()
         photo_base = doc.get_layer("working-image").image
         recipe = default_recipe()
         recipe["warp"]["strokes"].append(
-            {"x0": 24, "y0": 16, "x1": 30, "y1": 18, "radius": 8, "strength": 6})
+            {"points": [[24, 16], [30, 18]], "radius": 8, "strength": 6})
         doc.update_layer_metadata("clothing-1", {"recipe": recipe})
         CompositeRenderer().render(doc)
         self.assertEqual(doc.get_layer("working-image").image, photo_base)
@@ -207,11 +233,12 @@ class AlphaTests(unittest.TestCase):
         after = qimage_to_rgba(apply_develop(image, {"saturation": 70, "exposure": 30}))[:, :, 3]
         self.assertTrue(np.array_equal(before, after))
 
+    @require_gegl
     def test_warp_preserves_transparency(self):
         image = clothing_image(32, 32)
         recipe = empty_warp()
         recipe["strokes"].append(
-            {"x0": 16, "y0": 16, "x1": 20, "y1": 16, "radius": 6, "strength": 4})
+            {"points": [[16, 16], [20, 16]], "radius": 6, "strength": 4})
         result = WarpEngine.apply(image, recipe)
         corners = qimage_to_rgba(result)[0:3, 0:3, 3]
         self.assertTrue(np.all(corners == 0))
@@ -219,12 +246,13 @@ class AlphaTests(unittest.TestCase):
 
 @unittest.skipIf(DEPENDENCY_ERROR is not None,
                  f"Недоступны Qt/NumPy: {DEPENDENCY_ERROR}")
+@require_gegl
 class WarpTests(unittest.TestCase):
     def test_locality_outside_radius(self):
         image = gradient_image(64, 64)
         recipe = empty_warp()
         recipe["strokes"].append(
-            {"x0": 32, "y0": 32, "x1": 40, "y1": 32, "radius": 10, "strength": 8})
+            {"points": [[32, 32], [40, 32]], "radius": 10, "strength": 8})
         result = WarpEngine.apply(image, recipe)
         a0 = qimage_to_rgba(image)
         a1 = qimage_to_rgba(result)
@@ -241,7 +269,7 @@ class WarpTests(unittest.TestCase):
         image = gradient_image(64, 64)
         recipe = empty_warp()
         recipe["strokes"].append(
-            {"x0": 32, "y0": 32, "x1": 40, "y1": 32, "radius": 14, "strength": 10})
+            {"points": [[32, 32], [40, 32]], "radius": 14, "strength": 10})
         recipe["protection"].append({"x": 36, "y": 32, "radius": 8})
         result = WarpEngine.apply(image, recipe)
         a0 = qimage_to_rgba(image)
@@ -254,10 +282,10 @@ class WarpTests(unittest.TestCase):
         image = gradient_image(64, 64)
         one = empty_warp()
         one["strokes"].append(
-            {"x0": 20, "y0": 32, "x1": 28, "y1": 32, "radius": 10, "strength": 6})
+            {"points": [[20, 32], [28, 32]], "radius": 10, "strength": 6})
         two = empty_warp()
         two["strokes"] = one["strokes"] + [
-            {"x0": 44, "y0": 32, "x1": 52, "y1": 32, "radius": 10, "strength": 6}]
+            {"points": [[44, 32], [52, 32]], "radius": 10, "strength": 6}]
         out_one = WarpEngine.apply(image, one)
         out_two = WarpEngine.apply(image, two)
         # Удаление второго штриха возвращает точно результат первого.

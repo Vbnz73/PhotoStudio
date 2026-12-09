@@ -31,8 +31,8 @@ class GeglWarpBackendContractTests(unittest.TestCase):
         self.assertEqual(len(zones), 1)
         self.assertIsInstance(strokes[0].points.contents, backend.Point)
 
-    def test_old_recipes_are_refused_for_gegl_not_converted(self):
-        with self.assertRaisesRegex(ValueError, "Legacy x0/y0"):
+    def test_old_segment_recipes_are_rejected_without_legacy_conversion(self):
+        with self.assertRaisesRegex(ValueError, "ordered GEGL polyline"):
             backend._validated_recipe({"strokes": [{
                 "x0": 1, "y0": 2, "x1": 4, "y1": 2,
                 "radius": 12, "strength": 20,
