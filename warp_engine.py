@@ -54,6 +54,8 @@ class WarpAccumulator:
         self.applied_protection: List[Dict] = []
         self.base_image_key: Optional[int] = None
         self._cached_result: Optional[QImage] = None
+        # Не сканируем два полноразмерных массива на каждом кадре предпросмотра.
+        self._has_displacement = False
 
     def reset(self):
         self.disp_x = np.zeros((self.height, self.width), dtype=np.float32)
@@ -62,6 +64,7 @@ class WarpAccumulator:
         self.applied_protection = []
         self.base_image_key = None
         self._cached_result = None
+        self._has_displacement = False
 
     def _strokes_are_prefix(self, new_strokes: List[Dict]) -> bool:
         """Проверяет, что self.applied_strokes — префикс new_strokes."""
@@ -119,6 +122,8 @@ class WarpAccumulator:
 
             self.disp_x[min_y:max_y, min_x:max_x] += ux * amount
             self.disp_y[min_y:max_y, min_x:max_x] += uy * amount
+            if strength != 0.0 and (x0 != x1 or y0 != y1):
+                self._has_displacement = True
             self.applied_strokes.append(deepcopy(stroke))
 
     def add_protection(self, new_protection: List[Dict], left: int, top: int,
@@ -153,7 +158,7 @@ class WarpAccumulator:
         Возвращает изменённые пиксели для региона [top:bottom, left:right].
         Пиксели с нулевым смещением остаются точно исходными.
         """
-        if not (np.any(self.disp_x) or np.any(self.disp_y)):
+        if not self._has_displacement:
             return base_pixels[top:bottom, left:right].copy()
 
         local_h = bottom - top
